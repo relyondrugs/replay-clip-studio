@@ -1,0 +1,39 @@
+[package]
+name = "replay-clip-core"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+eframe = { version = "=0.33.3", optional = true, default-features = false, features = ["default_fonts", "glow"] }
+
+raw-window-handle = { version = "=0.6.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+replay-process-audio = {path="crates/process-loopback", optional=true}
+replay-release-engine = {path="crates/checked-engine", optional=true}
+replay-desktop-shell = {path="crates/desktop-shell", optional=true}
+replay-browser-overlay = {path="crates/browser-overlay", optional=true}
+serde_json = {version="=1.0.154", optional=true}
+
+[features]
+# Test builds only: clicks and keys come from standard input, the real mouse is
+# ignored and the window opens without taking focus.
+ui-script = []
+# The copy that is given to other people, as one file: settings in %LOCALAPPDATA%,
+# clips in Videos, and the recorder and video tools packed inside (packaging/).
+package = ["replay-release-engine/embedded"]
+desktop-ui = ["dep:eframe", "dep:raw-window-handle", "dep:replay-release-engine", "dep:serde_json", "dep:replay-browser-overlay", "dep:replay-desktop-shell"]
+native-quality-candidate = []
+# Experimental event-ready selected WASAPI routes; off in normal builds.
+native-event-audio = []
+# Explicit INCLUDE_TREE app routes; requires event/Stop plumbing. Not in desktop builds.
+native-app-audio = ["dep:replay-process-audio","native-event-audio"]
+
+[[example]]
+name = "rust_desktop"
+required-features = ["desktop-ui"]
+
+[[example]]
+name = "compositor_probe"
+required-features = ["desktop-ui"]

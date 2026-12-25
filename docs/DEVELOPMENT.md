@@ -1,0 +1,35 @@
+# Development
+
+Needs Rust (MSVC toolchain), the Visual Studio 2022 Build Tools, and ffmpeg and ffprobe on PATH.
+
+    cargo build --locked --release --features desktop-ui --example rust_desktop
+    cargo test --locked --release --features desktop-ui --lib --example rust_desktop
+
+A normal build keeps its settings and clips in `.native-dev` inside the checkout.
+
+## The download
+
+    .\packaging\build.ps1 -Tools <folder with ffmpeg.exe and ffprobe.exe>
+
+This makes `target\dist\Replay Clip Studio.exe` and its SHA-256. `packaging/bundle.py` packs ffmpeg and ffprobe as one LZMA stream; `src/tools.rs` unpacks and checks them once per version. The recorder DLL is also inside and its hash is checked before every load. `packaging/app.rc` holds the icon and version; run `rc.exe -fo app.res app.rc` after changing it.
+
+## How it fits together
+
+The program runs twice. The first copy owns the tray, shortcuts and recorder and never opens a window. It starts the second with `--window`, and they talk over private pipes (`src/compositor_remote.rs`, `examples/support/window_link.rs`). Closing the window ends the second copy.
+
+- `native/engine-src`: the recorder in C++ (Windows Graphics Capture, Direct3D 11, Media Foundation, WASAPI). `build.bat`, then `python install.py`, which updates the pinned hash.
+- `crates/checked-engine`: loads the recorder. `src/compositor_runtime.rs`: its worker.
+- `examples/rust_desktop.rs` and `examples/support/`: the app. `page_*.rs` are the pages, `live_studio.rs` scenes and sources, `games.rs` the chosen game and keeping replay on.
+- `src/game_finder.rs`: the game list and which programs belong to it. Add a game there.
+- `crates/desktop-shell`: tray, Recycle Bin, pickers, startup. `crates/browser-overlay`: web pages (WebView2, loaded only when used).
+
+## Rules
+
+- Never start a camera, microphone or screen by itself, and never replace a chosen source with another one.
+- Never lower quality or use the processor for encoding without saying so.
+- A minimised, resized or restarted game must not end replay.
+- No constant redrawing while idle, hidden or covered by a game.
+
+## Testing the window
+
+Build with `--features desktop-ui,ui-script`: input then comes from standard input or `REPLAY_SCRIPT_PORT`, the real mouse is ignored and the window opens without taking focus. `--capture <folder> ReplayGuiFixture-<name>` limits it to one generated window. Never ship that build.

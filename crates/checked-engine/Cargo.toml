@@ -1,0 +1,13 @@
+[package]
+name = "replay-release-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+libloading = "=0.8.9"
+serde_json = "=1.0.154"
+
+[features]
+# The recorder DLL is inside the program and is written out before it is loaded.
+embedded=[]
+generated-preview-fixture=[]

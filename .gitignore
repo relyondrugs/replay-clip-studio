@@ -1,0 +1,8 @@
+target/
+/.native-dev/
+/.work/
+/native/engine-src/out/
+/docs/UPSTREAM-SOURCE-HASHES.json
+/Build-ReplayStudio.ps1
+__pycache__/
+*.mp4

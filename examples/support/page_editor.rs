@@ -1,0 +1,1740 @@
+//! The clip editor. Every track, picture and sound, keeps its own list of parts.
+use super::*;
+use clip_edit::{Cut, FILM, Lane, MAX_PARTS};
+use clip_player::Player;
+use selected_clip_preview::{Cursor, Deck};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const GAP: u64 = 100;
+const RULER: f32 = 20.0;
+const ROW: f32 = 40.0;
+const PART: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x30);
+const LANE: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
+const WAVE: Color32 = Color32::from_rgb(0xc9, 0xc9, 0xcb);
+const EDGE: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x70);
+
+#[derive(Clone, PartialEq, Debug)]
+struct Track {
+    name: String,
+    /// `None` is the picture.
+    stream: Option<u32>,
+    vol: f32,
+    muted: bool,
+    parts: Vec<[u64; 2]>,
+}
+impl Track {
+    fn at(&self, x: u64) -> Option<usize> {
+        self.parts.iter().position(|[a, b]| (*a..=*b).contains(&x))
+    }
+    /// Moves one edge, never past its neighbours and never closer than 0.1 s.
+    fn set_edge(&mut self, part: usize, end: bool, x: u64, duration: u64) {
+        let lo = if part == 0 {
+            0
+        } else {
+            self.parts[part - 1][1]
+        };
+        let hi = self.parts.get(part + 1).map_or(duration, |n| n[0]);
+        let g = &mut self.parts[part];
+        if end {
+            g[1] = x.clamp((g[0] + GAP).min(hi), hi);
+        } else {
+            g[0] = x.clamp(lo, g[1].saturating_sub(GAP).max(lo));
+        }
+    }
+    /// Start here or End here: the part under the line, else the nearest one it
+    /// can still belong to.
+    fn edge_here(&mut self, end: bool, x: u64, duration: u64) {
+        let part = self.at(x).unwrap_or_else(|| {
+            if end {
+                self.parts.iter().rposition(|p| p[1] <= x).unwrap_or(0)
+            } else {
+                self.parts
+                    .iter()
+                    .position(|p| p[0] >= x)
+                    .unwrap_or(self.parts.len() - 1)
+            }
+        });
+        self.set_edge(part, end, x, duration);
+    }
+    fn split(&mut self, x: u64) -> bool {
+        let inside = |p: &[u64; 2]| x >= p[0] + GAP && x + GAP <= p[1];
+        let Some(i) = self.parts.iter().position(inside) else {
+            return false;
+        };
+        let end = std::mem::replace(&mut self.parts[i][1], x);
+        self.parts.insert(i + 1, [x, end]);
+        true
+    }
+}
+enum Media {
+    Film(Vec<u8>),
+    Wave(u32, Vec<u8>),
+}
+struct EdgeDrag {
+    end: bool,
+    /// Track and part of every edge that moves along.
+    items: Vec<(usize, usize)>,
+    snapped: Option<u64>,
+}
+struct SaveAs {
+    separate: bool,
+    vertical: bool,
+    small: bool,
+}
+struct Playing {
+    player: Player,
+    /// Where in the result this player began, and what it plays.
+    from: u64,
+    cut: Cut,
+    size: [usize; 2],
+}
+pub(crate) struct Editor {
+    pub(crate) path: PathBuf,
+    pub(crate) cursor: Cursor,
+    pub(crate) full: bool,
+    show_tracks: bool,
+    show_info: bool,
+    probe: Option<ClipProbe>,
+    info: Option<clip_inspect::ClipInfo>,
+    error: Option<String>,
+    duration: u64,
+    fps: f64,
+    tracks: Vec<Track>,
+    track: usize,
+    part: usize,
+    zoom: f32,
+    scroll: f32,
+    undo: Vec<Vec<Track>>,
+    redo: Vec<Vec<Track>>,
+    /// The tracks before the drag or slider move that is still going on.
+    before: Option<Vec<Track>>,
+    drag: Option<EdgeDrag>,
+    scrubbing: bool,
+    playing: bool,
+    player: Option<Playing>,
+    film: Option<egui::TextureHandle>,
+    waves: HashMap<u32, Vec<u8>>,
+    media: Option<Receiver<Media>>,
+    stop: Arc<AtomicBool>,
+    marks: Vec<u64>,
+    save: Option<SaveAs>,
+    note: Option<String>,
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+impl Editor {
+    pub(crate) fn open(path: PathBuf, store: &Path, ctx: egui::Context) -> Self {
+        let probe = inspect_selection(path.clone(), store.to_owned(), true, None, ctx);
+        Self {
+            marks: bookmarks::of(&path),
+            path,
+            cursor: Cursor::default(),
+            full: false,
+            show_tracks: true,
+            show_info: true,
+            probe: Some(probe),
+            info: None,
+            error: None,
+            duration: 0,
+            fps: 60.0,
+            tracks: vec![],
+            track: 0,
+            part: 0,
+            zoom: 1.0,
+            scroll: 0.0,
+            undo: vec![],
+            redo: vec![],
+            before: None,
+            drag: None,
+            scrubbing: false,
+            playing: false,
+            player: None,
+            film: None,
+            waves: HashMap::new(),
+            media: None,
+            stop: Default::default(),
+            save: None,
+            note: None,
+        }
+    }
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.save.is_some()
+    }
+    pub(crate) fn set_full(&mut self, on: bool) {
+        self.full = on;
+        self.show_tracks = !on;
+    }
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.probe {
+            match rx.try_recv() {
+                Ok(Ok((info, stems))) => {
+                    self.probe = None;
+                    self.loaded(info, &stems, ctx);
+                }
+                Ok(Err(e)) => {
+                    self.probe = None;
+                    self.error = Some(format!("This clip could not be read: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.probe = None;
+                    self.error = Some("This clip could not be read".into());
+                }
+                Err(_) => (),
+            }
+        }
+        while let Some(m) = self.media.as_ref().and_then(|r| r.try_recv().ok()) {
+            match m {
+                Media::Wave(s, points) => {
+                    self.waves.insert(s, points);
+                }
+                Media::Film(px) => {
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([FILM.0 * FILM.1, FILM.2], &px);
+                    self.film = Some(ctx.load_texture("film", img, egui::TextureOptions::LINEAR));
+                }
+            }
+        }
+    }
+    fn loaded(
+        &mut self,
+        info: clip_inspect::ClipInfo,
+        stems: &[clip_provenance::Stem],
+        ctx: &egui::Context,
+    ) {
+        if !info.editor_ready() {
+            self.error = Some("This file has no video that can be edited".into());
+            return;
+        }
+        self.duration = info.duration_ms.unwrap_or(0);
+        self.fps = info
+            .video
+            .as_ref()
+            .and_then(|v| v.fps_ratio)
+            .map_or(60.0, |(a, b)| f64::from(a) / f64::from(b.max(1)))
+            .clamp(1.0, 240.0);
+        self.tracks = tracks_of(&info, stems, self.duration);
+        self.info = Some(info);
+        // One worker, one file at a time, so opening a clip stays light.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.media = Some(rx);
+        let (path, stop, ctx) = (self.path.clone(), self.stop.clone(), ctx.clone());
+        let duration = self.duration;
+        let streams: Vec<u32> = self.tracks.iter().filter_map(|t| t.stream).collect();
+        std::thread::spawn(move || {
+            let send = |m| {
+                let ok = tx.send(m).is_ok();
+                ctx.request_repaint();
+                ok && !stop.load(Ordering::Acquire)
+            };
+            for s in streams {
+                if let Ok(w) = clip_edit::waveform(&path, s, duration, &stop)
+                    && !send(Media::Wave(s, w))
+                {
+                    return;
+                }
+            }
+            if !stop.load(Ordering::Acquire)
+                && let Ok(px) = clip_edit::film(&path, duration)
+            {
+                send(Media::Film(px));
+            }
+        });
+    }
+    fn cut(&self) -> Cut {
+        Cut {
+            video: joined(&self.tracks[0].parts),
+            lanes: self.tracks[1..]
+                .iter()
+                .filter(|t| !t.muted && t.vol > 0.0)
+                .map(|t| Lane {
+                    stream: t.stream.unwrap(),
+                    keep: joined(&t.parts),
+                    gain: t.vol,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn commit(&mut self, before: Vec<Track>) {
+        if before != self.tracks {
+            self.undo.push(before);
+            if self.undo.len() > 80 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+    fn change(&mut self, f: impl FnOnce(&mut Self)) {
+        let before = self.tracks.clone();
+        f(self);
+        self.commit(before);
+    }
+    pub(crate) fn step(&mut self, back: bool) {
+        let (from, to) = match back {
+            true => (&mut self.undo, &mut self.redo),
+            false => (&mut self.redo, &mut self.undo),
+        };
+        if let Some(t) = from.pop() {
+            to.push(std::mem::replace(&mut self.tracks, t));
+            self.part = 0;
+        }
+    }
+    fn picked(&self, together: bool) -> Vec<usize> {
+        if together {
+            (0..self.tracks.len()).collect()
+        } else {
+            vec![self.track]
+        }
+    }
+    fn act(&mut self, id: &str, together: bool) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let x = self.cursor.at();
+        match id {
+            "ed:play" => self.playing = !self.playing,
+            "ed:in" | "ed:out" => {
+                let d = self.duration;
+                self.change(|e| {
+                    for i in e.picked(together) {
+                        e.tracks[i].edge_here(id == "ed:out", x, d);
+                    }
+                });
+            }
+            "ed:back" | "ed:next" => {
+                self.playing = false;
+                self.player = None;
+                let n = (x as f64 * self.fps / 1000.0).round();
+                let n = if id == "ed:back" { n - 1.0 } else { n + 1.0 };
+                let ms = (n.max(0.0) * 1000.0 / self.fps).round() as u64;
+                self.cursor.move_to(ms.min(self.duration));
+            }
+            "ed:split" => {
+                if self.tracks.iter().any(|t| t.parts.len() >= MAX_PARTS) {
+                    self.note = Some(format!("A track can have {MAX_PARTS} parts"));
+                    return;
+                }
+                let mut any = false;
+                self.change(|e| {
+                    for i in e.picked(together) {
+                        any |= e.tracks[i].split(x);
+                    }
+                });
+                if any {
+                    let t = &self.tracks[self.track];
+                    self.part = t.parts.iter().position(|p| p[0] == x).unwrap_or(0);
+                } else {
+                    self.note = Some("Move the white line inside a part first".into());
+                }
+            }
+            "ed:remove" => {
+                let t = &self.tracks[self.track];
+                if t.parts.len() < 2 {
+                    self.note = Some(match t.stream {
+                        None => "The video needs at least one part".into(),
+                        Some(_) => "Mute the track to take it out".into(),
+                    });
+                    return;
+                }
+                self.change(|e| {
+                    let t = &mut e.tracks[e.track];
+                    t.parts.remove(e.part.min(t.parts.len() - 1));
+                    e.part = 0;
+                });
+            }
+            "ed:export" => {
+                self.playing = false;
+                self.save = Some(SaveAs {
+                    separate: false,
+                    vertical: false,
+                    small: false,
+                });
+            }
+            _ => (),
+        }
+    }
+    /// Keeps the player in step with the edit, and the shown picture with the line.
+    fn run(&mut self, ctx: &egui::Context, deck: &mut Deck, sharp: bool) {
+        let Some(v) = self.info.as_ref().and_then(|i| i.video.clone()) else {
+            return;
+        };
+        let most = if sharp { [1280, 720] } else { [960, 540] };
+        let size = fit([v.width, v.height], most);
+        if !self.playing || self.scrubbing {
+            self.player = None;
+            self.cursor
+                .show_here(ctx, deck, &self.path, self.duration, size);
+            return;
+        }
+        let parts = joined(&self.tracks[0].parts);
+        // A finished edit restarts playback from the same picture.
+        if !ctx.input(|i| i.pointer.any_down())
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.cut != self.cut() || p.size != size)
+        {
+            self.player = None;
+        }
+        if self.player.as_mut().is_some_and(|p| p.player.finished()) {
+            self.player = None;
+            self.cursor.move_to(parts[0][0]);
+        }
+        if self.player.is_none() {
+            deck.cancel();
+            let cut = self.cut();
+            let mut from = to_result(&parts, self.cursor.at());
+            if from + 40 >= cut.length_ms() {
+                from = 0;
+            }
+            let wake = ctx.clone();
+            let fps = self.fps.round().clamp(1.0, 60.0) as u64;
+            match Player::start(&self.path, &cut.from(from), size, fps, move || {
+                wake.request_repaint()
+            }) {
+                Ok(player) => {
+                    self.player = Some(Playing {
+                        player,
+                        from,
+                        cut,
+                        size,
+                    })
+                }
+                Err(e) => {
+                    self.playing = false;
+                    self.note = Some(format!("Playback did not start: {e}"));
+                    return;
+                }
+            }
+        }
+        let p = self.player.as_mut().unwrap();
+        if let Some(px) = p.player.frame() {
+            let at = to_source(&joined(&p.cut.video), p.from + p.player.at());
+            self.cursor.play_frame(ctx, at, p.size, &px);
+            self.cursor.move_to(at);
+        }
+        // New pictures wake the window; this only covers a full queue.
+        ctx.request_repaint_after(Duration::from_secs_f64(0.5 / self.fps.clamp(24.0, 60.0)));
+    }
+}
+/// Parts that touch play as one, which also needs fewer open files.
+fn joined(parts: &[[u64; 2]]) -> Vec<[u64; 2]> {
+    let mut out: Vec<[u64; 2]> = vec![];
+    for p in parts {
+        match out.last_mut() {
+            Some(l) if l[1] == p[0] => l[1] = p[1],
+            _ => out.push(*p),
+        }
+    }
+    out
+}
+/// Position in the finished clip. Inside a gap this is where the next part starts.
+fn to_result(parts: &[[u64; 2]], x: u64) -> u64 {
+    parts.iter().map(|[a, b]| x.clamp(*a, *b) - a).sum()
+}
+fn to_source(parts: &[[u64; 2]], mut t: u64) -> u64 {
+    for [a, b] in parts {
+        if t < b - a {
+            return a + t;
+        }
+        t -= b - a;
+    }
+    parts.last().map_or(0, |p| p[1])
+}
+/// The largest even size with the video's own shape inside `most`.
+fn fit(video: [u32; 2], most: [usize; 2]) -> [usize; 2] {
+    let [w, h] = video.map(|n| f64::from(n.max(1)));
+    let k = (most[0] as f64 / w).min(most[1] as f64 / h).min(1.0);
+    [w * k, h * k].map(|n| ((n / 2.0).round() as usize * 2).max(16))
+}
+/// Separate tracks when the clip has them; the mix only when it is all there is.
+fn tracks_of(
+    info: &clip_inspect::ClipInfo,
+    stems: &[clip_provenance::Stem],
+    duration: u64,
+) -> Vec<Track> {
+    let track = |name: String, stream| Track {
+        name,
+        stream,
+        vol: 1.0,
+        muted: false,
+        parts: vec![[0, duration]],
+    };
+    let mut out = vec![track("Video".into(), None)];
+    let label = |i: usize, a: &clip_inspect::AudioStream| {
+        let l = a.label.trim();
+        if l.is_empty()
+            || l.eq_ignore_ascii_case("SoundHandler")
+            || l.to_lowercase().starts_with("audio ")
+        {
+            format!("Sound {}", i + 1)
+        } else {
+            l.to_owned()
+        }
+    };
+    if !stems.is_empty() {
+        for s in stems {
+            let own = info
+                .audio
+                .iter()
+                .find(|a| a.index == s.index)
+                .map(|a| a.label.trim());
+            let name = own.filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("SoundHandler"));
+            out.push(track(
+                name.unwrap_or(s.role.label()).to_owned(),
+                Some(s.index),
+            ));
+        }
+        return out;
+    }
+    let has_mix = info.audio.iter().any(|a| a.labeled_mix);
+    for (i, a) in info.audio.iter().enumerate() {
+        if a.labeled_mix && info.audio.len() > 1 {
+            continue;
+        }
+        let mut t = track(label(i, a), Some(a.index));
+        // Without labels the first track is usually a mix of the others, so playing
+        // all of them would double the sound.
+        t.muted = !has_mix && i > 0;
+        out.push(t);
+    }
+    out
+}
+fn track_icon(t: &Track) -> &'static str {
+    let n = t.name.to_lowercase();
+    match t.stream {
+        None => "cap",
+        _ if n.contains("mic") => "mic",
+        _ if n.contains("chat") || n.contains("voice") => "chat",
+        _ if n.contains("media") || n.contains("music") => "music",
+        _ if n.contains("game") => "pad",
+        _ => "vol",
+    }
+}
+
+impl App {
+    pub(crate) fn editor_keys(&mut self, ctx: &egui::Context) {
+        for id in [
+            "ed:play",
+            "ed:in",
+            "ed:out",
+            "ed:back",
+            "ed:next",
+            "ed:split",
+            "ed:export",
+        ] {
+            if self.pressed(ctx, id) {
+                self.edit_action(id);
+            }
+        }
+        if self.pressed(ctx, "ed:full") {
+            let on = self.editor.as_ref().is_some_and(|e| !e.full);
+            self.set_full(ctx, on);
+        }
+        if !Self::typing(ctx)
+            && ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::Delete))
+        {
+            self.edit_action("ed:remove");
+        }
+    }
+    fn edit_action(&mut self, id: &str) {
+        let together = self.extras.trim_together;
+        if let Some(e) = &mut self.editor {
+            e.act(id, together);
+        }
+    }
+    pub(crate) fn edit_page(&mut self, ui: &mut Ui) {
+        // Taken out so its parts can be drawn while the app is asked for things.
+        let Some(mut e) = self.editor.take() else {
+            self.go(View::Library);
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        e.poll(&ctx);
+        let area = ui.max_rect();
+        let rows = (e.tracks.len().max(1)) as f32 * (ROW + 4.0) + RULER + 8.0;
+        let below = if e.show_tracks {
+            rows.min(area.height() * 0.38)
+        } else {
+            20.0
+        };
+        let (top, tools) = area.split_top_bottom_at_y(area.bottom() - below - 46.0);
+        let (tools, lanes) = tools.split_top_bottom_at_y(tools.top() + 46.0);
+        let details = e.show_info && !e.full && ctx.content_rect().width() >= 1180.0;
+        let (video, info) =
+            top.split_left_right_at_x(top.right() - if details { 260.0 } else { 0.0 });
+        let sharp = e.full || video.height() * ctx.pixels_per_point() > 620.0;
+        e.run(&ctx, &mut self.clip_deck, sharp);
+        self.edit_video(ui, &mut e, video);
+        if details {
+            vline(ui.painter(), info.left() + 0.5, info);
+            self.edit_details(ui, &mut e, info);
+        }
+        self.edit_tools(ui, &mut e, tools);
+        e.scrubbing = false;
+        if e.show_tracks {
+            self.edit_lanes(ui, &mut e, lanes);
+        } else {
+            seek_bar(ui, &mut e, lanes);
+        }
+        if !ctx.input(|i| i.pointer.any_down())
+            && let Some(before) = e.before.take()
+        {
+            e.commit(before);
+        }
+        self.save_dialog(&ctx, &mut e);
+        if let Some(n) = e.note.take() {
+            self.note = Some(n);
+        }
+        if self.view == View::Editor && self.editor.is_none() {
+            self.editor = Some(e);
+        }
+    }
+    fn edit_video(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+        let p = ui.painter_at(area);
+        p.rect_filled(area, 0.0, Color32::BLACK);
+        let hit = ui.interact(area, ui.id().with("video"), Sense::click());
+        if hit.clicked() {
+            e.act("ed:play", false);
+        }
+        if hit.double_clicked() {
+            let on = !e.full;
+            e.set_full(on);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+        let cut_out = e
+            .tracks
+            .first()
+            .is_some_and(|t| t.at(e.cursor.at()).is_none());
+        if let Some(t) = e.cursor.picture() {
+            // The whole picture, whatever shape the window has.
+            let shape = e.info.as_ref().and_then(|i| i.video.as_ref());
+            let s = shape.map_or(t.size_vec2(), |v| vec2(v.width as f32, v.height as f32));
+            let k = (area.width() / s.x).min(area.height() / s.y);
+            let r = Rect::from_center_size(area.center(), s * k);
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            p.image(
+                t.id(),
+                r,
+                uv,
+                Color32::from_white_alpha(255).gamma_multiply(if cut_out { 0.15 } else { 1.0 }),
+            );
+        }
+        let text = match (&e.error, &e.cursor.error) {
+            (Some(t), _) | (_, Some(t)) => Some(t.clone()),
+            _ if cut_out => Some("This part is cut out".into()),
+            _ if e.probe.is_some() => Some("Opening the clip".into()),
+            _ => None,
+        };
+        if let Some(t) = text {
+            line(
+                &p,
+                area.center(),
+                Align2::CENTER_CENTER,
+                &t,
+                body(15.0),
+                TEXT,
+                area.width() - 40.0,
+            );
+        }
+        let playing = e.playing;
+        let mut act = None;
+        right_menu(&hit, |ui| {
+            let k = pretty(self.extras.bind("ed:play"));
+            if item(
+                ui,
+                if playing { "Pause" } else { "Play" },
+                Item {
+                    key: &k,
+                    ..Default::default()
+                },
+            ) {
+                act = Some("ed:play");
+            }
+            let k = pretty(self.extras.bind("ed:full"));
+            if item(
+                ui,
+                if e.full {
+                    "Exit full screen"
+                } else {
+                    "Full screen"
+                },
+                Item {
+                    key: &k,
+                    ..Default::default()
+                },
+            ) {
+                act = Some("full");
+            }
+            if pick(ui, "Screenshot this frame") {
+                act = Some("shot");
+            }
+            menu_line(ui);
+            let k = pretty(self.extras.bind("ed:export"));
+            if item(
+                ui,
+                "Save clip…",
+                Item {
+                    key: &k,
+                    off: e.tracks.is_empty(),
+                    ..Default::default()
+                },
+            ) {
+                act = Some("ed:export");
+            }
+            if pick(ui, "Copy file") {
+                act = Some("copy");
+            }
+        });
+        let over = ui.rect_contains_pointer(area) || !e.playing;
+        let t = slide(ui, ui.id().with("over"), if over { 1.0 } else { 0.0 }, 0.15);
+        if t > 0.01 && !e.full {
+            ui.scope(|ui| {
+                ui.set_opacity(t);
+                let dark = Look {
+                    height: 32.0,
+                    dark: true,
+                    ..Default::default()
+                };
+                let r = Rect::from_min_size(area.min + vec2(12.0, 12.0), vec2(120.0, 32.0));
+                let mut u = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                if button(
+                    &mut u,
+                    "Library",
+                    Look {
+                        icon: "back",
+                        ..dark
+                    },
+                )
+                .clicked()
+                {
+                    act = Some("back");
+                }
+                if ui.ctx().content_rect().width() >= 1180.0 {
+                    let r = Rect::from_min_size(
+                        pos2(area.right() - 44.0, area.top() + 12.0),
+                        Vec2::splat(32.0),
+                    );
+                    ui.painter()
+                        .rect_filled(r, 6.0, Color32::from_black_alpha(150));
+                    if icon_at(ui, r, "side", "Show or hide clip details", TEXT).clicked() {
+                        e.show_info = !e.show_info;
+                    }
+                }
+            });
+        }
+        match act {
+            Some("back") => self.go(View::Library),
+            Some("copy") => self.copy_clip(&e.path),
+            Some("shot") => self.frame_shot(e),
+            Some("full") => {
+                let on = !e.full;
+                e.set_full(on);
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            }
+            Some(id) => e.act(id, self.extras.trim_together),
+            None => (),
+        }
+    }
+    pub(crate) fn copy_clip(&mut self, path: &Path) {
+        self.note = Some(match copy_file(path) {
+            Ok(()) => "File copied. Paste it anywhere".into(),
+            Err(e) => format!("File not copied: {e}"),
+        });
+    }
+    fn frame_shot(&mut self, e: &mut Editor) {
+        let stem = e.path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = format!(
+            "{stem} at {}",
+            clock_tenths(e.cursor.at()).replace([':', '.'], "-")
+        );
+        let dest = free_name(&self.folder, &name, "png");
+        let (path, at) = (
+            e.path.clone(),
+            e.cursor.at().min(e.duration.saturating_sub(20)),
+        );
+        std::thread::spawn(move || {
+            app_desktop::push(app_desktop::Event::Said(
+                match clip_edit::save_frame(&path, at, &dest) {
+                    Ok(()) => "Screenshot saved in your clips folder".into(),
+                    Err(e) => format!("Screenshot not saved: {e}"),
+                },
+            ));
+        });
+    }
+    fn edit_details(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(18.0, 16.0))));
+        let ui = &mut u;
+        ui.set_clip_rect(area);
+        let Some(c) = self
+            .clips
+            .iter()
+            .find(|c| c.path == e.path)
+            .map(page_library::copy_of)
+        else {
+            note(ui, "This clip is not in the Library any more.");
+            return;
+        };
+        let name = self.clip_title(&c);
+        ui.add(egui::Label::new(egui::RichText::new(&name).font(bold(20.0)).color(TEXT)).wrap());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let fav = self.favorites.as_ref().is_some_and(|f| f.contains(&c));
+            let shade = if fav { GOLD } else { MUTED };
+            if icon_button_sized(
+                ui,
+                "star",
+                if fav {
+                    "Remove from Favorites"
+                } else {
+                    "Add to Favorites"
+                },
+                36.0,
+                shade,
+                true,
+            )
+            .clicked()
+            {
+                self.star(&[c.path.clone()], !fav);
+            }
+            if icon_button_sized(ui, "pen", "Rename", 36.0, MUTED, true).clicked() {
+                self.ask(Ask::RenameClip(c.path.clone()), &name);
+            }
+            if icon_button_sized(ui, "fold", "Show in folder", 36.0, MUTED, true).clicked() {
+                self.reveal(&c.path);
+            }
+            if icon_button_sized(ui, "trash", "Delete", 36.0, MUTED, true).clicked() {
+                e.playing = false;
+                self.desktop.confirm = vec![c.path.clone()];
+            }
+        });
+        ui.add_space(12.0);
+        let mut rows = vec![("Saved", page_library::saved_at(&c))];
+        if let Some(v) = e.info.as_ref().and_then(|i| i.video.as_ref()) {
+            // AV1 files store 1080 rows rounded up to 1088; players show 1080.
+            let h = if v.height == 1088 { 1080 } else { v.height };
+            // The first picture of a clip can stand a little longer and pull the average down.
+            let fps = if (e.fps - 60.0).abs() < 1.5 { 60.0 } else { e.fps };
+            rows.push(("Quality", format!("{h}p, {fps:.0} fps")));
+            rows.push(("Format", v.codec.to_uppercase()));
+        }
+        rows.push(("Size", page_library::size_text(c.bytes)));
+        let n = e.tracks.len().saturating_sub(1);
+        rows.push((
+            "Sound",
+            match n {
+                0 => "None".into(),
+                1 => "1 track".into(),
+                n => format!("{n} tracks"),
+            },
+        ));
+        if !e.marks.is_empty() {
+            rows.push(("Bookmarks", e.marks.len().to_string()));
+        }
+        for (k, v) in rows {
+            ui.horizontal(|ui| {
+                ui.set_height(26.0);
+                let (r, _) = ui.allocate_exact_size(vec2(82.0, 26.0), Sense::hover());
+                line(
+                    ui.painter(),
+                    r.left_center(),
+                    Align2::LEFT_CENTER,
+                    k,
+                    body(13.5),
+                    DIM,
+                    82.0,
+                );
+                label(ui, &v, body(14.0), TEXT);
+            });
+        }
+    }
+    fn edit_tools(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+        ui.painter().rect_filled(area, 0.0, BG);
+        let mut u = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area.shrink2(vec2(12.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let ui = &mut u;
+        let wide = area.width() >= 1100.0;
+        let roomy = area.width() >= 1260.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let ready = !e.tracks.is_empty();
+        if !ready {
+            ui.disable();
+        }
+        let mut act = None;
+        let small = Look {
+            height: 32.0,
+            ..Default::default()
+        };
+        if icon_button_sized(
+            ui,
+            if e.playing { "pause" } else { "play" },
+            "Play or pause",
+            36.0,
+            TEXT,
+            false,
+        )
+        .clicked()
+        {
+            act = Some("ed:play");
+        }
+        for (n, l, id) in [
+            ("bf", "Back one frame", "ed:back"),
+            ("ff", "Forward one frame", "ed:next"),
+        ] {
+            if icon_button(ui, n, l).clicked() {
+                act = Some(id);
+            }
+        }
+        label(ui, &clock_tenths(e.cursor.at()), num(14.0), TEXT);
+        label(ui, &format!("/ {}", clock(e.duration)), num(14.0), DIM);
+        ui.add_space(6.0);
+        for (text, id, icon) in [
+            ("Start here", "ed:in", ""),
+            ("End here", "ed:out", ""),
+            ("Split", "ed:split", "cut"),
+        ] {
+            let key = if roomy && icon.is_empty() {
+                pretty(self.extras.bind(id))
+            } else {
+                String::new()
+            };
+            let b = button(
+                ui,
+                text,
+                Look {
+                    icon,
+                    key: &key,
+                    ..small
+                },
+            );
+            if b.on_hover_text(pretty(self.extras.bind(id))).clicked() {
+                act = Some(id);
+            }
+        }
+        let on = self.extras.trim_together;
+        let b = button(
+            ui,
+            if wide { "Trim together" } else { "" },
+            Look {
+                icon: "link",
+                on,
+                ..small
+            },
+        );
+        if b.on_hover_text("Trim together: moves the same edge on every track")
+            .clicked()
+        {
+            self.extras.trim_together = !on;
+            self.save_all_preferences();
+            self.note = Some(match on {
+                false => "Edges now move together on every track".into(),
+                true => "Each track trims on its own".into(),
+            });
+        }
+        let room = ui.available_width() > 230.0;
+        for (n, l, back, can) in [
+            ("undo", "Undo", true, !e.undo.is_empty()),
+            ("redo", "Redo", false, !e.redo.is_empty()),
+        ]
+        .into_iter()
+        .filter(|_| room)
+        {
+            if ui
+                .add_enabled_ui(can, |ui| icon_button(ui, n, l))
+                .inner
+                .clicked()
+            {
+                e.step(back);
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if button(
+                ui,
+                "Save clip",
+                Look {
+                    main: true,
+                    ..small
+                },
+            )
+            .clicked()
+            {
+                act = Some("ed:export");
+            }
+            let (n, l) = if e.full {
+                ("unfull", "Exit full screen")
+            } else {
+                ("full", "Full screen")
+            };
+            if button(ui, if wide { l } else { "" }, Look { icon: n, ..small })
+                .on_hover_text(l)
+                .clicked()
+            {
+                act = Some("full");
+            }
+            if e.full {
+                let l = if e.show_tracks {
+                    "Hide tracks"
+                } else {
+                    "Show tracks"
+                };
+                if button(ui, l, small).clicked() {
+                    e.show_tracks = !e.show_tracks;
+                }
+            }
+            if ready && ui.available_width() > 130.0 {
+                let len = joined(&e.tracks[0].parts)
+                    .iter()
+                    .map(|p| p[1] - p[0])
+                    .sum::<u64>();
+                label(
+                    ui,
+                    &format!("{:.1} s", len as f64 / 1000.0),
+                    num(14.0),
+                    TEXT,
+                );
+                label(ui, "New length", body(13.5), MUTED);
+            }
+            if e.show_tracks && ui.available_width() > 60.0 {
+                if icon_button(ui, "plus", "Zoom in").clicked() {
+                    e.zoom_by(1.5);
+                }
+                if icon_button(ui, "minus", "Zoom out").clicked() {
+                    e.zoom_by(1.0 / 1.5);
+                }
+            }
+        });
+        match act {
+            Some("full") => {
+                let on = !e.full;
+                e.set_full(on);
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            }
+            Some(id) => e.act(id, self.extras.trim_together),
+            None => (),
+        }
+    }
+    fn edit_lanes(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+        ui.painter().rect_filled(area, 0.0, PANEL);
+        if e.tracks.is_empty() || e.duration == 0 {
+            return;
+        }
+        let head_w = if area.width() < 946.0 { 170.0 } else { 216.0 };
+        let view = Rect::from_min_max(area.min + vec2(head_w, 0.0), area.max - vec2(12.0, 0.0));
+        let body_area = Rect::from_min_max(area.min + vec2(0.0, RULER), area.max);
+        let (wheel, side, by, ctrl) = ui.input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta.x,
+                i.pointer.latest_pos(),
+                i.modifiers.command,
+            )
+        });
+        if by.is_some_and(|q| view.contains(q)) {
+            if wheel != 1.0 {
+                e.zoom_by(if wheel > 1.0 { 1.2 } else { 1.0 / 1.2 });
+            } else if side != 0.0 {
+                e.scroll -= side / (view.width() * e.zoom);
+            }
+        }
+        // Follow the line while playing.
+        let at = e.cursor.at() as f32 / e.duration as f32;
+        if e.playing && !(e.scroll..e.scroll + 1.0 / e.zoom).contains(&at) {
+            e.scroll = at;
+        }
+        e.scroll = e.scroll.clamp(0.0, 1.0 - 1.0 / e.zoom);
+        let full_w = view.width() * e.zoom;
+        let left = view.left() - e.scroll * full_w;
+        let d = e.duration as f32;
+        let x_of = |ms: u64| left + ms as f32 / d * full_w;
+        let ms_of = |x: f32| (((x - left) / full_w).clamp(0.0, 1.0) * d) as u64;
+
+        // Ruler, with bookmarks.
+        let p = ui.painter_at(view.expand2(vec2(6.0, 0.0)));
+        let secs = d / 1000.0;
+        let step = [1u64, 2, 5, 10, 15, 30]
+            .into_iter()
+            .find(|s| secs / e.zoom / *s as f32 <= 9.0)
+            .unwrap_or(60);
+        for t in (step..=(secs as u64)).step_by(step as usize) {
+            let x = x_of(t * 1000);
+            if x + 16.0 > view.right() {
+                continue;
+            }
+            p.text(
+                pos2(x, area.top() + 11.0),
+                Align2::CENTER_CENTER,
+                clock(t * 1000),
+                num(11.5),
+                DIM,
+            );
+        }
+        for m in e.marks.iter().filter(|m| **m <= e.duration) {
+            let c = pos2(x_of(*m), area.top() + RULER - 3.0);
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(-4.0, -7.0), c + vec2(4.0, -7.0), c],
+                ACCENT,
+                Stroke::NONE,
+            ));
+        }
+        let ruler = Rect::from_min_size(view.min, vec2(view.width(), RULER));
+        let r = ui.interact(ruler, ui.id().with("ruler"), Sense::click_and_drag());
+        if r.is_pointer_button_down_on()
+            && let Some(q) = r.interact_pointer_pos()
+        {
+            // A click on a bookmark lands exactly on it.
+            let x = ms_of(q.x);
+            let near = e
+                .marks
+                .iter()
+                .copied()
+                .find(|m| (x_of(*m) - q.x).abs() < 6.0);
+            e.cursor.move_to(near.unwrap_or(x));
+            e.scrubbing = true;
+        }
+
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(body_area));
+        u.set_clip_rect(body_area.intersect(ui.clip_rect()));
+        egui::ScrollArea::vertical()
+            .id_salt("lanes")
+            .auto_shrink([false, false])
+            .show(&mut u, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for i in 0..e.tracks.len() {
+                    let (row, _) =
+                        ui.allocate_exact_size(vec2(area.width() - 12.0, ROW), Sense::hover());
+                    let head = Rect::from_min_size(row.min, vec2(head_w - 8.0, ROW));
+                    self.track_head(ui, e, i, head);
+                    let lane = Rect::from_min_max(
+                        pos2(view.left(), row.top()),
+                        pos2(view.right(), row.bottom()),
+                    );
+                    let r = ui.interact(lane, ui.id().with(("lane", i)), Sense::click_and_drag());
+                    self.lane_input(ui, e, i, &r, full_w, &x_of, &ms_of, ctrl);
+                    draw_lane(ui, e, i, lane, r.hovered(), left, full_w);
+                    let mut act = None;
+                    right_menu(&r, |ui| act = self.lane_menu(ui, e, i));
+                    if let Some(id) = act {
+                        e.act(id, self.extras.trim_together);
+                    }
+                }
+            });
+        let p = ui.painter_at(view.expand2(vec2(7.0, 0.0)));
+        if let Some(s) = e.drag.as_ref().and_then(|d| d.snapped) {
+            p.vline(x_of(s), body_area.y_range(), pen(1.5, ACCENT));
+        }
+        let x = x_of(e.cursor.at());
+        p.vline(x, area.y_range(), pen(2.0, TEXT));
+        let c = pos2(x, area.top() + 6.0);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                c + vec2(-6.0, -6.0),
+                c + vec2(6.0, -6.0),
+                c + vec2(6.0, 2.0),
+                c + vec2(0.0, 8.0),
+                c + vec2(-6.0, 2.0),
+            ],
+            TEXT,
+            Stroke::NONE,
+        ));
+        if e.zoom > 1.0 {
+            let bar = Rect::from_min_max(
+                pos2(view.left(), area.bottom() - 7.0),
+                pos2(view.right(), area.bottom() - 2.0),
+            );
+            let k = Rect::from_min_size(
+                pos2(bar.left() + e.scroll * bar.width(), bar.top()),
+                vec2(bar.width() / e.zoom, 5.0),
+            );
+            let r = ui.interact(k.expand(3.0), ui.id().with("hscroll"), Sense::drag());
+            e.scroll += r.drag_delta().x / bar.width();
+            ui.painter()
+                .rect_filled(k, 2.5, mix(HOVER, MUTED, warm(ui, &r)));
+        }
+    }
+    fn track_head(&mut self, ui: &mut Ui, e: &mut Editor, i: usize, r: Rect) {
+        let on = e.track == i;
+        let hit = ui.interact(r, ui.id().with(("head", i)), Sense::click());
+        if hit.clicked() {
+            (e.track, e.part) = (i, 0);
+        }
+        let p = ui.painter().clone();
+        if on {
+            p.rect_filled(r.shrink2(vec2(6.0, 0.0)), 5.0, RAISED);
+        }
+        let snap = e.tracks.clone();
+        let t = &mut e.tracks[i];
+        let shade = if t.muted { DIM } else { TEXT };
+        icon(
+            &p,
+            pos2(r.left() + 22.0, r.center().y),
+            16.0,
+            track_icon(t),
+            if t.muted { DIM } else { MUTED },
+        );
+        let video = t.stream.is_none();
+        let name_w = if video {
+            r.width() - 50.0
+        } else if r.width() < 170.0 {
+            r.width() - 76.0
+        } else {
+            r.width() - 146.0
+        };
+        line(
+            &p,
+            pos2(r.left() + 38.0, r.center().y),
+            Align2::LEFT_CENTER,
+            &t.name,
+            body(14.0),
+            shade,
+            name_w,
+        );
+        if video {
+            return;
+        }
+        // A small window leaves room for the name; the volume stays in the right-click menu.
+        let mut moved = false;
+        if r.width() >= 170.0 {
+            let rail = Rect::from_min_size(
+                pos2(r.right() - 108.0, r.center().y - 9.0),
+                vec2(68.0, 18.0),
+            );
+            let s = ui.interact(rail, ui.id().with(("vol", i)), Sense::click_and_drag());
+            let mut v = t.vol * 100.0;
+            let s = track(
+                ui,
+                s,
+                rail,
+                &mut v,
+                0.0..=200.0,
+                100.0,
+                false,
+                &format!("{} volume", t.name),
+            );
+            moved = s.changed();
+            if moved {
+                t.vol = v.round() / 100.0;
+            }
+            s.on_hover_text(format!("{v:.0}%"));
+        }
+        let (n, l) = if t.muted {
+            ("mute", "Unmute")
+        } else {
+            ("vol", "Mute")
+        };
+        let b = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(28.0));
+        let flip = icon_at(
+            ui,
+            b,
+            n,
+            &format!("{l} {}", t.name),
+            if t.muted { DANGER } else { MUTED },
+        )
+        .clicked();
+        if flip {
+            t.muted = !t.muted;
+        }
+        if (moved || flip) && e.before.is_none() {
+            e.before = Some(snap);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn lane_input(
+        &mut self,
+        ui: &Ui,
+        e: &mut Editor,
+        i: usize,
+        r: &Response,
+        full_w: f32,
+        x_of: &impl Fn(u64) -> f32,
+        ms_of: &impl Fn(f32) -> u64,
+        ctrl: bool,
+    ) {
+        let Some(q) = r.interact_pointer_pos().or(r.hover_pos()) else {
+            return;
+        };
+        // The edge under the pointer; between two touching parts the pointer's side wins.
+        let grip = e.tracks[i]
+            .parts
+            .iter()
+            .enumerate()
+            .find_map(|(j, [a, b])| {
+                let (a, b) = (x_of(*a), x_of(*b));
+                let w = 11f32.min((b - a) / 3.0);
+                if (a - 2.0..a + w).contains(&q.x) {
+                    Some((j, false))
+                } else {
+                    (b - w..b + 2.0).contains(&q.x).then_some((j, true))
+                }
+            });
+        if grip.is_some() || e.drag.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let x = ms_of(q.x);
+        if r.secondary_clicked()
+            || (r.is_pointer_button_down_on() && ui.input(|n| n.pointer.any_pressed()))
+        {
+            e.track = i;
+            e.part = e.tracks[i].at(x).unwrap_or(0);
+        }
+        if !r.is_pointer_button_down_on() || !ui.input(|n| n.pointer.primary_down()) {
+            if e.drag.is_some() && !ui.input(|n| n.pointer.any_down()) {
+                e.drag = None;
+            }
+            return;
+        }
+        if ui.input(|n| n.pointer.primary_pressed()) {
+            e.drag = grip.map(|(j, end)| {
+                e.part = j;
+                let old = e.tracks[i].parts[j][end as usize];
+                let mut items = vec![(i, j)];
+                if self.extras.trim_together {
+                    for (k, t) in e.tracks.iter().enumerate().filter(|(k, _)| *k != i) {
+                        let same = |p: &[u64; 2]| p[end as usize].abs_diff(old) < 20;
+                        items.extend(t.parts.iter().position(same).map(|j| (k, j)));
+                    }
+                }
+                EdgeDrag {
+                    end,
+                    items,
+                    snapped: None,
+                }
+            });
+            if e.drag.is_some() {
+                e.before = Some(e.tracks.clone());
+            }
+        }
+        let Some(mut d) = e.drag.take() else {
+            e.cursor.move_to(x);
+            e.scrubbing = true;
+            return;
+        };
+        let reach = (7.0 / full_w * e.duration as f32) as u64;
+        let mut to = x;
+        d.snapped = None;
+        if !ctrl {
+            let mut stops = vec![e.cursor.at()];
+            for (k, t) in e.tracks.iter().enumerate() {
+                if !d.items.iter().any(|n| n.0 == k) {
+                    stops.extend(t.parts.iter().flatten());
+                }
+            }
+            stops.extend(&e.marks);
+            if let Some(s) = stops
+                .into_iter()
+                .min_by_key(|s| s.abs_diff(x))
+                .filter(|s| s.abs_diff(x) <= reach)
+            {
+                (to, d.snapped) = (s, Some(s));
+            }
+        }
+        if r.dragged() {
+            for (k, j) in &d.items {
+                e.tracks[*k].set_edge(*j, d.end, to, e.duration);
+            }
+        }
+        e.drag = Some(d);
+    }
+    fn lane_menu(&mut self, ui: &mut Ui, e: &mut Editor, i: usize) -> Option<&'static str> {
+        let mut act = None;
+        let t = e.tracks[i].clone();
+        menu_title(ui, &t.name);
+        for (name, id) in [
+            ("Start here", "ed:in"),
+            ("End here", "ed:out"),
+            ("Split here", "ed:split"),
+        ] {
+            let k = pretty(self.extras.bind(id));
+            if item(
+                ui,
+                name,
+                Item {
+                    key: &k,
+                    ..Default::default()
+                },
+            ) {
+                act = Some(id);
+            }
+        }
+        if item(
+            ui,
+            "Remove this part",
+            Item {
+                key: "Del",
+                red: true,
+                off: t.parts.len() < 2,
+                ..Default::default()
+            },
+        ) {
+            act = Some("ed:remove");
+        }
+        menu_line(ui);
+        if t.stream.is_some() {
+            if pick(ui, if t.muted { "Unmute" } else { "Mute" }) {
+                e.change(|e| e.tracks[i].muted = !t.muted);
+            }
+            submenu(ui, "Volume", Item::default(), |ui| {
+                for v in [0, 50, 100, 150, 200] {
+                    if tick(ui, &format!("{v}%"), (t.vol * 100.0).round() as i32 == v) {
+                        e.change(|e| e.tracks[i].vol = v as f32 / 100.0);
+                    }
+                }
+            });
+            if pick(ui, "Match the video trim") {
+                e.change(|e| e.tracks[i].parts = e.tracks[0].parts.clone());
+            }
+        }
+        if pick(ui, "Put this track back to full") {
+            e.change(|e| {
+                e.tracks[i].parts = vec![[0, e.duration]];
+                e.part = 0;
+            });
+        }
+        menu_line(ui);
+        for (name, id, back, can) in [
+            ("Undo", "app:undo", true, !e.undo.is_empty()),
+            ("Redo", "app:redo", false, !e.redo.is_empty()),
+        ] {
+            let k = pretty(self.extras.bind(id));
+            if item(
+                ui,
+                name,
+                Item {
+                    key: &k,
+                    off: !can,
+                    ..Default::default()
+                },
+            ) {
+                e.step(back);
+            }
+        }
+        act
+    }
+    fn save_dialog(&mut self, ctx: &egui::Context, e: &mut Editor) {
+        let Some(mut s) = e.save.take() else { return };
+        let bytes = std::fs::metadata(&e.path).map_or(0, |m| m.len());
+        let len = e.cut().length_ms();
+        let mut hit = None;
+        let close = dialog(ctx, "save", "Save clip", 420.0, |ui| {
+            let pair = |ui: &mut Ui, name: &str, v: &mut bool, a: &str, b: &str| {
+                ui.horizontal(|ui| {
+                    ui.set_height(40.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(70.0, 34.0), Sense::hover());
+                    line(
+                        ui.painter(),
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        name,
+                        body(14.0),
+                        TEXT,
+                        70.0,
+                    );
+                    choice(ui, name, v, &[(false, a), (true, b)], ui.available_width());
+                });
+            };
+            pair(ui, "Sound", &mut s.separate, "Mixed", "Separate tracks");
+            pair(ui, "Shape", &mut s.vertical, "Wide", "Vertical");
+            pair(ui, "Size", &mut s.small, "Full quality", "Under 10 MB");
+            let guess = bytes as f64 / 1e6 * len as f64 / e.duration.max(1) as f64;
+            let size = match s.small {
+                true => "under 10 MB".into(),
+                false => format!("about {:.0} MB", guess.max(1.0)),
+            };
+            note(ui, &format!("{:.1} s, {size}", len as f64 / 1000.0));
+            if s.separate {
+                note(
+                    ui,
+                    "Keeps every sound track, so you can edit it again. Some players only play the first track, which is the mix.",
+                );
+            }
+            hit = dialog_buttons(
+                ui,
+                &[("Replace original", false), ("Save as new clip", true)],
+            );
+            hit.is_some()
+        });
+        let Some(hit) = hit else {
+            if !close {
+                e.save = Some(s);
+            }
+            return;
+        };
+        let mut cut = e.cut();
+        (cut.separate, cut.vertical) = (s.separate, s.vertical);
+        cut.max_bytes = s.small.then_some(10_000_000);
+        // Nothing may keep the file open while it is replaced.
+        e.playing = false;
+        e.player = None;
+        if hit == 0 {
+            self.clip_deck.cancel();
+            self.rewrite(e.path.clone(), clip_edit::Rewrite::Tracks(cut));
+        } else {
+            self.save_new(&e.path, cut);
+        }
+    }
+    fn save_new(&mut self, path: &Path, cut: Cut) {
+        let Some(permit) = self
+            .dispatch
+            .reserve_external()
+            .filter(|_| self.saving.is_none())
+        else {
+            self.note = Some("Another clip is being saved. Try again in a moment".into());
+            return;
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let folder = path.parent().unwrap_or(&self.folder).to_owned();
+        let dest = free_name(&folder, &format!("{stem} (edit)"), "mp4");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.saving = Some(rx);
+        self.note = Some("Saving your clip".into());
+        let (source, store) = (path.to_owned(), self.provenance_store.clone());
+        std::thread::spawn(move || {
+            let _permit = permit;
+            let done = clip_edit::export_cut(&source, &dest, &store, &cut).map(|()| {
+                if let Some(g) = games::name_of(&source) {
+                    let _ = games::set_name(&dest, Some(&g)); // only a label
+                }
+                dest
+            });
+            let _ = tx.send(done);
+            wake();
+        });
+    }
+}
+impl Editor {
+    fn zoom_by(&mut self, k: f32) {
+        self.zoom = (self.zoom * k).clamp(1.0, 12.0);
+        let at = self.cursor.at() as f32 / self.duration.max(1) as f32;
+        self.scroll = (at - 0.5 / self.zoom).clamp(0.0, 1.0 - 1.0 / self.zoom);
+    }
+}
+/// "name.ext", or "name 2.ext" when that exists.
+pub(crate) fn free_name(folder: &Path, name: &str, ext: &str) -> PathBuf {
+    let mut p = folder.join(format!("{name}.{ext}"));
+    let mut n = 2;
+    while p.exists() {
+        p = folder.join(format!("{name} {n}.{ext}"));
+        n += 1;
+    }
+    p
+}
+fn seek_bar(ui: &mut Ui, e: &mut Editor, area: Rect) {
+    let bar = Rect::from_center_size(area.center(), vec2(area.width() - 24.0, 16.0));
+    let r = ui.interact(bar, ui.id().with("seek"), Sense::click_and_drag());
+    let rail = Rect::from_center_size(bar.center(), vec2(bar.width(), 4.0 + 2.0 * warm(ui, &r)));
+    ui.painter().rect_filled(rail, 3.0, HOVER);
+    let part = e.cursor.at() as f32 / e.duration.max(1) as f32;
+    let mut done = rail;
+    done.set_width(rail.width() * part);
+    ui.painter().rect_filled(done, 3.0, TEXT);
+    if r.is_pointer_button_down_on()
+        && let Some(q) = r.interact_pointer_pos()
+    {
+        let k = ((q.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        e.cursor.move_to((k * e.duration as f32) as u64);
+        e.scrubbing = true;
+    }
+}
+fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32, full_w: f32) {
+    let t = &e.tracks[i];
+    let p = ui.painter_at(lane);
+    p.rect_filled(lane, 4.0, LANE);
+    let dim = if t.muted { 0.35 } else { 1.0 };
+    let x_of = |ms: u64| left + ms as f32 / e.duration as f32 * full_w;
+    let inner = |clip: Rect, shade: f32| {
+        let p = ui.painter_at(clip.intersect(lane));
+        match t.stream {
+            None => draw_film(
+                &p,
+                e.film.as_ref(),
+                clip.intersect(lane),
+                left,
+                full_w,
+                shade,
+            ),
+            Some(s) => {
+                if let Some(w) = e.waves.get(&s) {
+                    draw_wave(
+                        &p,
+                        w,
+                        clip.intersect(lane),
+                        left,
+                        full_w,
+                        t.vol,
+                        WAVE.gamma_multiply(shade),
+                    );
+                }
+            }
+        }
+    };
+    inner(lane, 0.16 * dim);
+    let moving = e
+        .drag
+        .as_ref()
+        .is_some_and(|d| d.items.iter().any(|n| n.0 == i));
+    for (j, [a, b]) in t.parts.iter().enumerate() {
+        let r = Rect::from_min_max(pos2(x_of(*a), lane.top()), pos2(x_of(*b), lane.bottom()));
+        if !r.intersects(lane) {
+            continue;
+        }
+        p.rect_filled(r, 4.0, PART);
+        inner(r, dim);
+        let on = e.track == i && e.part == j;
+        let c = if on { ACCENT } else { EDGE };
+        p.rect_stroke(
+            r,
+            4.0,
+            pen(if on { 2.0 } else { 1.0 }, c),
+            StrokeKind::Inside,
+        );
+        let w = 11f32.min(r.width() / 3.0);
+        if on || hovered {
+            for (x, sign) in [(r.left(), 1.0), (r.right(), -1.0)] {
+                let h = Rect::from_two_pos(pos2(x, r.top()), pos2(x + w * sign, r.bottom()));
+                p.rect_filled(h, 4.0, c);
+                let m = pos2(x + w / 2.0 * sign, r.center().y);
+                p.vline(
+                    m.x,
+                    egui::Rangef::new(m.y - 6.0, m.y + 6.0),
+                    pen(1.5, if on { BG } else { TEXT }),
+                );
+            }
+        }
+        if (hovered || moving) && r.width() > 70.0 {
+            let text = format!("{:.1} s", (b - a) as f64 / 1000.0);
+            let tw = width(&p, &text, num(12.0));
+            let c = r.intersect(lane).center();
+            p.rect_filled(
+                Rect::from_center_size(c, vec2(tw + 12.0, 18.0)),
+                4.0,
+                Color32::from_black_alpha(190),
+            );
+            p.text(c, Align2::CENTER_CENTER, text, num(12.0), TEXT);
+        }
+    }
+}
+fn draw_wave(
+    p: &egui::Painter,
+    points: &[u8],
+    area: Rect,
+    left: f32,
+    full_w: f32,
+    vol: f32,
+    color: Color32,
+) {
+    if points.is_empty() || !area.is_positive() {
+        return;
+    }
+    let n = points.len() as f32;
+    let mut m = egui::Mesh::default();
+    let mut x = left + ((area.left() - left) / 3.0).floor() * 3.0;
+    while x < area.right() {
+        let from = ((x - left) / full_w * n).max(0.0) as usize;
+        let to = (((x + 3.0 - left) / full_w * n) as usize)
+            .max(from + 1)
+            .min(points.len());
+        if let Some(v) = points.get(from..to).and_then(|s| s.iter().max()) {
+            let h = (f32::from(*v) / 255.0 * vol).min(1.0) * (area.height() - 8.0);
+            let r = Rect::from_center_size(pos2(x + 1.0, area.center().y), vec2(2.0, h.max(1.0)));
+            m.add_colored_rect(r, color);
+        }
+        x += 3.0;
+    }
+    p.add(m);
+}
+fn draw_film(
+    p: &egui::Painter,
+    film: Option<&egui::TextureHandle>,
+    area: Rect,
+    left: f32,
+    full_w: f32,
+    shade: f32,
+) {
+    let Some(film) = film else { return };
+    let n = FILM.0 as f32;
+    let span = full_w / n;
+    let w = ROW * FILM.1 as f32 / FILM.2 as f32;
+    let tint = Color32::WHITE.gamma_multiply(shade);
+    let mut m = egui::Mesh::with_texture(film.id());
+    for i in 0..FILM.0 {
+        let start = left + span * i as f32;
+        let mut x = start;
+        // Repeated instead of stretched when zoomed in.
+        while x < start + span - 0.5 {
+            let r = Rect::from_min_size(pos2(x, area.top()), vec2(w.min(start + span - x), ROW));
+            if r.intersects(area) {
+                let u = i as f32 / n;
+                let uv = Rect::from_min_max(pos2(u, 0.0), pos2(u + r.width() / w / n, 1.0));
+                m.add_rect_with_uv(r, uv, tint);
+            }
+            x += w;
+        }
+    }
+    p.add(m);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn t(parts: &[[u64; 2]]) -> Track {
+        Track {
+            name: "Game".into(),
+            stream: Some(1),
+            vol: 1.0,
+            muted: false,
+            parts: parts.to_vec(),
+        }
+    }
+    #[test]
+    fn edges_stop_at_neighbours_and_keep_a_tenth_of_a_second() {
+        let mut a = t(&[[0, 2000], [3000, 5000]]);
+        a.set_edge(0, true, 4000, 6000);
+        assert_eq!(a.parts[0], [0, 3000]);
+        a.set_edge(1, false, 1, 6000);
+        assert_eq!(a.parts[1], [3000, 5000]);
+        a.set_edge(1, true, 0, 6000);
+        assert_eq!(a.parts[1], [3000, 3100]);
+        a.set_edge(1, true, 9000, 6000);
+        assert_eq!(a.parts[1], [3000, 6000]);
+        a.set_edge(0, false, 5000, 6000);
+        assert_eq!(a.parts[0], [2900, 3000]);
+    }
+    #[test]
+    fn splitting_and_marking_from_the_line() {
+        let mut a = t(&[[0, 6000]]);
+        assert!(a.split(2000) && !a.split(2050) && !a.split(0));
+        assert_eq!(a.parts, [[0, 2000], [2000, 6000]]);
+        assert_eq!(joined(&a.parts), [[0, 6000]]);
+        a.edge_here(false, 3000, 6000);
+        assert_eq!(a.parts, [[0, 2000], [3000, 6000]]);
+        // In the gap, End here belongs to the part before it.
+        a.edge_here(true, 2500, 6000);
+        assert_eq!(a.parts[0], [0, 2500]);
+    }
+    #[test]
+    fn positions_skip_the_gaps() {
+        let p = [[1000, 2000], [4000, 6000]];
+        assert_eq!(
+            [0, 1500, 3000, 4500, 9000].map(|x| to_result(&p, x)),
+            [0, 500, 1000, 1500, 3000]
+        );
+        assert_eq!(
+            [0, 999, 1000, 2999, 5000].map(|x| to_source(&p, x)),
+            [1000, 1999, 4000, 5999, 6000]
+        );
+        assert_eq!(fit([1920, 1080], [960, 540]), [960, 540]);
+        assert_eq!(fit([1080, 1920], [960, 540]), [304, 540]);
+    }
+}

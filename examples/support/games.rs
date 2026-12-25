@@ -1,0 +1,400 @@
+//! The game chosen at the top left: connecting it, keeping replay on for it, and
+//! naming clips after it.
+use super::*;
+use app_desktop::same_program;
+use replay_clip_core::{
+    compositor_runtime as rt,
+    game_finder::{Finder, Game, known},
+};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const FILE: &str = ".replay-games-v1.json";
+const EVERY: Duration = Duration::from_secs(2);
+/// A game that restarts within this time just continues.
+const CLOSED: Duration = Duration::from_secs(60);
+const TRIES: u32 = 5;
+
+#[derive(Default)]
+pub(crate) struct Games {
+    finder: Finder,
+    due: Option<Instant>,
+    /// Process of the open game that was already acted on, so stopping by hand is
+    /// respected until the game is opened again.
+    seen: Option<u32>,
+    /// A window must still be there on the next look: start-up pictures are not.
+    fresh: Option<usize>,
+    /// Whole-screen sources go off once the chosen game is connected.
+    swap: bool,
+    /// Since when everything being filmed is closed.
+    gone: Option<Instant>,
+    /// What is being captured right now, for the names of the clips.
+    playing: Option<String>,
+    was_capturing: bool,
+    /// The person, or the switch for their game, wants replay on. Only they end it.
+    pub(crate) want: bool,
+    /// Since when it has really been running.
+    on_since: Option<Instant>,
+    was_on: bool,
+    tries: u32,
+    retry: Option<Instant>,
+}
+impl Games {
+    pub(crate) fn carry(&self) -> Value {
+        json!({"seen": self.seen, "swap": self.swap, "playing": self.playing,
+            "want": self.want, "was_on": self.was_on})
+    }
+    pub(crate) fn adopt(&mut self, v: &Value) {
+        self.seen = v["seen"].as_u64().map(|n| n as u32);
+        self.swap = v["swap"] == true;
+        self.playing = v["playing"].as_str().map(str::to_owned);
+        self.want = v["want"] == true;
+        self.was_on = v["was_on"] == true;
+        (self.on_since, self.retry, self.gone) = (None, None, None);
+    }
+    pub(crate) fn first_try(&mut self) {
+        self.tries = 1;
+    }
+    pub(crate) fn wanted(&mut self, on: bool) {
+        self.want = on;
+        (self.was_on, self.tries, self.retry, self.on_since) = (false, 0, None, None);
+    }
+}
+
+// ------------------------------------------------------- names kept beside clips
+/// File name of each clip and the game in it. Empty when there is no such file.
+pub(crate) fn names(folder: &Path) -> HashMap<String, String> {
+    let all = bookmarks::read(folder, FILE).unwrap_or_default();
+    all.into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+        .collect()
+}
+pub(crate) fn set_name(clip: &Path, game: Option<&str>) -> std::io::Result<()> {
+    let (folder, file) = bookmarks::parts(clip)?;
+    let mut all = bookmarks::read(folder, FILE)?;
+    match game {
+        Some(g) => all.insert(file, json!(g)),
+        None if all.remove(&file).is_none() => return Ok(()),
+        None => None,
+    };
+    bookmarks::write(folder, FILE, all)
+}
+pub(crate) fn name_of(clip: &Path) -> Option<String> {
+    let (folder, file) = bookmarks::parts(clip).ok()?;
+    let mut all = bookmarks::read(folder, FILE).ok()?;
+    all.remove(&file)?.as_str().map(str::to_owned)
+}
+
+impl App {
+    /// The game behind a window, for the names of clips.
+    pub(crate) fn game_of(&mut self, pid: u32, title: &str) -> Option<(PathBuf, Game)> {
+        let p = window_targets::program_of(pid)?;
+        let own = self.extras.games.iter().any(|g| same_program(g, &p));
+        let found = self.games.finder.game(&p, title);
+        if own {
+            let name = found.map_or_else(|| stem(&p), |g| g.name);
+            return Some((p, Game { name, sure: true }));
+        }
+        Some((p, found?))
+    }
+    pub(crate) fn preset_name(&self) -> Option<String> {
+        let p = &self.extras.preset;
+        (!p.is_empty()).then(|| match Path::new(p).is_absolute() {
+            true => stem(Path::new(p)),
+            false => p.clone(),
+        })
+    }
+    /// The chosen game is not open yet and replay starts with it.
+    pub(crate) fn replay_waiting(&self) -> bool {
+        self.games.want && !self.studio.replaying()
+    }
+    /// True while it is worth looking for the chosen game.
+    pub(crate) fn games_wanted(&self) -> bool {
+        self.desktop.enabled
+            && (!self.extras.preset.is_empty() || self.active())
+            // A test copy only ever looks at its own generated window.
+            && (self.prefs_path.is_some() || self.qa_title.is_some())
+    }
+    /// A game picked at the top left. It connects now, or as soon as it opens.
+    pub(crate) fn choose_preset(&mut self, id: String) {
+        self.extras.preset = id;
+        self.save_all_preferences();
+        let Some(name) = self.preset_name() else {
+            return;
+        };
+        self.games.act_again();
+        self.games.swap = true;
+        if let Some(w) = self.find_preset(&live_studio::list_windows(self.qa_title.as_deref())) {
+            self.connect_game(&w, &name);
+        } else if self.active() {
+            self.note = Some(format!("Switches to {name} when it opens"));
+        } else {
+            self.studio.expect_game(&name);
+            self.studio.hide_screens();
+        }
+        self.studio.preview = true;
+    }
+    /// One window that is not on the list.
+    pub(crate) fn choose_window(&mut self, w: &WindowTarget) {
+        match self.studio.set_game(w, &w.title) {
+            Ok(()) => {
+                self.leave_preset();
+                self.studio.hide_screens();
+            }
+            Err(e) => self.note = Some(format!("That window cannot be captured: {e}")),
+        }
+    }
+    pub(crate) fn choose_screen(&mut self, d: replay_clip_core::display_targets::DisplayTarget) {
+        self.leave_preset();
+        self.studio.set_screen(d);
+    }
+    fn leave_preset(&mut self) {
+        self.games.swap = false;
+        self.studio.preview = true;
+        if !self.extras.preset.is_empty() {
+            self.extras.preset.clear();
+            self.save_all_preferences();
+        }
+    }
+    pub(crate) fn add_game(&mut self, w: &WindowTarget) {
+        let Some(p) = window_targets::program_of(w.pid) else {
+            self.note = Some("Windows does not say which program that is".into());
+            return;
+        };
+        if !self.extras.games.iter().any(|g| same_program(g, &p)) {
+            if self.extras.games.len() >= 64 {
+                self.note = Some("The list is full".into());
+                return;
+            }
+            self.extras.games.push(p.clone());
+        }
+        self.choose_preset(p.to_string_lossy().into_owned());
+    }
+    pub(crate) fn is_preset(&self, id: &str, w: &WindowTarget) -> bool {
+        let Some(p) = window_targets::program_of(w.pid) else {
+            return false;
+        };
+        if Path::new(id).is_absolute() {
+            same_program(Path::new(id), &p)
+        } else {
+            known(&p, &w.title) == Some(id)
+        }
+    }
+    fn find_preset(&self, list: &[WindowTarget]) -> Option<WindowTarget> {
+        let id = &self.extras.preset;
+        let hit = |w: &&WindowTarget| big(w) && self.is_preset(id, w);
+        (!id.is_empty()).then(|| list.iter().find(hit).cloned())?
+    }
+    fn connect_game(&mut self, w: &WindowTarget, name: &str) {
+        if let Err(e) = self.studio.set_game(w, name) {
+            self.note = Some(format!("{name} could not be captured: {e}"));
+            return;
+        }
+        if std::mem::take(&mut self.games.swap) {
+            self.studio.hide_screens();
+        }
+        self.games.gone = None;
+        if self.games.seen.replace(w.pid) == Some(w.pid) {
+            return;
+        }
+        if self.extras.game_auto && !self.studio.replaying() && !self.games.want {
+            if self.extras.game_sound && self.audio_plan.sources().is_empty() {
+                self.use_last_sound();
+            }
+            self.games.wanted(true);
+            if self.note.is_none() {
+                self.note = Some(format!("{name} is open. Replay is on"));
+            }
+        }
+    }
+    /// Connects the chosen game, follows it when it swaps windows, and ends a
+    /// capture some time after everything in it was closed.
+    pub(crate) fn watch_games(&mut self) {
+        let capturing = self.active();
+        let turned = std::mem::replace(&mut self.games.was_capturing, capturing) != capturing;
+        if !turned && self.games.due.is_some_and(|t| t.elapsed() < EVERY) {
+            return;
+        }
+        self.games.due = Some(Instant::now());
+        self.note_playing(capturing);
+        if !self.games_wanted() || self.studio.stopping() {
+            return;
+        }
+        if let Some(name) = self.preset_name() {
+            let list = live_studio::list_windows(self.qa_title.as_deref());
+            let found = self.find_preset(&list);
+            let bound = self.studio.game_window().filter(|b| b.2);
+            // The connected window is fine while it shows, or while nothing better does.
+            let shown = |h: usize| list.iter().any(|w| w.hwnd == h && big(w));
+            let better = found.filter(|w| match bound {
+                Some((_, h, _)) => h != w.hwnd && !shown(h) || self.games.swap,
+                None => true,
+            });
+            if let Some(w) = better {
+                if self.games.fresh.replace(w.hwnd) == Some(w.hwnd) {
+                    self.games.fresh = None;
+                    self.connect_game(&w, &name);
+                }
+            } else {
+                self.games.fresh = None;
+            }
+        }
+        if !capturing || !self.studio.all_closed() {
+            self.games.gone = None;
+            return;
+        }
+        let since = *self.games.gone.get_or_insert_with(Instant::now);
+        if since.elapsed() < CLOSED && !self.dispatch.busy() {
+            return;
+        }
+        self.games.gone = None;
+        self.games.wanted(false);
+        self.note = Some(match self.studio.recording() {
+            true => "What you were recording closed. The recording is saved".into(),
+            false => "What you were capturing closed. Replay is off".into(),
+        });
+        self.studio.stop_capture();
+    }
+    /// Turns replay on again when it ended without the person asking for that.
+    pub(crate) fn keep_replay(&mut self) {
+        let g = &mut self.games;
+        let status = self.studio.status();
+        if status.is_some_and(|s| s.replay == rt::ReplayPhase::Armed) {
+            if g.on_since.is_none() {
+                g.on_since = Some(Instant::now());
+                if g.tries > 0 && g.was_on {
+                    self.note = Some("Replay is back on".into());
+                }
+                (g.was_on, g.retry) = (true, None);
+            }
+            if g.on_since.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                g.tries = 0;
+            }
+            return;
+        }
+        if self.studio.replaying() || self.studio.stopping() {
+            return;
+        }
+        g.on_since = None;
+        if !g.want || self.desktop.exiting || self.dispatch.busy() {
+            return;
+        }
+        // Without a game to wait for, a start that never worked is not repeated; the
+        // reason is on screen.
+        if self.extras.preset.is_empty() && (!self.games.was_on || self.studio.all_closed()) {
+            self.games.want = false;
+            return;
+        }
+        if self.studio.all_closed() {
+            return; // starts with the game
+        }
+        let g = &mut self.games;
+        if g.tries >= TRIES {
+            g.wanted(false);
+            let why = self.note.take().map_or(String::new(), |n| format!(". {n}"));
+            self.note = Some(format!("Replay stopped and could not be turned on again{why}"));
+            // Nobody sees a note while the window is closed.
+            self.desktop.tell("Replay is off", "It stopped and could not be turned on again");
+            return;
+        }
+        let again = g.was_on || g.tries > 0;
+        let wait = Duration::from_secs(if again { 1 << g.tries } else { 0 });
+        if g.retry.get_or_insert_with(Instant::now).elapsed() < wait {
+            return;
+        }
+        (g.tries, g.retry) = (g.tries + 1, None);
+        self.start_replay();
+    }
+    fn note_playing(&mut self, capturing: bool) {
+        if !capturing {
+            // Clips can still be on their way to disk.
+            let writing = self.studio.stopping() || self.dispatch.busy();
+            if !writing && !self.studio.recording() {
+                self.games.playing = None;
+            }
+            return;
+        }
+        for (pid, title) in self.studio.filmed_windows() {
+            if let Some((_, g)) = self.game_of(pid, &title) {
+                self.games.playing = Some(g.name);
+                return;
+            }
+        }
+        if self.studio.films_a_screen() {
+            for w in live_studio::list_windows(self.qa_title.as_deref()) {
+                if let Some((_, g)) = self.game_of(w.pid, &w.title).filter(|(_, g)| g.sure) {
+                    self.games.playing = Some(g.name);
+                    return;
+                }
+            }
+        }
+    }
+    /// Call before the Library is read again, so the new clip has its name.
+    pub(crate) fn name_clip(&mut self, clip: &Path) {
+        if let Some(g) = self.games.playing.clone()
+            && let Err(e) = set_name(clip, Some(&g))
+        {
+            self.note = Some(format!("The game's name was not saved: {e}"));
+        }
+    }
+}
+impl Games {
+    /// Looks at the open game once more, after the setting changed.
+    pub(crate) fn act_again(&mut self) {
+        self.seen = None;
+        self.due = None;
+        wake();
+    }
+}
+fn stem(p: &Path) -> String {
+    p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+/// Start-up pictures and small tool windows are not the game itself.
+fn big(w: &WindowTarget) -> bool {
+    window_targets::size(w.hwnd).is_some_and(|(x, y)| x >= 640 && y >= 480)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_clip_keeps_its_game_until_it_is_deleted() {
+        let d = std::env::temp_dir().join(format!("replay-game-names-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (a, b) = (d.join("a.mp4"), d.join("b.mp4"));
+        for p in [&a, &b] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        set_name(&a, None).unwrap();
+        assert!(!d.join(FILE).exists());
+        set_name(&a, Some("Fortnite")).unwrap();
+        set_name(&b, Some("Roblox")).unwrap();
+        assert_eq!(name_of(&a).as_deref(), Some("Fortnite"));
+        assert_eq!(names(&d).len(), 2);
+        std::fs::remove_file(&a).unwrap();
+        set_name(&b, Some("Puck")).unwrap();
+        assert_eq!(names(&d), HashMap::from([("b.mp4".into(), "Puck".into())]));
+        set_name(&b, None).unwrap();
+        assert!(name_of(&b).is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn a_wish_for_replay_travels_between_the_window_and_the_tray() {
+        let g = Games {
+            seen: Some(7),
+            swap: true,
+            playing: Some("Fortnite".into()),
+            want: true,
+            was_on: true,
+            ..Default::default()
+        };
+        let mut h = Games::default();
+        h.adopt(&g.carry());
+        assert_eq!((h.seen, h.swap, &h.playing), (g.seen, true, &g.playing));
+        assert!(h.want && h.was_on);
+        h.wanted(false); // a stop by hand
+        assert!(!h.want && !h.was_on);
+        h.adopt(&json!({}));
+        assert!(h.seen.is_none() && !h.want);
+    }
+}
