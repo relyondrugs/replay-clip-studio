@@ -23,6 +23,25 @@ pub struct AudioDevice {
 
 /// Snapshot of active playback and recording endpoints. Does not open or monitor them.
 pub fn list_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    // Window checks use made-up devices, so no real one is ever opened.
+    #[cfg(feature = "ui-script")]
+    if std::env::var_os("REPLAY_STUDIO_FAKE_SOUND").is_some() {
+        let long = "(SteelSeries Sonar Virtual Audio Device)";
+        return Ok([
+            ("Gaming", AudioFlow::Render),
+            ("Chat", AudioFlow::Render),
+            ("Media", AudioFlow::Render),
+            ("Aux", AudioFlow::Render),
+            ("Microphone", AudioFlow::Capture),
+            ("Stream", AudioFlow::Capture),
+        ]
+        .map(|(n, flow)| AudioDevice {
+            id: format!("test-{n}"),
+            name: format!("SteelSeries Sonar - {n} {long}"),
+            flow,
+        })
+        .to_vec());
+    }
     #[cfg(windows)]
     {
         win::list()

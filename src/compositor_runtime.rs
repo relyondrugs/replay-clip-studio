@@ -53,8 +53,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const STATUS_GAP: Duration = Duration::from_secs(1);
-/// About 30 meter updates a second, only while someone is looking.
-const METER_GAP: Duration = Duration::from_millis(33);
+/// About 60 meter updates a second, only while someone is looking.
+const METER_GAP: Duration = Duration::from_millis(16);
 /// How often finished web pages are looked for.
 const PAGE_WAIT: Duration = Duration::from_millis(12);
 
@@ -123,6 +123,8 @@ enum Command {
     Event,
     /// Someone is looking at the sound meters, so ask for levels often.
     Meters(bool),
+    /// The person asked to hear-check the chosen devices without recording.
+    Listen(bool),
     Arm(Profile),
     Record(Profile),
     RecordStop,
@@ -372,7 +374,12 @@ impl Session {
     pub fn preview(&self, fps: u32) {
         self.send(Command::Preview(fps));
     }
-    /// Reads sound levels about 30 times a second while on, once a second while off.
+    /// Opens the chosen sound devices so their meters work without recording. Only for a
+    /// button press, never by itself. Off closes them unless something records.
+    pub fn listen(&self, on: bool) {
+        self.send(Command::Listen(on));
+    }
+    /// Reads sound levels about 60 times a second while on, once a second while off.
     pub fn meters(&self, on: bool) {
         self.send(Command::Meters(on));
     }
@@ -439,6 +446,13 @@ fn read_sources(v: &serde_json::Value) -> Vec<(String, u32, u32, String)> {
     })
     .collect()
 }
+const GONE: Level = Level {
+    db: -60.0,
+    hold: -60.0,
+    sides: [-60.0; 2],
+    clip: false,
+    lost: true,
+};
 /// The recorder lists inputs as "audio-0", "audio-1" and so on, in any order.
 fn read_levels(v: &serde_json::Value) -> Vec<Level> {
     let mut list: Vec<(usize, Level)> = vec![];
@@ -461,7 +475,14 @@ fn read_levels(v: &serde_json::Value) -> Vec<Level> {
         }
     }
     list.sort_by_key(|(i, _)| *i);
-    list.into_iter().map(|(_, l)| l).collect()
+    let mut out = vec![];
+    for (i, l) in list {
+        while out.len() < i.min(16) {
+            out.push(GONE); // not found, but it keeps its place
+        }
+        out.push(l);
+    }
+    out
 }
 fn finish_save(
     done: &Receiver<Result<PathBuf, String>>,
@@ -629,6 +650,7 @@ fn run(
         engine,
         granted: HashSet::new(),
         audio: vec![],
+        missing: vec![],
         has_scene: false,
         preview: None,
         preview_wanted: 0,
@@ -679,6 +701,8 @@ struct Worker<'a> {
     engine: NativeEngine,
     granted: HashSet<(String, String)>,
     audio: Vec<(String, AudioFlow, String)>,
+    /// Inputs that were not there when asked for. The others work without them.
+    missing: Vec<usize>,
     has_scene: bool,
     preview: Option<NativePreview>,
     preview_wanted: u32,
@@ -702,7 +726,7 @@ impl Worker<'_> {
             if self.meters && next_status > Instant::now() + METER_GAP {
                 next_status = Instant::now(); // the meters were just opened
             }
-            let fast = self.meters && !self.idle();
+            let fast = self.meters;
             let wait = if self.overlay.is_some() {
                 PAGE_WAIT
             } else if fast {
@@ -739,7 +763,7 @@ impl Worker<'_> {
                 return Err("Recorder did not start in time".into());
             }
             // The preview also needs each source's real size.
-            let watched = !self.idle() || self.preview.is_some();
+            let watched = !self.idle() || self.preview.is_some() || self.meters;
             if watched && Instant::now() >= next_status {
                 let known = self.shared.state.lock().unwrap().status.sources.clone();
                 let gap = if fast {
@@ -774,7 +798,9 @@ impl Worker<'_> {
         s.status.can_save = self.ui.can_save() && self.quitting.is_none();
         if self.idle() {
             s.status.stats = RecorderStats::default();
-            s.levels.clear();
+            if !self.meters {
+                s.levels.clear();
+            }
         }
         drop(s);
         if changed {
@@ -794,7 +820,13 @@ impl Worker<'_> {
             Command::Audio(a) => return self.routes(a),
             Command::Event => (),
             Command::Preview(fps) => self.preview_wanted = fps,
-            Command::Meters(on) => self.meters = on,
+            Command::Listen(on) => {
+                self.engine
+                    .command(self.ui.gate_mut(), EngineCommand::Watch(on))?;
+            }
+            Command::Meters(on) => {
+                self.meters = on;
+            }
             Command::Arm(p) => {
                 self.ui.arm(&mut self.engine, p)?;
                 self.starting = Some(Instant::now());
@@ -1006,33 +1038,58 @@ impl Worker<'_> {
                 )
             })
             .collect();
-        if wanted != self.audio {
+        if wanted != self.audio || self.idle() && !self.missing.is_empty() {
             if !self.idle() {
                 return Err("Stop replay and recording before changing sound devices".into());
             }
             self.audio.clear();
+            self.missing.clear();
             for (i, a) in inputs.iter().enumerate() {
                 let flow = match a.selection.device.flow {
                     AudioFlow::Render => Flow::Render,
                     AudioFlow::Capture => Flow::Capture,
                 };
-                endpoints::approve_exact(
+                // One device that is switched off must not silence the microphone.
+                if let Err(e) = endpoints::approve_exact(
                     &mut self.engine,
                     self.ui.gate_mut(),
                     &format!("audio-{i}"),
                     &a.selection.device.id,
                     flow,
-                )
-                .map_err(|e| format!("{}: {e}", a.selection.label))?;
+                ) {
+                    if !e.contains("unavailable") {
+                        return Err(format!("{}: {e}", a.selection.label));
+                    }
+                    self.missing.push(i);
+                }
+            }
+            if !self.missing.is_empty() {
+                let names: Vec<_> = self
+                    .missing
+                    .iter()
+                    .map(|i| inputs[*i].selection.label.as_str())
+                    .collect();
+                self.shared.notice(Notice::Problem(format!(
+                    "{} not found. {}",
+                    names.join(", "),
+                    match names.len() == inputs.len() {
+                        true => "Nothing records sound until you change the device",
+                        false => "Other sound still works",
+                    }
+                )));
             }
         }
+        let here = |(i, _): &(usize, AudioInput)| !self.missing.contains(i);
         self.shared.state.lock().unwrap().roles = inputs
             .iter()
-            .map(|a| role(&a.selection.label, a.selection.device.flow))
+            .enumerate()
+            .filter(|(i, _)| !self.missing.contains(i))
+            .map(|(_, a)| role(&a.selection.label, a.selection.device.flow))
             .collect();
         let routes = inputs
             .into_iter()
             .enumerate()
+            .filter(here)
             .map(|(i, a)| AudioRoute {
                 id: format!("audio-{i}"),
                 label: a.selection.label,
@@ -1101,7 +1158,12 @@ impl Worker<'_> {
                         id.clone_from(ours);
                     }
                 }
-                let levels = read_levels(&v["levels"]);
+                let mut levels = read_levels(&v["levels"]);
+                if let Some(last) = self.missing.iter().max()
+                    && levels.len() <= *last
+                {
+                    levels.resize(last + 1, GONE);
+                }
                 let moved = self.meters && levels != s.levels || sources != s.status.sources;
                 s.status.sources = sources;
                 s.levels = levels;
@@ -1212,6 +1274,9 @@ mod tests {
         assert_eq!((l[1].db, l[1].hold, l[1].clip), (-12.5, -3.0, true));
         assert_eq!(l[1].sides, [-12.5, -20.0]);
         assert!(read_levels(&serde_json::Value::Null).is_empty());
+        // The first device is missing: the microphone's level stays the microphone's.
+        let l = read_levels(&serde_json::json!([{"id": "audio-1", "peak": -12.5}]));
+        assert_eq!((l[0].lost, l[1].lost, l[1].db), (true, false, -12.5));
     }
     #[test]
     fn unsupported_options_never_reach_the_recorder() {

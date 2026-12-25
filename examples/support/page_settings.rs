@@ -895,16 +895,42 @@ fn option(ui: &mut Ui, name: &str, about: &str, add: impl FnOnce(&mut Ui)) {
 }
 fn option_in(ui: &mut Ui, name: &str, about: &str, color: Color32, add: impl FnOnce(&mut Ui)) {
     let w = ui.available_width();
+    // A wide control goes under its text when both do not fit side by side.
+    let known = ui.id().with(("option", name));
+    let wide = ui.data(|d| d.get_temp::<f32>(known)).unwrap_or(0.0);
+    let least = width(ui.painter(), name, bold(14.5)).max(if about.is_empty() { 0.0 } else { 170.0 });
+    let under = w - wide - 24.0 < least;
+    if under {
+        let text = ui
+            .painter()
+            .layout(about.to_owned(), body(13.5), color, w);
+        let h = if about.is_empty() { 34.0 } else { text.size().y + 32.0 };
+        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let p = ui.painter();
+        let at = r.min + vec2(0.0, 18.0);
+        line(p, at, Align2::LEFT_CENTER, name, bold(14.5), TEXT, w);
+        p.galley(r.min + vec2(0.0, 29.0), text, color);
+    }
     let top = ui.cursor().min;
     // The control first, so the text knows how much room is left.
     let mut right = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(name)
-            .max_rect(Rect::from_min_size(top, vec2(w, 56.0)))
+            .max_rect(Rect::from_min_size(top, vec2(w, if under { 44.0 } else { 56.0 })))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     add(&mut right);
-    let room = (w - right.min_rect().width() - 24.0).max(120.0);
+    let needs = right.min_rect().width();
+    if (needs - wide).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(known, needs));
+        ui.ctx().request_discard("a setting changed its width");
+    }
+    if under {
+        let (r, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
+        hline(ui.painter(), r, r.bottom());
+        return;
+    }
+    let room = (w - needs - 24.0).max(120.0);
     let text = ui
         .painter()
         .layout(about.to_owned(), body(13.5), color, room);

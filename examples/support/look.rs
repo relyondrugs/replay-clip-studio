@@ -628,6 +628,17 @@ pub(crate) fn track(
 
 /// A list row: icon, name and whatever `after` draws at the right.
 pub(crate) fn row(ui: &mut Ui, ico: &str, text: &str, on: bool, h: f32) -> Response {
+    row_with(ui, ico, text, on, h, 6.0)
+}
+/// `keep` is the room at the right for something else, such as a count.
+pub(crate) fn row_with(
+    ui: &mut Ui,
+    ico: &str,
+    text: &str,
+    on: bool,
+    h: f32,
+    keep: f32,
+) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, text));
     row_back(ui, &r, on);
@@ -649,7 +660,7 @@ pub(crate) fn row(ui: &mut Ui, ico: &str, text: &str, on: bool, h: f32) -> Respo
         text,
         body(14.0),
         TEXT,
-        rect.right() - x - 6.0,
+        rect.right() - x - keep,
     );
     r
 }
@@ -709,7 +720,9 @@ pub(crate) struct Item<'a> {
 }
 fn item_row(ui: &mut Ui, text: &str, o: Item) -> Response {
     let font = body(14.0);
-    let mut w = 16.0 + 16.0 + 9.0 + width(ui.painter(), text, font.clone());
+    const WIDEST: f32 = 280.0; // long device names must not cover the page
+    let full = width(ui.painter(), text, font.clone());
+    let mut w = 16.0 + 16.0 + 9.0 + full.min(WIDEST);
     if !o.key.is_empty() {
         w += 27.0 + width(ui.painter(), o.key, num(13.0));
     }
@@ -738,18 +751,23 @@ fn item_row(ui: &mut Ui, text: &str, o: Item) -> Response {
         let shade = if o.off { c } else { MUTED };
         icon(p, pos2(rect.left() + 16.0, y), 15.0, ico, shade);
     }
-    p.text(
+    line(
+        p,
         pos2(rect.left() + 33.0, y),
         Align2::LEFT_CENTER,
         text,
         font,
         c,
+        full.min(WIDEST) + 1.0,
     );
     let right = rect.right() - 8.0;
     if o.sub {
         icon(p, pos2(right - 6.0, y), 14.0, "right", MUTED);
     } else if !o.key.is_empty() {
         p.text(pos2(right, y), Align2::RIGHT_CENTER, o.key, num(13.0), DIM);
+    }
+    if full > WIDEST {
+        return r.on_hover_text(text);
     }
     r
 }
@@ -778,7 +796,7 @@ pub(crate) fn submenu(ui: &mut Ui, text: &str, mut o: Item, add: impl FnOnce(&mu
     o.sub = true;
     let r = item_row(ui, text, o);
     if !o.off {
-        egui::containers::menu::SubMenu::new().show(ui, &r, |ui| menu_body(ui, add));
+        egui::containers::menu::SubMenu::new().show(ui, &r, |ui| menu_body(ui, f32::INFINITY, add));
     }
 }
 pub(crate) fn menu_title(ui: &mut Ui, text: &str) {
@@ -801,9 +819,9 @@ pub(crate) fn menu_line(ui: &mut Ui) {
         pen(1.0, POP_LINE),
     );
 }
-fn menu_body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+fn menu_body(ui: &mut Ui, most: f32, add: impl FnOnce(&mut Ui)) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    let tall = ui.ctx().content_rect().height() - 40.0;
+    let tall = ui.ctx().content_rect().height().min(most + 40.0) - 40.0;
     egui::ScrollArea::vertical()
         .max_height(tall)
         // Full height first; the menu then moves up instead of being cut.
@@ -816,16 +834,19 @@ fn menu_style() -> egui::containers::menu::MenuConfig {
 }
 /// Opens under a button when it is clicked.
 pub(crate) fn drop_menu(button: &Response, add: impl FnOnce(&mut Ui)) {
+    // It opens where there is most room and scrolls there, never over its button.
+    let page = button.ctx.content_rect();
+    let most = (page.bottom() - button.rect.bottom()).max(button.rect.top() - page.top()) - 30.0;
     egui::Popup::menu(button)
         .gap(4.0)
         .info(egui::UiStackInfo::new(egui::UiKind::Menu).with_tag_value(
             egui::containers::menu::MenuConfig::MENU_CONFIG_TAG,
             menu_style(),
         ))
-        .show(|ui| menu_body(ui, add));
+        .show(|ui| menu_body(ui, most.max(120.0), add));
 }
 pub(crate) fn right_menu(on: &Response, add: impl FnOnce(&mut Ui)) {
-    egui::Popup::context_menu(on).show(|ui| menu_body(ui, add));
+    egui::Popup::context_menu(on).show(|ui| menu_body(ui, f32::INFINITY, add));
 }
 
 /// The mark, for the title bar and taskbar: two orange arrows on near-black.

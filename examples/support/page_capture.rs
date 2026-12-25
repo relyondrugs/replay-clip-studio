@@ -149,8 +149,14 @@ impl Meter {
         for i in 0..2 {
             let v = input[i];
             let l = &mut self.level[i];
-            *l = if v >= *l { v } else { v.max(*l - fall * dt) };
-            moving |= *l > v + 0.01;
+            // Up within about two pictures, down at a steady speed.
+            *l = if v >= *l {
+                let next = *l + (v - *l) * (1.0 - (-dt / 0.012).exp());
+                if v - next < 0.1 { v } else { next }
+            } else {
+                v.max(*l - fall * dt)
+            };
+            moving |= (*l - v).abs() > 0.01;
             if v >= self.peak[i] || now.duration_since(self.since[i]).as_secs() >= 20 {
                 (self.peak[i], self.since[i]) = (v, now);
             }
@@ -172,6 +178,15 @@ fn zone(db: f32) -> usize {
         _ => 0,
     }
 }
+/// Test builds only: writes how many meter pictures were drawn.
+#[cfg(feature = "ui-script")]
+fn count_meter() {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if let Some(f) = std::env::var_os("REPLAY_STUDIO_METER_LOG") {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::write(f, n.to_string());
+    }
+}
 fn paint_meter(p: &egui::Painter, area: Rect, up: bool, m: &Meter, muted: bool) {
     const LIT: [u32; 3] = [0x4cc764, 0xe8c13a, 0xee4b3c];
     const DARK: [u32; 3] = [0x17301c, 0x362e13, 0x381815];
@@ -182,26 +197,38 @@ fn paint_meter(p: &egui::Painter, area: Rect, up: bool, m: &Meter, muted: bool) 
         true => (area.height(), area.width()),
         false => (area.width(), area.height()),
     };
-    let n = (len / 4.0).floor().max(1.0) as usize;
     let bar = ((thick - 2.0) / 2.0).max(1.0);
+    let to = |db: f32| (1.0 - db / FLOOR).clamp(0.0, 1.0) * len;
     for side in 0..2 {
-        let peak = ((m.peak[side] - FLOOR) / -FLOOR * n as f32).floor() as usize;
-        for i in 0..n {
-            let low = FLOOR * (1.0 - i as f32 / n as f32);
-            let z = zone(low - FLOOR / n as f32 / 2.0);
-            let on =
-                m.level[side] > low + 0.01 || i == peak.min(n - 1) && m.peak[side] > FLOOR + 1.0;
-            let at = i as f32 * 4.0;
-            let across = side as f32 * (bar + 2.0);
+        let across = side as f32 * (bar + 2.0);
+        let part = |a: f32, b: f32, c: u32| {
             let r = if up {
-                Rect::from_min_size(
-                    pos2(area.left() + across, area.bottom() - at - 3.0),
-                    vec2(bar, 3.0),
+                Rect::from_min_max(
+                    pos2(area.left() + across, area.bottom() - b),
+                    pos2(area.left() + across + bar, area.bottom() - a),
                 )
             } else {
-                Rect::from_min_size(pos2(area.left() + at, area.top() + across), vec2(3.0, bar))
+                Rect::from_min_max(
+                    pos2(area.left() + a, area.top() + across),
+                    pos2(area.left() + b, area.top() + across + bar),
+                )
             };
-            p.rect_filled(r, 0.0, rgb(if on { lit[z] } else { DARK[z] }));
+            p.rect_filled(r, 0.0, rgb(c));
+        };
+        let now = to(m.level[side]);
+        for (z, (low, high)) in [(FLOOR, -20.0), (-20.0, -9.0), (-9.0, 0.0)].into_iter().enumerate() {
+            let (a, b) = (to(low), to(high));
+            let end = now.clamp(a, b); // to a part of a pixel, so it glides
+            if end > a {
+                part(a, end, lit[z]);
+            }
+            if end < b {
+                part(end, b, DARK[z]);
+            }
+        }
+        if m.peak[side] > FLOOR + 1.0 {
+            let at = to(m.peak[side]).max(2.0);
+            part(at - 2.0, at, lit[zone(m.peak[side])]);
         }
     }
 }
@@ -2378,6 +2405,18 @@ impl App {
                 self.extras.mixer_vertical = !self.extras.mixer_vertical;
                 self.save_all_preferences();
             }
+            if !self.audio_plan.sources().is_empty() {
+                let on = self.studio.listen;
+                let tip = match on {
+                    true => "Stop checking sound",
+                    false => "Check sound without recording",
+                };
+                let shade = if on { TEXT } else { MUTED };
+                if icon_button_sized(ui, "ear", tip, 28.0, shade, on).clicked() {
+                    self.studio.listen = !on;
+                    wake();
+                }
+            }
         });
         let list = self.audio_plan.sources().to_vec();
         self.stage
@@ -2414,18 +2453,20 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if up {
-                    let w = (area.width() / list.len() as f32 - 4.0).clamp(88.0, 150.0);
+                    let w = (area.width() / list.len() as f32 - 4.0).clamp(76.0, 150.0);
+                    let bar = if (w + 4.0) * list.len() as f32 > area.width() + 4.0 { 10.0 } else { 4.0 };
                     ui.horizontal(|ui| {
                         for s in &list {
                             let (r, _) = ui
-                                .allocate_exact_size(vec2(w, area.height() - 4.0), Sense::hover());
+                                .allocate_exact_size(vec2(w, area.height() - bar), Sense::hover());
                             self.channel(ui, s, r, true);
                         }
                     });
                 } else {
+                    let bar = if list.len() as f32 * 64.0 > area.height() { 10.0 } else { 0.0 };
                     for s in &list {
                         let (r, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+                            .allocate_exact_size(vec2(ui.available_width() - bar, 62.0), Sense::hover());
                         self.channel(ui, s, r, false);
                     }
                 }
@@ -2446,7 +2487,10 @@ impl App {
         // Fast, medium and slow, in dB a second.
         let fall = [40.0 / 1.7, 20.0 / 1.7, 24.0 / 2.8][self.extras.meter_fall.min(2) as usize];
         if m.step(input, live && level.is_some_and(|l| l.clip), fall, now) {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            // About 60 pictures a second: egui takes one picture's time off this wait.
+            #[cfg(feature = "ui-script")]
+            count_meter();
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
         }
         let loud = m.loud(now);
         if loud {
@@ -2479,7 +2523,11 @@ impl App {
             name,
             body(13.5),
             shade,
-            r.width() - if up { 38.0 } else { 150.0 },
+            match up {
+                true => r.width() - 36.0,
+                false if r.width() > 330.0 => r.width() * 0.4,
+                false => r.width() - 60.0,
+            },
         );
         let red = Color32::from_rgb(0xee, 0x4b, 0x3c);
         p.circle_filled(
@@ -2524,14 +2572,13 @@ impl App {
             );
             for d in marks {
                 let x = meter.right() - d / FLOOR * meter.width();
+                if r.width() <= 330.0 || x - 12.0 < t.right() + 18.0 {
+                    continue; // the name is there
+                }
                 p.text(
                     pos2(x, r.top() + 11.0),
                     Align2::CENTER_CENTER,
-                    if r.width() > 330.0 {
-                        format!("{d:.0}")
-                    } else {
-                        String::new()
-                    },
+                    format!("{d:.0}"),
                     num(11.0),
                     DIM,
                 );
@@ -2778,8 +2825,12 @@ mod tests {
     fn meters_rise_at_once_fall_like_obs_and_hold_the_peak() {
         let t = Instant::now();
         let mut m = Meter::new(t);
-        assert!(!m.step([-6.0, -12.0], false, 20.0 / 1.7, t));
+        assert!(m.step([-6.0, -12.0], false, 20.0 / 1.7, t));
+        for i in 1..=7 {
+            m.step([-6.0, -12.0], false, 20.0 / 1.7, t + Duration::from_micros(i * 16_667));
+        }
         assert_eq!(m.level, [-6.0, -12.0]);
+        let t = t + Duration::from_micros(7 * 16_667);
         // 1.7 s of silence, drawn at 60 pictures a second.
         for i in 1..=102 {
             assert!(m.step(

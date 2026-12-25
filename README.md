@@ -13,7 +13,7 @@ Download `Replay Clip Studio.exe` from the Releases page and open it. It is one 
 ## Clip a game
 
 1. Choose your game at the top left. If it is not open yet, the app waits for it.
-2. Under Sound, press + to add your game sound or microphone.
+2. Under Sound, press + to add your game sound or microphone. The headphones button shows their levels without recording.
 3. Turn on Replay buffer.
 4. Press Ctrl+Shift+F9, or Save clip.
 

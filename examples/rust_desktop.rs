@@ -400,6 +400,8 @@ struct App {
     /// A message for the person; shown for a moment at the bottom.
     note: Option<String>,
     toast: Option<(String, Instant)>,
+    /// Free part of the title bar, for short messages.
+    toast_room: Rect,
     ask: Option<Question>,
     qa_title: Option<String>,
     studio: live_studio::Studio,
@@ -719,7 +721,11 @@ impl App {
                 None => "Pick a game".into(),
             }
         });
-        let game: String = game.chars().take(26).collect();
+        let most = if bar.width() < 1010.0 { 15 } else { 26 };
+        let game = match game.chars().count() > most {
+            true => format!("{}…", game.chars().take(most - 1).collect::<String>().trim_end()),
+            false => game,
+        };
         let b = button(
             ui,
             &game,
@@ -829,9 +835,12 @@ impl App {
         } else {
             "Start recording"
         };
+        let pills = b.rect.right();
         if b.on_hover_text(tip).clicked() {
             self.toggle_recording();
         }
+        let end = if bar.width() >= 1180.0 { x - 160.0 } else { x };
+        self.toast_room = Rect::from_x_y_ranges(pills + 12.0..=end - 12.0, bar.y_range());
         if bar.width() >= 1180.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let s = status.as_ref().filter(|s| s.busy() && s.stats.height > 0);
@@ -917,16 +926,30 @@ impl App {
         }
         let fade = (t / 0.16).min((life - t) / 0.2).clamp(0.0, 1.0);
         let screen = ctx.content_rect();
+        // In the free part of the title bar when it fits there. Otherwise over the
+        // picture or the clips, never over the sound, replay or editor controls.
+        let font = bold(14.0);
+        let long = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, BG).size().x) + 32.0;
+        let away = 10.0 * (1.0 - fade);
+        let (align, at) = if long <= self.toast_room.width() {
+            (Align2::CENTER_CENTER, self.toast_room.center())
+        } else if matches!(self.view, View::Capture | View::Editor) {
+            (Align2::CENTER_TOP, pos2(screen.center().x, self.toast_room.bottom() + 12.0 - away))
+        } else {
+            (Align2::CENTER_BOTTOM, pos2(screen.center().x, screen.bottom() - 26.0 + away))
+        };
+        let tall = if align == Align2::CENTER_CENTER { 6 } else { 10 };
         egui::Area::new("toast".into())
             .order(egui::Order::Tooltip)
             .interactable(false)
-            .anchor(Align2::CENTER_BOTTOM, [0.0, -26.0 + 10.0 * (1.0 - fade)])
+            .pivot(align)
+            .fixed_pos(at)
             .show(ctx, |ui| {
                 ui.set_opacity(fade);
                 egui::Frame::new()
                     .fill(TEXT)
                     .corner_radius(7)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .inner_margin(egui::Margin::symmetric(16, tall))
                     .show(ui, |ui| {
                         ui.set_max_width((screen.width() - 80.0).min(560.0));
                         ui.label(egui::RichText::new(text).font(bold(14.0)).color(BG));
@@ -1172,6 +1195,8 @@ impl eframe::App for App {
         self.question(ctx);
         self.confirm_recycle(ctx);
         self.show_toast(ctx);
+        #[cfg(feature = "ui-script")]
+        ui_script::check_layout(ctx);
         // Last, so the narrow edge wins over anything drawn next to it.
         if !maximized
             && !full
@@ -1536,6 +1561,7 @@ fn main() -> eframe::Result {
         listening_keybind: None,
         note: prefs_note,
         toast: None,
+        toast_room: Rect::ZERO,
         ask: None,
         qa_title,
         studio,
@@ -1559,6 +1585,14 @@ fn main() -> eframe::Result {
     // The one file may have been moved since it was set to start with Windows.
     if cfg!(feature = "package") && !fixture && !is_window && app.extras.start_with_windows {
         app.apply_startup();
+    }
+    #[cfg(feature = "ui-script")]
+    if let Ok(n) = std::env::var("REPLAY_STUDIO_FAKE_SOUND") {
+        let list = replay_clip_core::audio_devices::list_audio_devices().unwrap_or_default();
+        let names = ["Game", "Chat", "Mic", "Music and Discord calls", "Aux", "Stream"];
+        for (i, name) in [0, 1, 4, 2, 3, 5].iter().zip(names).take(n.parse().unwrap_or(0)) {
+            let _ = app.audio_plan.add(&list[*i], name);
+        }
     }
     if !fixture && !app.folder.exists() {
         if let Err(err) = std::fs::create_dir(&app.folder) {

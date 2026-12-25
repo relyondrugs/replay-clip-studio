@@ -288,6 +288,9 @@ pub(crate) struct Studio {
     /// Pictures a second in the preview; the same as the recording.
     pub(crate) preview_fps: u32,
     sent_meters: bool,
+    /// Levels without recording. Only a button press turns it on; never saved.
+    pub(crate) listen: bool,
+    sent_listen: bool,
     /// Encoders the recorder reported last, kept after it closes.
     pub(crate) encoders: Vec<(String, String)>,
     pub(crate) texture: Option<egui::TextureHandle>,
@@ -333,6 +336,8 @@ impl Studio {
             sent_preview: 0,
             preview_fps: 60,
             sent_meters: false,
+            listen: false,
+            sent_listen: false,
             encoders: vec![],
             texture: None,
             canvas: vec2(1920.0, 1080.0),
@@ -403,6 +408,7 @@ impl Studio {
             self.sent_audio.clear();
             self.sent_preview = 0;
             self.sent_meters = false;
+            self.sent_listen = false;
         }
         self.flush();
         Ok(self.session.as_ref().unwrap())
@@ -524,8 +530,12 @@ impl Studio {
             self.retiring = Some(s);
         }
     }
-    /// Newest measured level per configured device; empty while nothing records.
+    /// Newest measured level per configured device; none while nobody looks.
     pub(crate) fn level(&self, device: &str) -> Option<rt::Level> {
+        #[cfg(feature = "ui-script")]
+        if let Some(l) = fake_level(device) {
+            return Some(l);
+        }
         let at = self
             .sent_audio
             .iter()
@@ -598,6 +608,13 @@ impl Studio {
         if !self.preview || !self.has_picture() {
             self.texture = None; // otherwise the last picture bridges a short pause
         }
+        let listen = self.listen && visible && !plan.sources().is_empty() && self.rest.is_none();
+        if listen && self.session.is_none() && self.retiring.is_none() {
+            if let Err(e) = self.ensure(folder, store) {
+                self.listen = false;
+                self.note = Some(format!("Sound meters unavailable: {e}"));
+            }
+        }
         let Some(s) = &self.session else {
             return notices;
         };
@@ -607,7 +624,11 @@ impl Studio {
             self.sent_preview = fps;
         }
         let status = s.status();
-        let meters = visible && status.busy();
+        let meters = visible && (status.busy() || listen);
+        if listen != self.sent_listen {
+            s.listen(listen);
+            self.sent_listen = listen;
+        }
         if meters != self.sent_meters {
             s.meters(meters);
             self.sent_meters = meters;
@@ -631,7 +652,7 @@ impl Studio {
             }
         }
         notices.extend(s.notices());
-        if status.busy() {
+        if status.busy() || listen {
             let now = self.inputs(plan);
             let same = now.len() == self.sent_audio.len()
                 && now.iter().zip(&self.sent_audio).all(|(a, b)| {
@@ -643,10 +664,11 @@ impl Studio {
             }
         }
         if let Some(why) = status.failed {
+            self.listen = false; // never opened again by itself
             self.shut_down();
             self.rest = Some(Instant::now());
             notices.push(rt::Notice::Problem(format!("Capture stopped: {why}")));
-        } else if !status.busy() && !show && !probing {
+        } else if !status.busy() && !show && !probing && !listen {
             // Nothing is using the recorder: give its memory back.
             self.shut_down();
         }
@@ -1531,6 +1553,23 @@ impl Studio {
         }
         Ok(())
     }
+}
+/// Test builds only: made-up speech, so that no real device is needed to see the meters.
+#[cfg(feature = "ui-script")]
+fn fake_level(device: &str) -> Option<rt::Level> {
+    static START: std::sync::LazyLock<Option<Instant>> = std::sync::LazyLock::new(|| {
+        std::env::var_os("REPLAY_STUDIO_FAKE_SOUND").map(|_| Instant::now())
+    });
+    let t = (*START)?.elapsed().as_secs_f32() + device.len() as f32;
+    let words = ((t * 5.0).sin() * (t * 1.3).sin()).max(0.0);
+    let db = if words > 0.05 { -38.0 + 34.0 * words } else { -60.0 };
+    Some(rt::Level {
+        db,
+        hold: db,
+        sides: [db, db - 2.0],
+        clip: false,
+        lost: device.ends_with("Stream"),
+    })
 }
 /// Test builds only: when each preview picture arrived, in milliseconds.
 #[cfg(feature = "ui-script")]

@@ -525,7 +525,7 @@ impl App {
                 .show(ui, |ui| {
                     for (name, n) in &games {
                         let on = self.library_lens.active_game.as_ref() == Some(name);
-                        let r = row(ui, "play", name, on, 36.0);
+                        let r = row_with(ui, "play", name, on, 36.0, 40.0);
                         count(ui, &r, *n);
                         if r.clicked() {
                             self.library_lens.active_game = Some(name.clone());
@@ -559,7 +559,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (name, n) in &list {
                 let on = self.library_lens.active_folder.as_ref() == Some(name);
-                let r = row(ui, "fold", name, on, 36.0);
+                let r = row_with(ui, "fold", name, on, 36.0, 40.0);
                 count(ui, &r, *n);
                 if r.clicked() {
                     self.library_lens.active_folder = Some(name.clone());
@@ -613,8 +613,9 @@ impl App {
             let one = l.active_folder.clone().or(l.active_game.clone());
             one.unwrap_or("All clips".into())
         };
+        let tight = ui.available_width() < 640.0; // icons alone fit beside the title
         let room = if selecting {
-            200.0
+            if tight { 130.0 } else { 200.0 }
         } else {
             (ui.available_width() - 440.0).max(120.0)
         };
@@ -647,34 +648,37 @@ impl App {
                     paths.sort();
                     if button(
                         ui,
-                        "Delete",
+                        if tight { "" } else { "Delete" },
                         Look {
                             icon: "trash",
                             ..Default::default()
                         },
                     )
+                    .on_hover_text("Delete")
                     .clicked()
                     {
                         self.desktop.confirm = paths.clone();
                     }
                     let b = button(
                         ui,
-                        "Put in folder",
+                        if tight { "" } else { "Put in folder" },
                         Look {
                             icon: "fold",
                             after: "down",
                             ..Default::default()
                         },
                     );
+                    let b = b.on_hover_text("Put in folder");
                     drop_menu(&b, |ui| self.folder_items(ui, &paths));
                     if button(
                         ui,
-                        "Favorite",
+                        if tight { "" } else { "Favorite" },
                         Look {
                             icon: "star",
                             ..Default::default()
                         },
                     )
+                    .on_hover_text("Favorite")
                     .clicked()
                     {
                         self.star(&paths, true);
@@ -709,7 +713,8 @@ impl App {
                 }
             });
             let w = (ui.available_width() - 8.0).clamp(100.0, 240.0);
-            if search(ui, &mut self.library_lens.query, "Search clips", w).changed() {
+            let hint = if w < 150.0 { "Search" } else { "Search clips" };
+            if search(ui, &mut self.library_lens.query, hint, w).changed() {
                 self.library_lens.changed();
             }
         });

@@ -222,6 +222,7 @@ fn command_to_json(c: &Command) -> Value {
         }
         Command::Preview(fps) => json!({"do": "preview", "fps": fps}),
         Command::Meters(on) => json!({"do": "meters", "on": on}),
+        Command::Listen(on) => json!({"do": "listen", "on": on}),
         Command::Arm(p) => json!({"do": "arm", "profile": profile_to_json(p)}),
         Command::Record(p) => json!({"do": "record", "profile": profile_to_json(p)}),
         Command::RecordStop => json!({"do": "record_stop"}),
@@ -431,6 +432,7 @@ impl Session {
                 }
                 "preview" => self.preview(num(&v["fps"])?),
                 "meters" => self.meters(v["on"].as_bool()?),
+                "listen" => self.listen(v["on"].as_bool()?),
                 "arm" => self.arm(profile_from_json(&v["profile"])?),
                 "record" => self.record(profile_from_json(&v["profile"])?),
                 "record_stop" => self.stop_recording(),

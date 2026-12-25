@@ -654,6 +654,18 @@ public:
     std::mutex gpu_draw_mu;
     std::atomic<bool> direct_gpu_pv{false};
 
+    std::atomic<bool> watch_audio{false};
+    // Called with every status request, so the meters come back after a recording.
+    void refresh_watch() {
+        std::vector<AudioChannelPlan> chs;
+        if (watch_audio.load()) {
+            std::lock_guard<std::mutex> lk(state_mu);
+            if (capture_session_busy.load()) return;
+            chs = audio_channels;
+        }
+        audio.watch(chs);
+    }
+
     void handle_command(const std::string& line) {
         if (line.empty()) return;
         Json j;
@@ -700,6 +712,9 @@ public:
                 audio_channels = chs;
             }
             emit("{\"event\":\"audio_ok\",\"count\":" + std::to_string(chs.size()) + "}");
+        } else if (cmd == "watch") {
+            watch_audio.store(j.flag("on", false));
+            refresh_watch();
         } else if (cmd == "preview") {
             bool en = j.flag("enabled", true);
             preview_enabled.store(en);
@@ -837,6 +852,7 @@ public:
             std::string path = j.str("path");
             if (!id.empty() && !path.empty()) sources.push_browser_frame(id, path);
         } else if (cmd == "status") {
+            if (watch_audio.load()) refresh_watch();
             uint64_t held_ms = 0, target_ms = 30000;
             size_t used_b = 0, cap_b = 0;
             double actual_mbps = 0.0;

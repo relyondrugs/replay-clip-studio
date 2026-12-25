@@ -153,20 +153,18 @@ class WasapiEndpoint {
     std::mutex err_mu;
     std::string err_str;
 
-    // Broadcast-grade real-time peak & RMS metering state
-    std::atomic<float> rms_db{-60.0f};
-    std::atomic<float> peak_db{-60.0f};
-    std::atomic<float> side_db[2]{{-60.0f}, {-60.0f}};
-    std::atomic<float> peak_hold_db{-60.0f};
-    std::atomic<bool> clipping{false};
-    std::atomic<int64_t> last_pkt_qpc{0};
-    std::atomic<int64_t> peak_hold_until_qpc{0};
-    std::atomic<int64_t> clip_until_qpc{0};
+    // Metering: the loudest sample per side since the last time someone looked, so no
+    // short peak is missed however often that is. The window does the falling.
+    std::mutex meter_mu;
+    float fresh[2] = {0.0f, 0.0f}, shown[2] = {0.0f, 0.0f}, block_rms = 0.0f, hold = 0.0f;
+    bool got = false, clip_seen = false;
+    int64_t last_packet = 0, hold_until = 0, clip_until = 0;
 
     std::thread worker;
     std::mutex pcm_mu;
     std::deque<float> pcm_ring; // interleaved stereo 48kHz float32
     bool filling = true; int held_back = 0; // guarded by pcm_mu
+    size_t spare = SIZE_MAX; int looks = 0; // least sound left over lately; guarded by pcm_mu
     static constexpr size_t kMaxRingSamples = 48000 * 2 * 2;
     void set_failure(std::string reason) {
         { std::lock_guard<std::mutex> lk(err_mu); err_str=std::move(reason); }
@@ -183,68 +181,19 @@ class WasapiEndpoint {
     }
 
     void update_meters_from_block(const float* samples, size_t count) {
-        int64_t now = qpc_100ns();
-        int64_t prev_t = last_pkt_qpc.exchange(now);
-        float dt_sec = (prev_t > 0 && now > prev_t) ? std::min(0.25f, float(now - prev_t) / 10000000.0f) : 0.02f;
-
-        double sum_sq = 0.0;
-        float blk_peak = 0.0f;
-        float blk_side[2] = {0.0f, 0.0f}; // interleaved stereo
+        double sum = 0.0;
+        float side[2] = {0.0f, 0.0f}; // interleaved stereo
         for (size_t i = 0; i < count; ++i) {
-            float s = samples[i];
-            float a = std::fabs(s);
-            if (a > blk_peak) blk_peak = a;
-            if (a > blk_side[i & 1]) blk_side[i & 1] = a;
-            sum_sq += double(s) * double(s);
+            const float a = std::fabs(samples[i]);
+            if (a > side[i & 1]) side[i & 1] = a;
+            sum += double(a) * double(a);
         }
-        float blk_rms = count ? float(std::sqrt(sum_sq / double(count))) : 0.0f;
-        float blk_peak_db = lin_to_db(blk_peak);
-        float blk_rms_db = lin_to_db(blk_rms);
-
-        // Instant attack, smooth 22 dB/s release (true peak ballistic metering!)
-        float cur_peak = peak_db.load();
-        float decayed_peak = std::max(-60.0f, cur_peak - 22.0f * dt_sec);
-        float new_peak = (blk_peak_db >= decayed_peak) ? blk_peak_db : decayed_peak;
-        peak_db.store(new_peak);
-        for (int c = 0; c < 2; ++c) {
-            float fallen = std::max(-60.0f, side_db[c].load() - 22.0f * dt_sec);
-            side_db[c].store(std::max(fallen, lin_to_db(blk_side[c])));
-        }
-
-        float cur_rms = rms_db.load();
-        float decayed_rms = std::max(-60.0f, cur_rms - 18.0f * dt_sec);
-        float new_rms = (blk_rms_db >= decayed_rms) ? blk_rms_db : (decayed_rms * 0.65f + blk_rms_db * 0.35f);
-        rms_db.store(new_rms);
-
-        // Peak-hold indicator holds max for 1.5s then releases cleanly
-        float hold = peak_hold_db.load();
-        if (blk_peak_db >= hold || now >= peak_hold_until_qpc.load()) {
-            peak_hold_db.store(blk_peak_db);
-            peak_hold_until_qpc.store(now + 15000000LL);
-        }
-
-        // True clipping flag ONLY when signal actually reaches >= -0.05 dBFS (0.994 linear)!
-        if (blk_peak >= 0.994f) {
-            clipping.store(true);
-            clip_until_qpc.store(now + 9000000LL); // 0.9s latch so real clips are unmistakable
-        } else if (now >= clip_until_qpc.load()) {
-            clipping.store(false);
-        }
-    }
-
-    void decay_if_quiet() {
-        int64_t now = qpc_100ns();
-        int64_t prev_t = last_pkt_qpc.load();
-        if (prev_t <= 0 || now - prev_t < 400000LL) return; // <40ms since real packet
-        float dt_sec = std::min(0.25f, float(now - prev_t) / 10000000.0f);
-        last_pkt_qpc.store(now);
-        peak_db.store(std::max(-60.0f, peak_db.load() - 22.0f * dt_sec));
-        rms_db.store(std::max(-60.0f, rms_db.load() - 18.0f * dt_sec));
-        for (auto& s : side_db) s.store(std::max(-60.0f, s.load() - 22.0f * dt_sec));
-        if (now >= peak_hold_until_qpc.load()) {
-            peak_hold_db.store(std::max(-60.0f, peak_hold_db.load() - 20.0f * dt_sec));
-        }
-        if (now >= clip_until_qpc.load()) clipping.store(false);
+        std::lock_guard<std::mutex> lk(meter_mu);
+        for (int c = 0; c < 2; ++c) fresh[c] = std::max(fresh[c], side[c]);
+        block_rms = count ? float(std::sqrt(sum / double(count))) : 0.0f;
+        clip_seen |= std::max(side[0], side[1]) >= 0.994f;
+        got = true;
+        last_packet = qpc_100ns();
     }
 
     // A device that stops (unplugged, format changed, driver restarted) is silent on
@@ -259,6 +208,37 @@ class WasapiEndpoint {
             }
         }
     }
+#ifdef RCS_STEM_TEST
+    // Made-up sound: 100 ms beeps every half second. "test-late" also stalls now and
+    // then and starts with a backlog, as a busy device does. No device is opened.
+    void run_once() {
+        TimedThread timed(L"Audio");
+        client_started.store(true); lost.store(false);
+        const int64_t t0 = qpc_100ns(); int64_t n = 0;
+        const bool late = plan.endpoint_id == "test-late";
+        while (running.load()) {
+            const int64_t behind = (qpc_100ns() - t0) / 100000 - n;
+            if (behind <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+            if (late && n % 300 == 299) std::this_thread::sleep_for(std::chrono::milliseconds(70));
+            std::vector<float> tmp(960);
+            const float loud = (n % 50) < 10 ? 0.5f : 0.0f;
+            for (int i = 0; i < 480; ++i)
+                tmp[i * 2] = tmp[i * 2 + 1] = loud * gain_lin.load() * float(sin((n * 480 + i) * 6.28318530718 * 440 / 48000));
+            ++n;
+            update_meters_from_block(tmp.data(), tmp.size());
+            std::lock_guard<std::mutex> lk(pcm_mu);
+            if (feed_encoder.load()) {
+                if (late && !primed) { primed = true; pcm_ring.insert(pcm_ring.end(), 8640, 0.0f); }
+                pcm_ring.insert(pcm_ring.end(), tmp.begin(), tmp.end());
+            }
+        }
+        client_started.store(false);
+    }
+    bool primed = false;
+public:
+    size_t waiting() { std::lock_guard<std::mutex> lk(pcm_mu); return pcm_ring.size() / 96; }
+private:
+#else
     void run_once() {
         TimedThread timed(L"Audio");
         HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -296,7 +276,9 @@ class WasapiEndpoint {
 
             DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
             if (plan.flow == "render") flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-            REFERENCE_TIME buf_dur = 250000; // 25ms low-latency buffer
+            // Room for a busy moment, such as a game loading. Sound still arrives every
+            // 10 ms, so this adds no delay.
+            REFERENCE_TIME buf_dur = 2000000;
             hr_check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_dur, 0, wfx, nullptr), "IAudioClient::Initialize");
             hr_check(client->SetEventHandle(ev), "SetEventHandle");
 
@@ -323,7 +305,7 @@ class WasapiEndpoint {
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED) throw std::runtime_error("Audio device disconnected.");
                 hr_check(hr, "IAudioCaptureClient::GetNextPacketSize");
                 if (pkt_frames == 0) {
-                    if (wait_res == WAIT_TIMEOUT || pkt_frames == 0) decay_if_quiet();
+                    (void)wait_res;
                     continue;
                 }
 
@@ -432,6 +414,7 @@ class WasapiEndpoint {
         if (ev) CloseHandle(ev);
         if (SUCCEEDED(hr_co)) CoUninitialize();
     }
+#endif
 
 public:
     explicit WasapiEndpoint(const AudioChannelPlan& p, bool encode_on) : plan(p) {
@@ -483,28 +466,50 @@ public:
             if (pcm_ring.size() < kCushion && ++held_back < 5) return;
             filling = false;
         }
-        if (pcm_ring.size() < need) { filling = true; held_back = 0; }
+        // Sound that is always left over is only delay. Take it out with a short blend.
+        spare = std::min(spare, pcm_ring.size() > need ? pcm_ring.size() - need : 0);
+        if (++looks >= 100) {
+            const size_t late = spare, blend = 480;
+            spare = SIZE_MAX; looks = 0;
+            if (late > kCushion * 2 && late != SIZE_MAX) {
+                const size_t extra = (late - kCushion) & ~size_t(1);
+                if (pcm_ring.size() >= extra + blend) {
+                    for (size_t i = 0; i < blend; ++i) {
+                        const float t = float(i / 2) / float(blend / 2);
+                        pcm_ring[i + extra] = pcm_ring[i] * (1 - t) + pcm_ring[i + extra] * t;
+                    }
+                    pcm_ring.erase(pcm_ring.begin(), pcm_ring.begin() + extra);
+                }
+            }
+        }
+        if (pcm_ring.size() < need) { filling = true; held_back = 0; spare = SIZE_MAX; looks = 0; }
         size_t avail = std::min(need, pcm_ring.size());
         if (!muted.load()) for (size_t i = 0; i < avail; ++i) mix[i] += pcm_ring[i];
         for (size_t i = 0; i < avail; ++i) pcm_ring.pop_front();
     }
 
     AudioLevel level() {
-        decay_if_quiet();
         AudioLevel l;
         l.id = plan.id;
         l.endpoint_id = plan.endpoint_id;
-        if (muted.load()) {
-            l.rms_dbfs = -60.0f;
-            l.peak_dbfs = -60.0f;
-            l.peak_hold_dbfs = -60.0f;
-            l.clipping = false;
-        } else {
-            l.rms_dbfs = rms_db.load();
-            l.peak_dbfs = peak_db.load();
-            l.peak_hold_dbfs = peak_hold_db.load();
-            for (int c = 0; c < 2; ++c) l.side_dbfs[c] = side_db[c].load();
-            l.clipping = clipping.load();
+        {
+            std::lock_guard<std::mutex> lk(meter_mu);
+            const int64_t now = qpc_100ns();
+            if (got) {
+                for (int c = 0; c < 2; ++c) { shown[c] = fresh[c]; fresh[c] = 0.0f; }
+                got = false;
+            } else if (now - last_packet > 600000) { // nothing for 60 ms: it is quiet
+                shown[0] = shown[1] = block_rms = 0.0f;
+            }
+            if (muted.load()) shown[0] = shown[1] = block_rms = 0.0f;
+            const float peak = std::max(shown[0], shown[1]);
+            if (peak >= hold || now >= hold_until) { hold = peak; hold_until = now + 15000000; }
+            if (clip_seen) { clip_until = now + 9000000; clip_seen = false; }
+            l.rms_dbfs = lin_to_db(block_rms);
+            l.peak_dbfs = lin_to_db(peak);
+            l.peak_hold_dbfs = lin_to_db(hold);
+            for (int c = 0; c < 2; ++c) l.side_dbfs[c] = lin_to_db(shown[c]);
+            l.clipping = now < clip_until && !muted.load();
         }
         l.lost = lost.load();
         std::lock_guard<std::mutex> lk(err_mu);
@@ -532,10 +537,13 @@ inline bool same_audio_topology(const std::vector<AudioChannelPlan>& a,
     }
 }
 
-// Audio endpoints are opened only by explicit start_encoding (Arm/Record), never by settings/scene restore.
+// Audio endpoints are opened by explicit start_encoding (Arm/Record), or by watch() for the
+// meters of devices the person added. Never by settings/scene restore.
 class AudioEngine {
     std::mutex mu;
     std::unordered_map<std::string, std::unique_ptr<WasapiEndpoint>> endpoints;
+    // Open only for the meters, while the window shows them and nothing records.
+    std::unordered_map<std::string, std::unique_ptr<WasapiEndpoint>> watching;
     std::vector<AudioChannelPlan> active_routes;
     bool session_active=false; // guarded by mu; remains active through failure/stop teardown
     std::atomic<bool> mixer_ready{false};
@@ -763,6 +771,28 @@ class AudioEngine {
     }
 
 public:
+    // Meters without recording. An empty list closes the devices again. Nothing that is
+    // heard here is kept or passed on; only its loudness is read.
+    void watch(const std::vector<AudioChannelPlan>& channels) {
+        decltype(watching) closing;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            closing.swap(watching);
+            if (session_active) return; // its own devices have meters
+            for (const auto& c : channels) {
+                if (!c.enabled || c.endpoint_id.empty()) continue;
+                auto it = closing.find(c.endpoint_id);
+                if (it != closing.end()) {
+                    it->second->update(c, false);
+                    watching.emplace(c.endpoint_id, std::move(it->second));
+                    closing.erase(it);
+                } else if (!watching.count(c.endpoint_id)) {
+                    watching.emplace(c.endpoint_id, std::make_unique<WasapiEndpoint>(c, false));
+                }
+            }
+        }
+    }
+
     // Idle selection persistence has no device side effects. Existing active tracks
     // accept gain/mute changes only; topology/labels stay fixed until re-arm.
     bool sync_channels(const std::vector<AudioChannelPlan>& channels) {
@@ -793,6 +823,7 @@ public:
         }
 #endif
         try {
+            decltype(watching) unused;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 active_routes=routes;
@@ -802,9 +833,18 @@ public:
 #ifndef RCS_STEM_TEST
                 // Opening a microphone/loopback is authorized by this explicit
                 // arm/record alone. No endpoint is open in the idle program.
-                for(const auto& r:routes) endpoints.emplace(r.endpoint_id,std::make_unique<WasapiEndpoint>(r,false));
+                for(const auto& r:routes) {
+                    auto it=watching.find(r.endpoint_id);
+                    if(it!=watching.end()) { // already open for its meter; keeps running
+                        it->second->update(r,false);
+                        endpoints.emplace(r.endpoint_id,std::move(it->second));
+                        watching.erase(it);
+                    } else endpoints.emplace(r.endpoint_id,std::make_unique<WasapiEndpoint>(r,false));
+                }
 #endif
+                unused.swap(watching);
             }
+            unused.clear();
             on_packet=std::move(cb);
             mix_thread=std::thread([this,routes=std::move(routes)] { run_mixer(routes); });
         } catch (...) {
@@ -860,10 +900,11 @@ public:
         std::vector<AudioLevel> out;
         std::lock_guard<std::mutex> lk(mu);
         for (auto& [k, ep] : endpoints) out.push_back(ep->level());
+        for (auto& [k, ep] : watching) out.push_back(ep->level());
         return out;
     }
 
-    void stop() { stop_encoding(); }
+    void stop() { stop_encoding(); watch({}); }
 };
 
 } // namespace rc

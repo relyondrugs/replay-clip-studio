@@ -47,6 +47,11 @@ fn parse(line: &str, at: &mut egui::Pos2) -> Vec<Event> {
             .to_vec(),
         "text" => vec![Event::Text(line[5..].into())],
         "zoom" => vec![Event::Zoom(w[1].parse().unwrap())],
+        "wheel" => vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, w[1].parse().unwrap()),
+            modifiers: Default::default(),
+        }],
         _ => vec![],
     }
 }
@@ -96,4 +101,73 @@ pub(crate) fn feed(ctx: &egui::Context, raw: &mut egui::RawInput) {
         raw.events.extend(e);
         ctx.request_repaint();
     }
+}
+
+// ------------------------------------------------------------- layout check
+/// Writes every text that is drawn over another text, over the edge of a control or
+/// cut off at the side, for the picture just made. Nothing means the page is clean.
+pub(crate) fn check_layout(ctx: &egui::Context) {
+    use std::fmt::Write;
+    static FILE: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| std::env::var_os("REPLAY_STUDIO_LAYOUT")) else {
+        return;
+    };
+    fn texts(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::Rect, egui::Rect, String)>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+            egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                let r = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                if r.is_positive() && clip.intersect(r).is_positive() {
+                    out.push((r, clip, t.galley.text().to_owned()));
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut report = String::new();
+    let layers: Vec<_> = ctx.memory(|m| m.layer_ids().collect());
+    for layer in layers {
+        let mut all = vec![];
+        ctx.graphics(|g| {
+            for c in g.get(layer).into_iter().flat_map(|l| l.all_entries()) {
+                texts(&c.shape, c.clip_rect, &mut all);
+            }
+        });
+        let controls: Vec<egui::Rect> = ctx.viewport(|v| {
+            v.this_pass
+                .widgets
+                .get_layer(layer)
+                .filter(|w| w.sense.interactive() && w.interact_rect.is_positive())
+                .map(|w| w.interact_rect)
+                .collect()
+        });
+        for (i, (r, clip, text)) in all.iter().enumerate() {
+            let seen = r.intersect(*clip);
+            if r.width() - seen.width() > 2.0 {
+                let _ = writeln!(report, "CUT {text:?} {r:?}");
+            }
+            for (r2, clip2, text2) in &all[..i] {
+                let both = seen.intersect(r2.intersect(*clip2));
+                if both.width() > 1.5 && both.height() > 2.0 {
+                    let _ = writeln!(report, "TEXT {text:?} over {text2:?} {both:?}");
+                }
+            }
+            for c in &controls {
+                let both = seen.intersect(*c);
+                if both.width() > 2.0 && both.height() > 3.0 && !c.expand(2.0).contains_rect(seen) {
+                    let _ = writeln!(report, "CONTROL {text:?} {seen:?} on {c:?}");
+                }
+            }
+        }
+        for (i, a) in controls.iter().enumerate() {
+            for b in &controls[..i] {
+                let both = a.intersect(*b);
+                let inside = a.expand(1.0).contains_rect(*b) || b.expand(1.0).contains_rect(*a);
+                if both.width() > 3.0 && both.height() > 3.0 && !inside {
+                    let _ = writeln!(report, "CONTROLS {a:?} and {b:?}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(file, report);
 }

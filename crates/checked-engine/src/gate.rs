@@ -90,7 +90,8 @@ impl Default for Profile { fn default()->Self {Self{native_size:false,width:1920
 
 #[derive(Clone,Debug)]
 pub enum EngineCommand {
- EncoderOptions,Status,Scene(Scene),Audio(Vec<AudioRoute>),
+ EncoderOptions,Status,/// Meters for the chosen sound devices while nothing records.
+ Watch(bool),Scene(Scene),Audio(Vec<AudioRoute>),
  Preview {enabled:bool,max_w:u32,max_h:u32,fps:u32},
  Arm(Profile),RecordStart(Profile),RecordStop,Save,Stop,
  /// Ends replay only; a running recording continues.
@@ -316,6 +317,7 @@ impl CaptureGate {
   let value=match command{
    EngineCommand::EncoderOptions=>json!({"cmd":"encoder_options"}),
    EngineCommand::Status=>json!({"cmd":"status"}),
+   EngineCommand::Watch(on)=>json!({"cmd":"watch","on":on}),
    EngineCommand::Scene(scene)=>return self.scene(scene),
    EngineCommand::Audio(routes)=>return self.audio_plan(routes),
    EngineCommand::Preview{enabled,max_w,max_h,fps}=>{

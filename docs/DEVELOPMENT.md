@@ -33,3 +33,11 @@ The program runs twice. The first copy owns the tray, shortcuts and recorder and
 ## Testing the window
 
 Build with `--features desktop-ui,ui-script`: input then comes from standard input or `REPLAY_SCRIPT_PORT`, the real mouse is ignored and the window opens without taking focus. `--capture <folder> ReplayGuiFixture-<name>` limits it to one generated window. Never ship that build.
+
+## Checking the layout
+
+Builds with `ui-script` can check themselves for overlaps. `REPLAY_STUDIO_FAKE_SOUND=6` adds
+made-up sound devices with moving levels, and `REPLAY_STUDIO_LAYOUT=<file>` lists every text or
+control that covers another one in the current picture. An empty file means nothing overlaps.
+
+Sound devices are opened only by replay, recording or the "Check sound" button, never at start.
