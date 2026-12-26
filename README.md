@@ -8,10 +8,10 @@ Website: https://replayclipstudio.pages.dev
 
 ## Get it
 
-Download one of these from the [Releases page](https://github.com/relyondrugs/replay-clip-studio/releases/latest):
+Download one of these:
 
-- **Replay Clip Studio Setup.exe** installs it for you, with a Start menu entry. No administrator rights needed.
-- **Replay Clip Studio.exe** is the same app as one file, with nothing to install.
+- **[Replay Clip Studio Setup.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.Setup.exe)** installs it for you, with a Start menu entry. No administrator rights needed.
+- **[Replay Clip Studio.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.exe)** is the same app as one file, with nothing to install.
 
 To update, choose Exit next to the clock, then run the new version. Your clips, scenes and settings stay. [What's new](CHANGELOG.md) lists every update.
 
