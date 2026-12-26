@@ -49,3 +49,7 @@ made-up sound devices with moving levels, and `REPLAY_STUDIO_LAYOUT=<file>` list
 control that covers another one in the current picture. An empty file means nothing overlaps.
 
 Sound devices are opened only by replay, recording or the "Check sound" button, never at start.
+
+## Website
+
+`site/` is the whole website: plain HTML, CSS and JavaScript with no build step and nothing loaded from other sites. To see it, run `python -m http.server 8123 --bind 127.0.0.1 --directory site` and open `http://localhost:8123`. The app pictures are real screenshots made with a throwaway profile. The games in them are made up.
