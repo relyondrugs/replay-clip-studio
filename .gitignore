@@ -6,3 +6,5 @@ target/
 /Build-ReplayStudio.ps1
 __pycache__/
 *.mp4
+# The website needs its videos
+!/site/media/*.mp4
