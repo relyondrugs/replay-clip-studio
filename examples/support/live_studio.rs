@@ -993,6 +993,10 @@ impl Studio {
         }
     }
     /// Adds a source at the front and picks it.
+    /// What the current scene is made of, without any names or titles.
+    pub(crate) fn kinds(&self) -> Vec<&'static str> {
+        (self.scene().rows.iter()).map(|r| kind_title(r.layer.kind)).collect()
+    }
     pub(crate) fn add(&mut self, kind: Kind, pick: Option<(Source, String)>) -> Option<u64> {
         let mut row = Row::new(0, kind);
         let rows = &self.scene().rows;

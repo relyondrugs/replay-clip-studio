@@ -295,6 +295,7 @@ impl App {
         if g.tries >= TRIES {
             g.wanted(false);
             let why = self.note.take().map_or(String::new(), |n| format!(". {n}"));
+            trouble::note(&format!("Replay stopped and could not be turned on again{why}"));
             self.note = Some(format!("Replay stopped and could not be turned on again{why}"));
             // Nobody sees a note while the window is closed.
             self.desktop.tell("Replay is off", "It stopped and could not be turned on again");

@@ -18,6 +18,8 @@ pub(crate) struct Panel {
     group: Option<&'static str>,
     top: bool,
     news: bool,
+    /// The text of a problem report while its window is open.
+    report: Option<String>,
 }
 impl Panel {
     pub(crate) fn open(&mut self, tab: Tab) {
@@ -25,6 +27,7 @@ impl Panel {
         self.top = true;
     }
 }
+const ISSUES: &str = "https://github.com/relyondrugs/replay-clip-studio/issues/new";
 pub(crate) fn size_name(r: OutputResolution) -> &'static str {
     match r {
         OutputResolution::Native => "Native",
@@ -267,6 +270,45 @@ impl App {
                 self.settings.news = true;
             }
         });
+        option(
+            ui,
+            "Something not working?",
+            "Makes a report you can read first. Nothing is sent by itself",
+            |ui| {
+                if button(ui, "Report a problem", Look::default()).clicked() {
+                    self.settings.report = Some(self.report_text());
+                }
+            },
+        );
+        if let Some(text) = self.settings.report.clone() {
+            let mut hit = None;
+            let close = dialog(ui.ctx(), "report", "Report a problem", 560.0, |ui| {
+                note(
+                    ui,
+                    "Copy this, open the page and paste it under what you were doing. The page is public, so remove anything private first. You need a free GitHub account.",
+                );
+                ui.add_space(8.0);
+                let room = (ui.ctx().content_rect().height() - 300.0).clamp(80.0, 300.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(egui::RichText::new(&text).size(12.5)).wrap());
+                });
+                hit = dialog_buttons(ui, &[("Copy", false), ("Copy and open the page", true)]);
+                false
+            });
+            if let Some(n) = hit {
+                ui.ctx().copy_text(text);
+                self.note = Some("Report copied".into());
+                if n == 1
+                    && let Err(e) = desktop_shell::open_page(ISSUES)
+                {
+                    self.note = Some(format!("Page not opened: {e}"));
+                }
+            }
+            if close || hit == Some(1) {
+                self.settings.report = None;
+            }
+        }
         if self.settings.news {
             let close = dialog(ui.ctx(), "news", "What's new", 460.0, |ui| {
                 let all = include_str!("../../CHANGELOG.md");
@@ -284,6 +326,27 @@ impl App {
             });
             self.settings.news = !close;
         }
+    }
+    fn report_text(&self) -> String {
+        let e = &self.extras;
+        let or = |s: &str, none: &str| if s.is_empty() { none.to_owned() } else { s.replace('\t', " ") };
+        let kinds = self.studio.kinds();
+        let mut out = format!(
+            "What happened:\n\n\nReplay Clip Studio {}\n{}\nGraphics card: {}\nEncoder: {}\nQuality: {}, {} fps, {} Mbps, {} s replay\nSources: {}\nSound devices: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            trouble::windows(),
+            or(&e.card, "chosen by Windows"),
+            or(&e.encoder, "automatic"),
+            size_name(e.resolution),
+            self.video_options.fps,
+            e.bitrate_mbps,
+            self.video_options.replay_ms / 1000,
+            or(&kinds.join(", "), "none"),
+            self.audio_plan.sources().len(),
+        );
+        let lines = trouble::latest(25);
+        out += if lines.is_empty() { "\nNo problems noted" } else { "\nLatest problems:\n" };
+        out + &lines.join("\n")
     }
     fn recording(&mut self, ui: &mut Ui) {
         self.studio.find_encoders();

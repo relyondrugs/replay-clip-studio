@@ -242,6 +242,8 @@ pub mod scene_plan;
 pub mod scene_storage;
 
 pub mod tools;
+#[cfg(windows)]
+pub mod trouble;
 #[cfg(any(test, feature = "package"))]
 mod unlzma;
 

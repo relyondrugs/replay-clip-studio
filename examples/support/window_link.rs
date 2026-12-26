@@ -423,6 +423,7 @@ impl App {
         let mut host = match Host::open(self.desktop.place) {
             Ok(h) => h,
             Err(e) => {
+                trouble::note(&format!("The window could not be opened: {e}"));
                 self.note = Some(format!("The window could not be opened: {e}"));
                 return;
             }
@@ -477,10 +478,13 @@ impl App {
             }
             if ended && closing.is_none() {
                 if !host.ready {
+                    trouble::note("The window ended before it was ready");
+                    self.desktop.tell("The window could not be opened", "Restart the app to try again");
                     self.note = Some("The window could not be opened.".into());
                     return;
                 }
                 // It crashed or was ended. Capture never noticed.
+                trouble::note("The window ended by itself");
                 closing = Some(json!({"state": state.take()}));
             }
         }

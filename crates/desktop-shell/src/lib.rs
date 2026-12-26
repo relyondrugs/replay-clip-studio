@@ -752,6 +752,13 @@ pub fn recycle(items: Vec<RecycleItem>, done: impl FnOnce(usize, Option<String>)
         done(moved, result.err().map(|e| e.to_string()));
     });
 }
+/// Opens a web page in the person's own browser.
+pub fn open_page(address: &'static str) -> io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(address)
+        .spawn()
+        .map(|_| ())
+}
 /// Opens Explorer with this file selected, or the folder itself.
 pub fn reveal(path: &Path) -> io::Result<()> {
     let arg = if path.is_dir() {

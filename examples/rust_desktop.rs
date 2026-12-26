@@ -45,6 +45,7 @@ use replay_clip_core::{
     replay_dispatch::{CaptureSave, ReplayDispatch},
     shortcut::Shortcut,
     studio_preferences::Preferences,
+    trouble,
     window_targets::{self, WindowTarget},
 };
 use std::{
@@ -1458,6 +1459,10 @@ fn main() -> eframe::Result {
     };
     replay_clip_core::tools::prepare();
     let (root, clips) = homes();
+    replay_clip_core::trouble::start(
+        root.join("problems.txt"),
+        if is_window { "window" } else { "tray" },
+    );
     let prefs_path = if arg.is_none() {
         Some(root.join("studio-preferences.txt"))
     } else {
@@ -1537,7 +1542,7 @@ fn main() -> eframe::Result {
                     app_desktop::push(app_desktop::Event::Tray(desktop_shell::TrayEvent::Open))
                 });
             }
-            Err(e) => eprintln!("Single instance check failed: {e}"),
+            Err(e) => trouble::note(&format!("Single instance check failed: {e}")),
         }
     }
     let mut studio = live_studio::Studio::new(
@@ -1659,7 +1664,7 @@ fn main() -> eframe::Result {
     let home = std::rc::Rc::new(std::cell::RefCell::new(None));
     let back = home.clone();
     eframe::run_native(
-        "Replay Clip Studio — Hybrid Black",
+        "Replay Clip Studio",
         eframe::NativeOptions {
             viewport,
             ..Default::default()

@@ -246,7 +246,10 @@ impl App {
                 Notice::Picture(_) => {
                     self.note = Some("Screenshot saved in your clips folder".into())
                 }
-                Notice::Problem(e) => self.note = Some(e),
+                Notice::Problem(e) => {
+                    trouble::note(&e);
+                    self.note = Some(e);
+                }
             }
         }
         if self.save_session.is_some() && !self.studio.replaying() {
@@ -256,6 +259,7 @@ impl App {
         if let Some(e) = replay_clip_core::tools::problem()
             && !std::mem::replace(&mut self.desktop.tools_said, true)
         {
+            trouble::note(&e);
             self.note = Some(e);
         }
         self.watch_games();
@@ -403,7 +407,12 @@ impl App {
                         false => format!("Clip saved. {}", report.warnings.join(". ")),
                     }
                 }
-                Err(e) => format!("Clip not saved: {e}"),
+                Err(e) => {
+                    trouble::note(&format!("Clip not saved: {e}"));
+                    // Nobody sees a note while the window is closed.
+                    self.desktop.tell("Clip not saved", &e.to_string());
+                    format!("Clip not saved: {e}")
+                }
             });
         }
         if let Some(rx) = &self.saving {
@@ -415,7 +424,10 @@ impl App {
                             self.desktop.library_stale = true;
                             "Saved to your Library".into()
                         }
-                        Err(e) => format!("Save failed: {e}"),
+                        Err(e) => {
+                            trouble::note(&format!("Save failed: {e}"));
+                            format!("Save failed: {e}")
+                        }
                     });
                 }
                 // An in-place change reports through its own event instead.
@@ -592,6 +604,7 @@ impl App {
                 if self.extras.preset.is_empty() {
                     self.games.want = false;
                 }
+                trouble::note(&format!("Replay not started: {e}"));
                 self.note = Some(format!("Replay not started: {e}"));
             }
         }

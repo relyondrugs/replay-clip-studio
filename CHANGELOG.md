@@ -2,6 +2,13 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.3.2 (December 26, 2026)
+
+- Report a problem, under Settings, General. It makes a short report you can read and copy. Nothing is sent by itself.
+- Crashes and failed saves are noted in a small file on your PC, so they can be fixed.
+- A clip that could not be saved now shows a notice next to the clock, even with the window closed.
+- The window has the right name in the taskbar.
+
 ## 0.3.1 (December 26, 2026)
 
 - Replay uses a little less memory, about 10 MB in our test. Memory still rises while the replay buffer fills, then levels off.
