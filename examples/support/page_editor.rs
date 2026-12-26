@@ -1611,7 +1611,7 @@ impl App {
             if s.separate {
                 note(
                     ui,
-                    "Keeps every sound track, so you can edit it again. Some players only play the first track, which is the mix.",
+                    "Keeps each sound track that is on, so you can edit it again. Some players only play the first track, which is the mix.",
                 );
             }
             hit = dialog_buttons(

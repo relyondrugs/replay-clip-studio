@@ -911,7 +911,9 @@ pub(crate) fn dialog(
 pub(crate) fn dialog_buttons(ui: &mut Ui, all: &[(&str, bool)]) -> Option<usize> {
     let mut hit = None;
     ui.add_space(10.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // A set height: the layout would otherwise fill a window that was taller before.
+    let row = vec2(ui.available_width(), Look::default().height);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         for (i, (text, main)) in all.iter().enumerate().rev() {
             let l = Look {
                 main: *main,

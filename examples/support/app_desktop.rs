@@ -277,6 +277,16 @@ impl App {
             View::Capture => !self.studio.recording(),
             _ => false,
         };
+        // The open clip was deleted or moved outside this app.
+        if visible
+            && self.desktop.library_stale
+            && self.view == View::Editor
+            && self.saving.is_none()
+            && self.editor.as_ref().is_some_and(|e| !e.path.exists())
+        {
+            self.leave_editor();
+            self.note = Some("That clip is not in its folder any more".into());
+        }
         if visible && self.desktop.library_stale && listed {
             self.load();
         }
@@ -721,6 +731,14 @@ impl App {
             });
         }
     }
+    /// Back to the Library because the clip is going away.
+    fn leave_editor(&mut self) {
+        let window = SHARED.lock().unwrap().window.clone();
+        if let (Some(ctx), true) = (window, self.editor.as_ref().is_some_and(|e| e.full)) {
+            self.set_full(&ctx, false);
+        }
+        self.go(View::Library);
+    }
     pub(crate) fn recycle_marked(&mut self) {
         let mut items = vec![];
         for p in std::mem::take(&mut self.desktop.confirm) {
@@ -739,6 +757,10 @@ impl App {
         self.clip_deck.cancel();
         self.desktop.marked.clear();
         self.desktop.selecting = false;
+        // Its editor closes first, which also lets go of the file.
+        if self.editor.as_ref().is_some_and(|e| items.iter().any(|i| i.path() == e.path)) {
+            self.leave_editor();
+        }
         if !items.is_empty() {
             self.note = Some("Moving to the Recycle Bin.".into());
             self.desktop.moving += 1;
@@ -763,7 +785,8 @@ impl App {
             if n > 5 {
                 look::note(ui, &format!("and {} more", n - 5));
             }
-            ui.label("You can get them back from the Recycle Bin.");
+            let them = if n == 1 { "it" } else { "them" };
+            ui.label(format!("You can get {them} back from the Recycle Bin."));
             match look::dialog_buttons(ui, &[("Cancel", false), ("Delete", true)]) {
                 Some(1) => {
                     yes = true;

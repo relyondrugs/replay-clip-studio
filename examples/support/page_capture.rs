@@ -530,10 +530,13 @@ impl App {
             return;
         }
         let place = self.studio.game_name().is_some();
-        let waiting = self.preset_name().filter(|_| !ready && place);
+        let hidden = !rows.is_empty() && rows.iter().all(|r| !r.layer.visible);
+        let waiting = self.preset_name().filter(|_| !ready && place && !hidden);
         let waiting = waiting.map(|n| format!("Waiting for {n} to open"));
         let (text, act) = if let Some(w) = &waiting {
             (w.as_str(), "")
+        } else if hidden {
+            ("Everything in this scene is hidden", "")
         } else if rows.is_empty() && self.studio.scenes.len() > 1 {
             ("This scene is empty", "Add a source")
         } else if rows.is_empty() {
