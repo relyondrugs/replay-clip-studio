@@ -39,9 +39,9 @@ app.addEventListener("focusin", (e) => { if (progress < 1 && e.target.matches(":
 // ---------------------------------------------------------- the app's controls
 const back = $("#shot0back"), pip = $("#pip"), shots = [$("#shot0"), $("#shot1"), $("#shot2")];
 const SCENES = [
-  { name: "Ranked", game: "Snow race", sources: [["Snow race", "pad"]] },
-  { name: "With friends", game: "Canyon run", sources: [["Friend’s view", "screen"], ["Canyon run", "pad"]] },
-  { name: "Quick break", game: "Lamplight", sources: [["Lamplight", "pad"]] },
+  { name: "Ranked", game: "Fortnite", clip: "Victory Royale", sources: [["Fortnite", "pad"]] },
+  { name: "With friends", game: "Fortnite", clip: "Build fight", sources: [["Friend’s view", "screen"], ["Fortnite", "pad"]] },
+  { name: "Practice", game: "Fortnite", clip: "Practice builds", sources: [["Fortnite", "pad"]] },
 ];
 let scene = 0, replayOn = true, length = 30, held = 8, recording = 0, rewinding = false;
 const hidden = new Set(), muted = new Set();
@@ -91,7 +91,7 @@ function addClip(name, when, picture, fresh) {
   latest.prepend(li);
   while (latest.children.length > 6) latest.lastChild.remove();
 }
-for (const [n, name, when] of [[8, "Lake drop", "Yesterday, 21:08"], [2, "Grapple save", "Today, 18:39"], [1, "Three wide jump", "Today, 20:12"]]) {
+for (const [n, name, when] of [[4, "Hard landing", "Yesterday, 21:08"], [6, "Top floor", "Today, 18:39"], [5, "One pump", "Today, 20:12"]]) {
   const img = new Image(); img.src = `media/clip${n}.webp`; img.alt = ""; addClip(name, when, img);
 }
 const sound = new Audio("clip-sound.wav");
@@ -100,7 +100,7 @@ let toastTimer = 0;
 function store() {
   const v = shots[scene], c = make("canvas"); c.width = 320; c.height = 180;
   c.getContext("2d").drawImage(v, 0, 0, 320, 180);
-  addClip(SCENES[scene].game, "Just now", c, true);
+  addClip(SCENES[scene].clip, "Just now", c, true);
   $("#toast").textContent = "Clip saved"; $("#toast").classList.add("on");
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $("#toast").classList.remove("on"), 2200);
 }
@@ -177,10 +177,10 @@ function fit(canvas) {
   const c = canvas.getContext("2d"); c.scale(k, k); return [c, w, h];
 }
 /** Frames of the clip side by side, as many as fit without squashing them. */
-function film(c, w, h) {
-  if (!strip.naturalWidth) return;
+function film(c, w, h, pic) {
+  if (!pic.naturalWidth) return;
   const n = clamp(Math.ceil(w / (h * 16 / 9)), 1, 16), tw = w / n, sw = Math.min(192, (tw / h) * 108), sh = (sw / tw) * h;
-  for (let i = 0; i < n; i++) c.drawImage(strip, Math.floor((i / n) * 16) * 192 + (192 - sw) / 2, (108 - sh) / 2, sw, sh, i * tw, 0, tw, h);
+  for (let i = 0; i < n; i++) c.drawImage(pic, Math.floor((i / n) * 16) * 192 + (192 - sw) / 2, (108 - sh) / 2, sw, sh, i * tw, 0, tw, h);
 }
 function trimmer(name, paint, changed) {
   const el = make("div", "track"), canvas = make("canvas"), r = { from: 0, to: 1, el };
@@ -214,7 +214,7 @@ for (const name of ["Video", "Game", "Chat", "Mic"]) {
   }
   lane.range = trimmer(name, (c, w, h, r) => {
     if (name === "Video") {
-      film(c, w, h);
+      film(c, w, h, strip);
       c.fillStyle = "rgb(230 226 218 / .85)"; c.fillRect(0, 0, r.from * w, h); c.fillRect(r.to * w, 0, w, h);
       return;
     }
@@ -228,8 +228,10 @@ for (const name of ["Video", "Game", "Chat", "Mic"]) {
   lanes.push(lane); row.append(label, lane.range.el); $("#lanes").append(row);
 }
 $("#lanes").append(line);
-const reel = $("#reel"), drawReel = () => film(...fit(reel));
-strip.addEventListener("load", () => { lanes[0].range.draw(); drawReel(); });
+const reel = $("#reel"), win = new Image(), drawReel = () => film(...fit(reel), win);
+win.src = "media/win-strip.webp";
+win.addEventListener("load", drawReel);
+strip.addEventListener("load", () => { lanes[0].range.draw(); });
 new ResizeObserver(drawReel).observe(reel);
 const heard = (l) => !l.muted && head / LONG >= l.range.from && head / LONG <= l.range.to;
 function place() {
@@ -283,8 +285,8 @@ new ResizeObserver(place).observe($("#lanes"));
 
 // -------------------------------------------------------------------- library
 const CLIPS = [
-  [["Three wide jump", 22, 1, "sled", 0.3], ["Canyon swing", 24, 7, "canyon", 3.4], ["Rope bridge", 31, 3, "cave", 4], ["Lake drop", 12, 8, "cave", 2.6]],
-  [["Hard landing", 15, 4, "sled", 2.8], ["Tower climb", 20, 5, "canyon", 5.6], ["Last straight", 27, 6, "sled", 4.5], ["Grapple save", 18, 2, "canyon", 0.6]],
+  [["Victory Royale", 22, 1, "win", 2.4], ["Build fight", 24, 2, "fight", 3.6], ["One pump", 31, 5, "box", 4.6], ["Practice", 12, 3, "build", 2]],
+  [["Hard landing", 15, 4, "sled", 2.8], ["Top floor", 20, 6, "tilt", 1.2], ["High ground", 27, 8, "fight", 0], ["Last circle", 18, 7, "win", 0]],
 ];
 CLIPS.forEach((row, i) => row.forEach(([name, secs, pic, file, at]) => {
   const b = make("button", "clip"), img = new Image(), cap = make("span");

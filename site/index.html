@@ -10,7 +10,7 @@
 <meta property="og:description" content="Clip it after it happens. Free and open source, for Windows.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/BarlowSemiCondensed600.ttf" as="font" type="font/ttf" crossorigin>
-<link rel="preload" href="media/sled.webp" as="image">
+<link rel="preload" href="media/win.webp" as="image">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -31,18 +31,18 @@
     <div class="app" id="app" role="group" aria-label="A working demo of the app">
       <div class="bar">
         <svg class="mark" viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg>
-        <span class="pill"><svg><use href="#i-pad"/></svg><span id="pill-game">Snow race</span></span>
+        <span class="pill"><svg><use href="#i-pad"/></svg><span id="pill-game">Fortnite</span></span>
         <span class="pill"><i class="dot on" id="dot-replay"></i><span id="pill-replay">Replay on</span></span>
         <span class="pill"><i class="dot" id="dot-rec"></i><span id="pill-rec">Not recording</span></span>
         <span class="pill end">Native 60 fps</span>
       </div>
       <div class="rail"><span class="here"><svg><use href="#i-screen"/></svg>Capture</span><a href="#library"><svg><use href="#i-film"/></svg>Library</a></div>
       <div class="preview" id="preview">
-        <video class="shot live" id="shot0" src="media/sled.mp4" poster="media/sled.webp" muted loop playsinline preload="auto" aria-label="Gameplay from a snow racing game"></video>
-        <video class="shot" id="shot0back" src="media/sled-back.mp4" muted playsinline preload="auto" aria-hidden="true"></video>
-        <video class="shot" id="shot1" data-src="media/canyon.mp4" poster="media/canyon.webp" muted loop playsinline preload="none" aria-label="Gameplay from a canyon adventure game"></video>
-        <video class="shot" id="shot2" data-src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-label="Gameplay from a cave game"></video>
-        <video class="pip" id="pip" data-src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+        <video class="shot live" id="shot0" src="media/win.mp4" poster="media/win.webp" muted loop playsinline preload="auto" aria-label="Fortnite gameplay ending in a Victory Royale"></video>
+        <video class="shot" id="shot0back" src="media/win-back.mp4" muted playsinline preload="auto" aria-hidden="true"></video>
+        <video class="shot" id="shot1" data-src="media/fight.mp4" poster="media/fight.webp" muted loop playsinline preload="none" aria-label="Fortnite gameplay, a build fight"></video>
+        <video class="shot" id="shot2" data-src="media/build.mp4" poster="media/build.webp" muted loop playsinline preload="none" aria-label="Fortnite gameplay, building over water"></video>
+        <video class="pip" id="pip" data-src="media/box.mp4" poster="media/box.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
         <span class="toast" id="toast" role="status"></span>
       </div>
       <div class="latest"><h3>Latest clips</h3><ol id="latest"></ol></div>
@@ -99,7 +99,7 @@
 </section>
 
 <section class="phone" id="phone">
-  <video data-play src="media/canyon.mp4" poster="media/canyon.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+  <video data-play src="media/fight.mp4" poster="media/fight.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
   <div class="tall"></div>
   <div class="phone-copy"><h2>Wide for you. Tall for your&nbsp;phone.</h2><p>Save any clip upright for Shorts, Reels and TikTok, or under 10 MB so it fits in a chat.</p></div>
 </section>
@@ -132,7 +132,7 @@
 </section>
 
 <section class="last">
-  <video data-play src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+  <video data-play src="media/tilt.mp4" poster="media/tilt.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
   <div><h2>Don’t miss the next&nbsp;one.</h2>
   <div class="get"><a class="btn" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download for Windows</a><a href="https://github.com/relyondrugs/replay-clip-studio/blob/main/CHANGELOG.md">See what’s new</a></div></div>
 </section>
@@ -140,7 +140,8 @@
 
 <footer>
   <p>Replay Clip Studio is free software under the <a href="https://github.com/relyondrugs/replay-clip-studio/blob/main/LICENSE">GPL-3.0 license</a>.</p>
-  <p>The games, videos and voices on this page are made up and were generated with AI. The app shown here is a demo of the real one.</p>
+  <p>The app shown here is a demo of the real one. The snow race and its voices were generated with AI.</p>
+  <p class="legal">Portions of the materials used are trademarks and/or copyrighted works of Epic Games, Inc. All rights reserved by Epic. This material is not official and is not endorsed by Epic.</p>
 </footer>
 
 <svg width="0" height="0" class="defs" aria-hidden="true">
