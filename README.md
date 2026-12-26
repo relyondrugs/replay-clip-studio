@@ -4,7 +4,13 @@ A free, open source clipping app for Windows. It keeps the last seconds of your 
 
 ## Get it
 
-Download `Replay Clip Studio.exe` from the Releases page and open it. It is one file, with nothing to install.
+Download one of these from the Releases page:
+
+- **Replay Clip Studio Setup.exe** installs it for you, with a Start menu entry. No administrator rights needed.
+- **Replay Clip Studio.exe** is the same app as one file, with nothing to install.
+
+To update, choose Exit next to the clock, then run the new version. Your clips, scenes and settings stay. [What's new](CHANGELOG.md) lists every update.
+
 
 - Needs 64-bit Windows 10 or 11 and a graphics card that can encode video (NVIDIA, AMD or Intel).
 - The app is not signed yet, so Windows may say it protected your PC. Only continue (More info, then Run anyway) if you downloaded it from this project.
@@ -35,11 +41,17 @@ It has mostly been tested on one PC with an NVIDIA card. AMD and Intel encoding,
 
 ## Remove it
 
-Turn off "Start with Windows" in Settings, choose Exit next to the clock, then delete the exe and `%LOCALAPPDATA%\Replay Clip Studio Native`. Your clips stay in Videos.
+Installed: use Windows Settings, Apps. Your clips are kept.
+
+The single exe: turn off "Start with Windows" in Settings, choose Exit next to the clock, then delete the exe and `%LOCALAPPDATA%\Replay Clip Studio Native`. Your clips stay in Videos.
 
 ## Build it
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## License
+
+Replay Clip Studio is free software under the [GNU General Public License, version 3 or later](LICENSE). It comes without any warranty.
 
 ## Other people's work inside
 

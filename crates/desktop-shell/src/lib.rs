@@ -91,6 +91,31 @@ impl Drop for SingleInstance {
     }
 }
 
+// -------------------------------------------------------------------- window
+/// Centers a window on the main monitor when no monitor shows any of it.
+pub fn bring_on_screen(hwnd: usize) {
+    use windows::Win32::Graphics::Gdi::*;
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if !MonitorFromWindow(h, MONITOR_DEFAULTTONULL).is_invalid() {
+            return;
+        }
+        let main = MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY);
+        let mut m = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut r = RECT::default();
+        if !GetMonitorInfoW(main, &mut m).as_bool() || GetWindowRect(h, &mut r).is_err() {
+            return;
+        }
+        let w = m.rcWork;
+        let x = w.left + ((w.right - w.left) - (r.right - r.left)).max(0) / 2;
+        let y = w.top + ((w.bottom - w.top) - (r.bottom - r.top)).max(0) / 2;
+        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 // ------------------------------------------------------------------- startup
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Adds or removes this user's sign-in entry. Called only from the setting itself.

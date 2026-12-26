@@ -2099,6 +2099,19 @@ impl App {
         if rows.is_empty() {
             note(ui, "Nothing here yet. Press + to add a game.");
         }
+        // Screens and cameras never open by themselves after a restart.
+        if self.studio.unconnected() {
+            let look = Look {
+                height: 30.0,
+                width: ui.available_width(),
+                ..Default::default()
+            };
+            let b = button(ui, "Connect saved sources", look);
+            if b.on_hover_text("Opens the screens, cameras and windows you used last time").clicked() {
+                self.studio.reconnect(self.qa_title.as_deref());
+                self.studio.preview = true;
+            }
+        }
         let total = rows.len();
         let mut drop_at = None;
         egui::ScrollArea::vertical()

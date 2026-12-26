@@ -277,6 +277,15 @@ pub(crate) struct Studio {
     pub(crate) chosen: bool,
     /// Sound devices used last time: id, shown name, "Game" or "Mic".
     last_audio: Vec<(String, String, String)>,
+    /// Which of those were muted.
+    last_muted: Vec<String>,
+    /// Used last time but not on this PC right now; kept until the setup changes.
+    absent: Vec<(String, String, String)>,
+    /// The list in the window is the real one, so changes to it are remembered.
+    audio_known: bool,
+    /// Where the window was, and how the library was sorted.
+    pub(crate) window: Option<[f32; 4]>,
+    pub(crate) order: u8,
     pub(crate) gains: BTreeMap<String, f32>,
     session: Option<Session>,
     retiring: Option<Session>,
@@ -329,6 +338,11 @@ impl Studio {
             unsaved: false,
             chosen: true,
             last_audio: vec![],
+            last_muted: vec![],
+            absent: vec![],
+            audio_known: false,
+            window: None,
+            order: 0,
             gains: BTreeMap::new(),
             session: None,
             retiring: None,
@@ -480,16 +494,52 @@ impl Studio {
         self.sent_audio = inputs;
         Ok(())
     }
-    fn remember_audio(&mut self, plan: &AudioPlan) {
-        self.last_audio = plan
-            .sources()
-            .iter()
-            .map(|s| {
-                let d = &s.selection.device;
-                (d.id.clone(), d.name.clone(), s.selection.label.clone())
-            })
-            .collect();
-        self.unsaved = true;
+    /// Saves the sound setup when it changed. A device that is unplugged stays in it
+    /// until another one is added.
+    pub(crate) fn remember_audio(&mut self, plan: &AudioPlan) {
+        self.audio_known |= !plan.sources().is_empty();
+        if !self.audio_known {
+            return; // nothing connected yet; the last setup stays saved
+        }
+        let mut list = vec![];
+        let mut muted = vec![];
+        for s in plan.sources() {
+            let d = &s.selection.device;
+            list.push((d.id.clone(), d.name.clone(), s.selection.label.clone()));
+            if s.muted {
+                muted.push(d.id.clone());
+            }
+        }
+        if list.iter().any(|n| !self.last_audio.iter().any(|l| l.0 == n.0)) {
+            self.absent.clear();
+        }
+        self.absent.retain(|a| !list.iter().any(|n| n.0 == a.0));
+        for a in &self.absent {
+            list.push(a.clone());
+            if self.last_muted.contains(&a.0) {
+                muted.push(a.0.clone());
+            }
+        }
+        if list != self.last_audio || muted != self.last_muted {
+            (self.last_audio, self.last_muted) = (list, muted);
+            self.unsaved = true;
+        }
+    }
+    pub(crate) fn was_muted(&self, id: &str) -> bool {
+        self.last_muted.iter().any(|m| m == id)
+    }
+    pub(crate) fn set_absent(&mut self, list: Vec<(String, String, String)>) {
+        self.absent = list;
+        self.audio_known = true;
+    }
+    pub(crate) fn sound_absent(&self) -> bool {
+        !self.absent.is_empty()
+    }
+    /// Saved sources of this scene that have to be connected again by hand.
+    pub(crate) fn unconnected(&self) -> bool {
+        let kinds = [Kind::Display, Kind::Camera, Kind::Window];
+        let lost = |r: &Row| r.source.is_none() && !r.hint.is_empty();
+        (self.scene().rows.iter()).any(|r| kinds.contains(&r.layer.kind) && lost(r))
     }
     pub(crate) fn arm(
         &mut self,
@@ -1298,6 +1348,7 @@ impl Studio {
             };
             match found {
                 Some(s) => r.bind(s, hint),
+                None if r.layer.kind == Kind::Game => (), // waited for, not chosen again
                 None => left += 1,
             }
         }
@@ -1324,7 +1375,7 @@ impl Studio {
             .map(|r| json!([r.key, r.rev, r.source.as_ref().map(rt::source_to_json)]))
             .collect();
         json!({"saved": self.to_json(), "picks": picks, "selected": self.selected,
-            "note": self.note})
+            "note": self.note, "absent": self.absent, "audioKnown": self.audio_known})
     }
     pub(crate) fn adopt(&mut self, v: &Value) {
         if self.restore(&v["saved"]).is_err() {
@@ -1345,6 +1396,12 @@ impl Studio {
         self.selected = v["selected"]
             .as_array()
             .map_or(vec![], |a| a.iter().filter_map(Value::as_u64).collect());
+        self.absent.clear();
+        for a in v["absent"].as_array().into_iter().flatten() {
+            let t = |i: usize| a[i].as_str().unwrap_or_default().to_owned();
+            self.absent.push((t(0), t(1), t(2)));
+        }
+        self.audio_known = v["audioKnown"] == true;
         self.undo.clear();
         self.redo.clear();
         self.preview = true;
@@ -1424,7 +1481,8 @@ impl Studio {
             .collect();
         json!({"version": 1, "recorder": self.chosen, "current": self.scenes[self.current].key,
             "next": self.next, "scenes": scenes, "gains": self.gains,
-            "lastSound": self.last_audio})
+            "lastSound": self.last_audio, "lastMuted": self.last_muted,
+            "window": self.window, "order": self.order})
     }
     fn restore(&mut self, v: &Value) -> Result<(), String> {
         let bad = || "the saved file is not valid".to_owned();
@@ -1551,6 +1609,21 @@ impl Studio {
                 }
             }
         }
+        let at = |i: usize| v["window"][i].as_f64().map(|n| n as f32);
+        self.window = match (at(0), at(1), at(2), at(3)) {
+            (Some(x), Some(y), Some(w), Some(h)) => Some([
+                x.clamp(-32_000.0, 32_000.0),
+                y.clamp(-32_000.0, 32_000.0),
+                w.clamp(720.0, 16_000.0),
+                h.clamp(550.0, 16_000.0),
+            ]),
+            _ => None,
+        };
+        self.order = v["order"].as_u64().unwrap_or(0).min(3) as u8;
+        self.last_muted = (v["lastMuted"].as_array().into_iter().flatten())
+            .filter_map(|m| m.as_str().map(str::to_owned))
+            .take(8)
+            .collect();
         self.last_audio.clear();
         for a in v["lastSound"].as_array().into_iter().flatten().take(8) {
             self.last_audio

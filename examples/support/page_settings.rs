@@ -17,6 +17,7 @@ pub(crate) struct Panel {
     query: String,
     group: Option<&'static str>,
     top: bool,
+    news: bool,
 }
 impl Panel {
     pub(crate) fn open(&mut self, tab: Tab) {
@@ -262,7 +263,27 @@ impl App {
                     Err(e) => self.note = Some(format!("Licenses not opened: {e}")),
                 }
             }
+            if button(ui, "What's new", Look::default()).clicked() {
+                self.settings.news = true;
+            }
         });
+        if self.settings.news {
+            let close = dialog(ui.ctx(), "news", "What's new", 460.0, |ui| {
+                let all = include_str!("../../CHANGELOG.md");
+                let latest = all.split("\n## ").nth(1).unwrap_or_default();
+                let mut lines = latest.lines().map(str::trim).filter(|l| !l.is_empty());
+                note(ui, lines.next().unwrap_or_default());
+                let room = (ui.ctx().content_rect().height() - 160.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                    for l in lines {
+                        ui.add_space(4.0);
+                        ui.label(l.trim_start_matches("- "));
+                    }
+                });
+                false
+            });
+            self.settings.news = !close;
+        }
     }
     fn recording(&mut self, ui: &mut Ui) {
         self.studio.find_encoders();

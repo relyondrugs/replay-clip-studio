@@ -1,4 +1,5 @@
-# Builds "Replay Clip Studio.exe": one file with the recorder, ffmpeg and ffprobe inside.
+# Builds "Replay Clip Studio.exe", one file with the recorder, ffmpeg and ffprobe inside,
+# and its installer.
 #   .\packaging\build.ps1 -Tools <folder with ffmpeg.exe and ffprobe.exe>
 # -Tools is only needed the first time, or for a new ffmpeg.
 param([string]$Tools)
@@ -19,7 +20,17 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force target\dist | Out-Null
 $out = 'target\dist\Replay Clip Studio.exe'
 Copy-Item target\package\release\examples\rust_desktop.exe $out -Force
-$hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
-"$hash  Replay Clip Studio.exe" | Out-File target\dist\SHA256.txt -Encoding ascii
-Get-Item $out | Select-Object Name, Length
-$hash
+# The installer, when NSIS is on this PC.
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+$setup = 'target\dist\Replay Clip Studio Setup.exe'
+$nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+Remove-Item $setup -ErrorAction SilentlyContinue
+if (Test-Path $nsis) {
+    & $nsis /V2 "/DVERSION=$version" packaging\installer.nsi
+    if ($LASTEXITCODE) { throw 'Installer failed' }
+} else { Write-Warning 'NSIS is not installed, so no installer was made' }
+$files = Get-Item $out, $setup -ErrorAction SilentlyContinue
+$files | ForEach-Object { (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower() + '  ' + $_.Name } |
+    Out-File target\dist\SHA256.txt -Encoding ascii
+$files | Select-Object Name, Length
+Get-Content target\dist\SHA256.txt

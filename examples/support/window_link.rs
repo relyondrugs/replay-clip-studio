@@ -487,6 +487,12 @@ impl App {
         let v = closing.unwrap();
         host.out.close();
         self.adopt(&v["state"]);
+        let place = (self.desktop.place).map(|r| [r.min.x, r.min.y, r.width(), r.height()]);
+        if place != self.studio.window {
+            self.studio.window = place;
+            self.studio.touch();
+        }
+        self.studio.save_if_needed();
         if let Some(s) = host.slot.take() {
             self.keep_session(s.session, s.quit);
         }

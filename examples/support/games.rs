@@ -198,7 +198,9 @@ impl App {
             return;
         }
         if self.extras.game_auto && !self.studio.replaying() && !self.games.want {
-            if self.extras.game_sound && self.audio_plan.sources().is_empty() {
+            if self.extras.game_sound
+                && (self.audio_plan.sources().is_empty() || self.studio.sound_absent())
+            {
                 self.use_last_sound();
             }
             self.games.wanted(true);

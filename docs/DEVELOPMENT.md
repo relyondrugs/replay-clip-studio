@@ -13,6 +13,14 @@ A normal build keeps its settings and clips in `.native-dev` inside the checkout
 
 This makes `target\dist\Replay Clip Studio.exe` and its SHA-256. `packaging/bundle.py` packs ffmpeg and ffprobe as one LZMA stream; `src/tools.rs` unpacks and checks them once per version. The recorder DLL is also inside and its hash is checked before every load. `packaging/app.rc` holds the icon and version; run `rc.exe -fo app.res app.rc` after changing it.
 
+With [NSIS](https://nsis.sourceforge.io) installed it also makes `Replay Clip Studio Setup.exe` from `packaging/installer.nsi`.
+
+## Every update
+
+1. Raise the version in `Cargo.toml` and `packaging/app.rc`, then run `rc.exe`.
+2. Add what changed to the top of `CHANGELOG.md`. The app shows that part under What's new.
+3. Run the tests and `packaging\build.ps1`, then commit, tag `v<version>` and publish the files from `target\dist` as a release.
+
 ## How it fits together
 
 The program runs twice. The first copy owns the tray, shortcuts and recorder and never opens a window. It starts the second with `--window`, and they talk over private pipes (`src/compositor_remote.rs`, `examples/support/window_link.rs`). Closing the window ends the second copy.

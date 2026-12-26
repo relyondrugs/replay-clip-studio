@@ -166,6 +166,13 @@ impl App {
         self.desktop.to_tray = false;
         self.desktop.show = false;
         self.take_over();
+        self.library_lens.order = LibraryOrder::from_saved(self.studio.order);
+        if self.studio.sound_absent() {
+            self.use_last_sound(); // it may have been plugged in since
+        }
+        if let Some(h) = self.hwnd {
+            desktop_shell::bring_on_screen(h); // its monitor may be gone
+        }
         self.watch_library();
         if self.view == View::Library {
             self.load();

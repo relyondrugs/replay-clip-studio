@@ -237,6 +237,9 @@ impl LibraryOrder {
             Self::Largest => "Largest",
         }
     }
+    fn from_saved(n: u8) -> Self {
+        [Self::Newest, Self::Oldest, Self::Longest, Self::Largest][usize::from(n.min(3))]
+    }
 }
 
 // gallery::scan supplies newest-first rows. The common unfiltered view indexes
@@ -520,7 +523,8 @@ impl App {
             self.entered = Instant::now();
         }
     }
-    /// Connects the sound devices used last time. Only on an explicit choice.
+    /// Lists the sound devices used last time again. None is opened here: that takes
+    /// replay, a recording or "Check sound".
     fn use_last_sound(&mut self) {
         let devices = match audio_devices::list_audio_devices() {
             Ok(d) => d,
@@ -531,18 +535,25 @@ impl App {
         };
         let mut missing = vec![];
         for (id, name, label) in self.studio.last_audio().to_vec() {
+            if (self.audio_plan.sources().iter()).any(|s| s.selection.device.id == id) {
+                continue;
+            }
             match devices.iter().find(|d| d.id == id) {
-                Some(d) => {
-                    if let Err(e) = self.audio_plan.add(d, label) {
-                        self.note = Some(e);
+                Some(d) => match self.audio_plan.add(d, label) {
+                    Ok(()) if self.studio.was_muted(&id) => {
+                        let _ = self.audio_plan.set_muted(&id, true);
                     }
-                }
-                None => missing.push(name),
+                    Ok(()) => (),
+                    Err(e) => self.note = Some(e),
+                },
+                None => missing.push((id, name, label)),
             }
         }
         if !missing.is_empty() {
-            self.note = Some(format!("Not connected: {}", missing.join(", ")));
+            let names: Vec<_> = missing.iter().map(|m| m.1.as_str()).collect();
+            self.note = Some(format!("Not connected: {}", names.join(", ")));
         }
+        self.studio.set_absent(missing);
     }
     /// Editing a text field; single-letter shortcuts must not fire.
     fn typing(ctx: &egui::Context) -> bool {
@@ -1117,6 +1128,11 @@ impl eframe::App for App {
             self.studio.changed();
         }
         self.service(!minimized);
+        self.studio.remember_audio(&self.audio_plan);
+        if self.studio.order != self.library_lens.order as u8 {
+            self.studio.order = self.library_lens.order as u8;
+            self.studio.touch();
+        }
         if !ctx.input(|i| i.pointer.any_down()) {
             self.studio.save_if_needed();
         }
@@ -1405,6 +1421,8 @@ impl App {
 #[cfg(not(feature = "package"))]
 fn homes() -> (PathBuf, PathBuf) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".native-dev");
+    #[cfg(feature = "ui-script")]
+    let root = std::env::var_os("REPLAY_STUDIO_HOME").map_or(root, PathBuf::from);
     let clips = root.join("Library");
     (root, clips)
 }
@@ -1509,7 +1527,8 @@ fn main() -> eframe::Result {
     // A second launch brings the first one forward instead of competing for devices.
     let desktop = !fixture || std::env::var_os("REPLAY_STUDIO_TRAY_TEST").is_some();
     if desktop && !is_window {
-        let name = if fixture {
+        let own_home = cfg!(feature = "ui-script") && std::env::var_os("REPLAY_STUDIO_HOME").is_some();
+        let name = if fixture || own_home {
             format!("ReplayClipStudioTest-{}", std::process::id())
         } else {
             "ReplayClipStudioNative".into()
@@ -1585,6 +1604,16 @@ fn main() -> eframe::Result {
     // The one file may have been moved since it was set to start with Windows.
     if cfg!(feature = "package") && !fixture && !is_window && app.extras.start_with_windows {
         app.apply_startup();
+    }
+    if !fixture && !is_window {
+        // With automatic replay, last time's sound (perhaps a microphone) comes back
+        // only when that was switched on as well.
+        let own_choice = !app.extras.game_auto || app.extras.game_sound;
+        if own_choice && !app.studio.last_audio().is_empty() {
+            app.use_last_sound();
+        }
+        app.desktop.place = (app.studio.window)
+            .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
     }
     #[cfg(feature = "ui-script")]
     if let Ok(n) = std::env::var("REPLAY_STUDIO_FAKE_SOUND") {
