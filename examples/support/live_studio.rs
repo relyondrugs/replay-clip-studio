@@ -307,6 +307,7 @@ pub(crate) struct Studio {
     probe: Option<Instant>,
     push_scene: bool,
     sent_audio: Vec<AudioInput>,
+    sent_scene: Option<u64>,
     files: (mpsc::Sender<Picked>, mpsc::Receiver<Picked>),
     pub(crate) note: Option<String>,
 }
@@ -350,6 +351,7 @@ impl Studio {
             probe: None,
             push_scene: true,
             sent_audio: vec![],
+            sent_scene: None,
             files: mpsc::channel(),
             note: None,
         };
@@ -405,6 +407,7 @@ impl Studio {
                 self.card.clone(),
             )?);
             self.push_scene = true;
+            self.sent_scene = None;
             self.sent_audio.clear();
             self.sent_preview = 0;
             self.sent_meters = false;
@@ -429,9 +432,13 @@ impl Studio {
                 layers.push((l, r.source.clone().unwrap()));
             }
         }
-        if capturing && layers.is_empty() {
-            return; // the last picture stays until a source is back
+        // A source that went away keeps its last picture until it is back. Another scene,
+        // or one the person emptied, really is empty.
+        let lost = scene.rows.iter_mut().any(|r| r.layer.visible && !r.ready());
+        if capturing && layers.is_empty() && lost && self.sent_scene == Some(scene.key) {
+            return;
         }
+        self.sent_scene = Some(scene.key);
         let spec = SceneSpec {
             id: format!("s{}", scene.key),
             layers,
@@ -462,24 +469,27 @@ impl Studio {
         for r in &mut self.scenes[index].rows {
             any |= r.ready() && r.layer.visible;
         }
-        if !any {
+        if !any && !self.capturing() {
             return Err(io::Error::other("Add a source to this scene first"));
         }
         let inputs = self.inputs(plan);
         if !self.capturing() {
-            self.last_audio = plan
-                .sources()
-                .iter()
-                .map(|s| {
-                    let d = &s.selection.device;
-                    (d.id.clone(), d.name.clone(), s.selection.label.clone())
-                })
-                .collect();
-            self.unsaved = true;
+            self.remember_audio(plan);
         }
         self.ensure(folder, store)?.audio(inputs.clone());
         self.sent_audio = inputs;
         Ok(())
+    }
+    fn remember_audio(&mut self, plan: &AudioPlan) {
+        self.last_audio = plan
+            .sources()
+            .iter()
+            .map(|s| {
+                let d = &s.selection.device;
+                (d.id.clone(), d.name.clone(), s.selection.label.clone())
+            })
+            .collect();
+        self.unsaved = true;
     }
     pub(crate) fn arm(
         &mut self,
@@ -660,6 +670,9 @@ impl Studio {
                 });
             if !same {
                 self.session.as_ref().unwrap().audio(now.clone());
+                if status.busy() && now.len() > self.sent_audio.len() {
+                    self.remember_audio(plan);
+                }
                 self.sent_audio = now;
             }
         }
@@ -708,19 +721,16 @@ impl Studio {
         if let Some(i) = self.scenes.iter().position(|s| s.key == key)
             && i != self.current
         {
-            // An empty scene would blank a running clip; say so instead.
-            let was = std::mem::replace(&mut self.current, i);
+            self.current = i;
             let any = self.scenes[i]
                 .rows
                 .iter_mut()
                 .fold(false, |a, r| (r.ready() && r.layer.visible) | a);
             if self.capturing() && !any {
-                self.current = was;
                 self.note = Some(format!(
-                    "{} has no connected source, so the scene was not switched.",
+                    "{} is empty. Clips show black until you add a source.",
                     self.scenes[i].name
                 ));
-                return;
             }
             self.selected.clear();
             self.changed();
@@ -778,14 +788,8 @@ impl Studio {
             return;
         };
         let at = scenes.iter().position(|s| s.key == key).unwrap_or(0);
-        // The same rule as switching scenes: never blank a running clip.
-        let any = scenes[at]
-            .rows
-            .iter_mut()
-            .fold(false, |a, r| (r.ready() && r.layer.visible) | a);
-        if self.capturing() && !any {
-            self.note = Some("Stop recording before undoing that.".into());
-            return;
+        for r in &mut scenes[at].rows {
+            r.ready();
         }
         let now = self.snap();
         if back {
@@ -1060,11 +1064,7 @@ impl Studio {
             rows,
         });
         self.unsaved = true;
-        if self.capturing() && !copy {
-            self.note = Some("Scene added. Stop recording to give it a source.".into());
-        } else {
-            self.switch_to(key);
-        }
+        self.switch_to(key);
         Ok(())
     }
     pub(crate) fn delete_scene(&mut self, key: u64) {
@@ -1151,6 +1151,11 @@ impl Studio {
         let rows = &mut self.scenes[self.current].rows;
         let filmed = rows.iter_mut().filter(|r| r.layer.visible && r.layer.kind != Kind::Text);
         !filmed.fold(false, |any, r| r.ready() | any)
+    }
+    /// An empty or text-only scene has nothing that could close.
+    pub(crate) fn films_nothing(&self) -> bool {
+        let rows = &self.scene().rows;
+        !rows.iter().any(|r| r.layer.visible && r.layer.kind != Kind::Text)
     }
     /// Turns visible whole-screen sources off, so only the game is filmed.
     pub(crate) fn hide_screens(&mut self) {

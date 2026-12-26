@@ -228,7 +228,8 @@ impl App {
             let shown = |h: usize| list.iter().any(|w| w.hwnd == h && big(w));
             let better = found.filter(|w| match bound {
                 Some((_, h, _)) => h != w.hwnd && !shown(h) || self.games.swap,
-                None => true,
+                // During a capture the game never appears in a scene without a place for it.
+                None => !capturing || self.games.swap || self.studio.game_name().is_some(),
             });
             if let Some(w) = better {
                 if self.games.fresh.replace(w.hwnd) == Some(w.hwnd) {
@@ -239,7 +240,7 @@ impl App {
                 self.games.fresh = None;
             }
         }
-        if !capturing || !self.studio.all_closed() {
+        if !capturing || self.studio.films_nothing() || !self.studio.all_closed() {
             self.games.gone = None;
             return;
         }

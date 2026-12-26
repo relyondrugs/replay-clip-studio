@@ -145,7 +145,6 @@ impl NativeUiRuntime {
         if matches!(layout.transition,Transition::Fade{..}) && self.current.is_none(){return Err("First scene must use Cut".into())}
         if fade&&active.is_empty(){return Err("Cannot fade to an empty program; use Cut".into())}
         if fade&&self.active.is_empty(){return Err("No outgoing scene; use Cut".into())}
-        if active.is_empty() && (self.replay!=ReplayPhase::Idle||self.recording!=RecordingPhase::Idle){return Err("Stop capture before removing the last source".into())}
         let preserve=self.current.as_ref().is_some_and(|old|same_preview_binding(old,&layout));
         layout.preview_generation=if preserve {self.generation}else{self.next_generation()?};
         port.submit(&mut self.gate,EngineCommand::Scene(layout.clone()))?;
@@ -170,15 +169,19 @@ impl NativeUiRuntime {
         }
     }
     pub fn audio(&mut self,port:&mut impl RecorderPort,routes:Vec<AudioRoute>)->R<()>{self.check()?;port.submit(&mut self.gate,EngineCommand::Audio(routes))}
+    /// A first capture needs a source. Replay and recording may join each other on an empty scene.
+    fn nothing_to_start(&self)->bool{
+        self.active.is_empty()&&(self.current.is_none()||self.replay==ReplayPhase::Idle&&self.recording==RecordingPhase::Idle)
+    }
     pub fn arm(&mut self,port:&mut impl RecorderPort,profile:Profile)->R<()>{
         self.check()?;
-        if self.replay!=ReplayPhase::Idle||!matches!(self.recording,RecordingPhase::Idle|RecordingPhase::Recording)||self.active.is_empty(){return Err("Select a scene and wait for the recorder to be ready".into())}
+        if self.replay!=ReplayPhase::Idle||!matches!(self.recording,RecordingPhase::Idle|RecordingPhase::Recording)||self.nothing_to_start(){return Err("Select a scene and wait for the recorder to be ready".into())}
         port.submit(&mut self.gate,EngineCommand::Arm(profile))?;
         self.replay=ReplayPhase::Arming;self.ready=false;Ok(())
     }
     pub fn start_recording(&mut self,port:&mut impl RecorderPort,profile:Profile)->R<()>{
         self.check()?;
-        if self.recording!=RecordingPhase::Idle||!matches!(self.replay,ReplayPhase::Idle|ReplayPhase::Armed)||self.active.is_empty(){return Err("Recorder is busy or has no source".into())}
+        if self.recording!=RecordingPhase::Idle||!matches!(self.replay,ReplayPhase::Idle|ReplayPhase::Armed)||self.nothing_to_start(){return Err("Recorder is busy or has no source".into())}
         port.submit(&mut self.gate,EngineCommand::RecordStart(profile))?;
         self.recording=RecordingPhase::Starting;Ok(())
     }

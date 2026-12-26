@@ -508,7 +508,12 @@ fn label_tracks(store: &Path, clip: &Path, roles: &[StemRole]) -> io::Result<()>
         return Ok(());
     }
     let info = clip_edit::inspect(clip)?;
-    if info.audio.len() != roles.len() + 1 {
+    // One device has no separate track, and a recording that began before a device was
+    // added has no track for it. Added devices always come last, so the rest still match.
+    if info.audio.len() < 2 {
+        return Ok(());
+    }
+    if info.audio.len() > roles.len() + 1 {
         return Err(io::Error::other("unexpected number of tracks"));
     }
     let mut stems: Vec<_> = info.audio[1..]
@@ -1039,12 +1044,18 @@ impl Worker<'_> {
             })
             .collect();
         if wanted != self.audio || self.idle() && !self.missing.is_empty() {
-            if !self.idle() {
-                return Err("Stop replay and recording before changing sound devices".into());
+            // While capture runs, new devices may only follow the ones in use.
+            let mut known = 0;
+            if self.idle() {
+                self.audio.clear();
+                self.missing.clear();
+            } else if wanted.starts_with(&self.audio) {
+                known = self.audio.len();
+                self.missing.retain(|i| *i < known);
+            } else {
+                return Err("Turn replay and recording off to change or remove sound".into());
             }
-            self.audio.clear();
-            self.missing.clear();
-            for (i, a) in inputs.iter().enumerate() {
+            for (i, a) in inputs.iter().enumerate().skip(known) {
                 let flow = match a.selection.device.flow {
                     AudioFlow::Render => Flow::Render,
                     AudioFlow::Capture => Flow::Capture,
@@ -1063,10 +1074,11 @@ impl Worker<'_> {
                     self.missing.push(i);
                 }
             }
-            if !self.missing.is_empty() {
+            if self.missing.iter().any(|i| *i >= known) {
                 let names: Vec<_> = self
                     .missing
                     .iter()
+                    .filter(|i| **i >= known)
                     .map(|i| inputs[*i].selection.label.as_str())
                     .collect();
                 self.shared.notice(Notice::Problem(format!(
@@ -1131,7 +1143,13 @@ impl Worker<'_> {
         }
         self.ui.observe(&mut self.engine, event)?;
         match kind {
-            "armed" | "recording_started" => self.starting = None,
+            "armed" | "recording_started" => {
+                #[cfg(feature = "ui-script")]
+                if let (Some(t), Some(p)) = (self.starting, std::env::var_os("REPLAY_STUDIO_START_LOG")) {
+                    let _ = std::fs::write(p, format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0));
+                }
+                self.starting = None
+            }
             "status" => {
                 let n = |k: &str| v[k].as_u64().unwrap_or(0);
                 let mut s = self.shared.state.lock().unwrap();

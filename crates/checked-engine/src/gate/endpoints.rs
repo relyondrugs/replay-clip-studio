@@ -138,7 +138,8 @@ pub fn approve_exact(
     endpoint: &str,
     flow: Flow,
 ) -> R<()> {
-    if engine.capture_busy {
+    // A device may join a running capture; one it already uses may not be swapped.
+    if engine.capture_busy && gate.active_audio.iter().any(|a| a.0 == route) {
         return Err("stop capture before changing audio sources".into());
     }
     if !valid_str(route, 128) {

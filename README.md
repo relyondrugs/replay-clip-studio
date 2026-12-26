@@ -24,6 +24,8 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - Instant replay (15, 30 or 60 seconds) and long recordings, up to 60 fps
 - Scenes and sources: games, windows, screens, cameras, pictures, text and web pages
 - A separate sound track for each device, with meters and levels
+- Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added
+- A clip-saved sound, made with ElevenLabs
 - A library with folders and favorites, and an editor with a trimmer per sound track
 - Runs in the tray with the window fully closed, to use less memory
 

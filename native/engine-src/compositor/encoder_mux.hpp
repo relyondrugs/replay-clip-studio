@@ -268,6 +268,7 @@ class ReplayRing {
     size_t cap_bytes = 128ull << 20;
     ComPtr<IMFMediaType> video_type;
     ComPtr<IMFMediaType> audio_type;
+    std::vector<uint8_t> silence; // one packet, for tracks that began later
 
     void trim_audio_locked(int64_t cutoff) {
         while (!audio.empty() && audio.front()->qpc_100ns < cutoff) {
@@ -344,7 +345,11 @@ private:
 public:
 
     void set_video_type(IMFMediaType* t) { std::lock_guard<std::mutex> lk(mu); video_type = t; }
-    void set_audio_type(IMFMediaType* t) { std::lock_guard<std::mutex> lk(mu); audio_type = t; }
+    void set_audio_type(IMFMediaType* t, std::vector<uint8_t> quiet = {}) {
+        std::lock_guard<std::mutex> lk(mu);
+        audio_type = t;
+        silence = std::move(quiet);
+    }
 
     void push_video(VideoPacket&& p) {
         std::lock_guard<std::mutex> lk(mu);
@@ -405,13 +410,55 @@ public:
         s.end_qpc = s.video.back()->qpc_100ns + s.video.back()->duration_100ns;
         s.video_type = video_type;
         s.audio_type = audio_type;
+        UINT32 tracks = 1;
+        if (audio_type) audio_type->GetUINT32(StemCount, &tracks);
+        std::array<int64_t, 9> head;
+        head.fill(INT64_MAX);
         for (const auto& ap : audio) {
-            if (ap->qpc_100ns >= s.start_qpc && ap->qpc_100ns <= s.end_qpc) {
+            if (ap->qpc_100ns >= s.start_qpc && ap->qpc_100ns <= s.end_qpc && ap->track < std::min<UINT32>(tracks, 9)) {
                 s.audio.push_back(ap);
+                head[ap->track] = std::min(head[ap->track], ap->qpc_100ns);
             }
         }
+        if (audio_type) fill_heads(s, std::min<UINT32>(tracks, 9), head);
         return s;
     }
+
+private:
+    // A device added while replay ran has no sound from before that. Its track still
+    // covers the whole clip, so it stays in step: silent, or, for what was the only
+    // device until then, the sound that was recorded of it.
+    void fill_heads(RingSnapshot& s, UINT32 tracks, std::array<int64_t, 9>& head) {
+        const size_t before = s.audio.size();
+        if (tracks > 1) {
+            const int64_t joined = head[1];
+            for (size_t i = 0; i < before; ++i) {
+                const auto& ap = *s.audio[i];
+                if (ap.track || !ap.solo || (joined != INT64_MAX && ap.qpc_100ns + ap.duration_100ns / 2 > joined)) continue;
+                auto copy = std::make_shared<AudioPacket>(ap);
+                copy->track = 1;
+                head[1] = std::min(head[1], ap.qpc_100ns);
+                s.audio.push_back(std::move(copy));
+            }
+        }
+        if (!silence.empty()) for (UINT32 t = 0; t < tracks; ++t) {
+            const int64_t end = head[t] == INT64_MAX ? s.end_qpc : head[t];
+            for (int64_t k = 1;; ++k) {
+                const int64_t at = end - k * 640000 / 3; // 1024 samples at 48 kHz
+                if (at < s.start_qpc) break;
+                auto quiet = std::make_shared<AudioPacket>();
+                quiet->track = t;
+                quiet->qpc_100ns = at;
+                quiet->duration_100ns = 213333;
+                quiet->data = silence;
+                s.audio.push_back(std::move(quiet));
+            }
+        }
+        if (s.audio.size() != before)
+            std::stable_sort(s.audio.begin(), s.audio.end(), [](const auto& a, const auto& b) { return a->qpc_100ns < b->qpc_100ns; });
+    }
+
+public:
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu);
@@ -426,6 +473,7 @@ class DirectRecorder {
     ComPtr<IMFSinkWriter> writer;
     DWORD v_stream = 0, a_stream = DWORD(-1);
     bool has_audio = false;
+    UINT32 a_tracks = 0; // fixed once the file is open; later devices are in track 0 only
     std::atomic<bool> active{false};
     bool pending_start = false;
     std::string pending_dir;
@@ -469,6 +517,8 @@ public:
                 tmp_path = final_path + ".recording.mp4";
                 metadata=track_manifest(atype);
                 writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio);
+                a_tracks = 1;
+                if (atype) atype->GetUINT32(StemCount, &a_tracks);
                 base_qpc = vp.qpc_100ns;
                 last_v_pts = -1;
                 last_a_pts.fill(-1);
@@ -501,7 +551,9 @@ public:
         final_path = unique_mp4_path(out_dir, "Recording");
         tmp_path = final_path + ".recording.mp4";
         metadata=track_manifest(atype);
-                writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio);
+        writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio);
+        a_tracks = 1;
+        if (atype) atype->GetUINT32(StemCount, &a_tracks);
         base_qpc = 0;
         last_v_pts = -1;
         last_a_pts.fill(-1);
@@ -534,6 +586,7 @@ public:
         std::lock_guard<std::mutex> lk(mu);
         if (!active || !writer || !has_audio || base_qpc == 0) return;
         if (ap.qpc_100ns < base_qpc) return;
+        if (ap.track >= a_tracks) return;
         if (ap.track >= last_a_pts.size()) { last_err = "Invalid audio track index."; return; }
         int64_t pts = std::max<int64_t>(0, ap.qpc_100ns - base_qpc);
         if (pts <= last_a_pts[ap.track]) pts = last_a_pts[ap.track] + 1;

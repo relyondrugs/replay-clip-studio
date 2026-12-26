@@ -231,7 +231,9 @@ impl CaptureGate {
   self.active_audio.iter().all(|(id,rev,_)|self.audio.get(id).is_some_and(|l|l.rev==*rev))
  }
  fn profile(&self,p:&Profile,cmd:&str)->R<Value>{
-  if !self.scene_current()||!self.audio_current(){return Err("explicit current source/audio selection required".into())}
+  // An empty scene that was chosen records black; one that was revoked does not count.
+  let blank=self.active.is_empty()&&self.outgoing.is_empty()&&self.scene_id.as_deref().is_some_and(|s|s!="native-idle");
+  if !(blank||self.scene_current())||!self.audio_current(){return Err("explicit current source/audio selection required".into())}
   if !(64..=3840).contains(&p.width)||!(64..=3840).contains(&p.height)||p.width%2!=0||p.height%2!=0
     ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!matches!(p.replay_ms,15000|30000|60000)
     ||!self.encoders.contains(&p.encoder_id){return Err("unsupported or undiscovered capture profile".into())}
@@ -347,7 +349,8 @@ impl CaptureGate {
   Ok(Prepared{value,effect:Effect::None})
  }
  pub(crate) fn preserves_audio_topology(&self,effect:&Effect)->bool{
-  match effect { Effect::Audio(active)=>active==&self.active_audio, _=>true }
+  // New tracks may follow the running ones; those stay as they are.
+  match effect { Effect::Audio(active)=>active.starts_with(&self.active_audio), _=>true }
  }
  pub(crate) fn commit(&mut self,effect:Effect){
   match effect{Effect::None=>{},Effect::Scene{generation,id,active,crossfade,hold_outgoing}=>{
@@ -410,6 +413,13 @@ mod tests{
   assert!(gate.preserves_audio_topology(&altered.effect));
   let renamed=gate.prepare(&EngineCommand::Audio(vec![AudioRoute{label:"Changed".into(),..route}])).unwrap();
   assert!(!gate.preserves_audio_topology(&renamed.effect));
+  gate.authorize_audio("b","second",Flow::Capture).unwrap();
+  let (a,b)=(AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true},AudioRoute{id:"b".into(),label:"Mic".into(),gain_db:0.,muted:false,enabled:true});
+  let more=gate.prepare(&EngineCommand::Audio(vec![a.clone(),b.clone()])).unwrap();
+  assert!(gate.preserves_audio_topology(&more.effect));
+  for wrong in [vec![b.clone(),a],vec![b],vec![]]{
+   let p=gate.prepare(&EngineCommand::Audio(wrong)).unwrap();assert!(!gate.preserves_audio_topology(&p.effect));
+  }
  }
  #[test] fn auto_requires_discovered_hardware_and_failed_refresh_revokes_stale_options(){
   let mut gate=temp_gate();

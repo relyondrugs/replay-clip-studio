@@ -79,6 +79,10 @@ class CompositorEngine {
     std::thread save_thread; // owned until shutdown; no callback may outlive this engine
     std::atomic<bool> saving{false};
     std::atomic<bool> encode_audio_requested{false};
+    std::atomic<bool> audio_added{false}; // devices to open while capture runs
+#ifdef RCS_STEM_TEST
+    std::atomic<bool> audio_chosen{false};
+#endif
 
     void write_preview_zero_copy(uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba, int64_t frame_qpc) {
         const size_t bytes = size_t(w) * size_t(h) * 4;
@@ -129,7 +133,14 @@ class CompositorEngine {
         int64_t last_video_output = last_tick_qpc;
         std::string broken;
         bool last_replay_ready = false;
+        bool audio_late = false; // sound began after capture did
+        uint32_t audio_type_seen = 0;
+        auto on_audio_packet = [this](AudioPacket&& pkt) {
+            if (recording_flag.load()) recorder.push_audio(pkt);
+            if (armed.load()) ring.push_audio(std::move(pkt));
+        };
         std::string cached_encoder_options;
+        int64_t encoder_options_at = 0;
         auto publish_replay_readiness = [&]() {
             const bool ready = armed.load() && encoder_ready.load() && ring.ready() &&
                 !(encode_audio_requested.load() && audio.failed());
@@ -162,8 +173,11 @@ class CompositorEngine {
             const int64_t now = qpc_100ns();
             if (want_encoder_options.exchange(false)) {
                 try {
-                    if (cached_encoder_options.empty() || !want_encoder.load())
+                    // The list is asked for twice while starting; making it takes a while.
+                    if (cached_encoder_options.empty() || (!want_encoder.load() && now - encoder_options_at > 50000000LL)) {
                         cached_encoder_options = VideoEncoder::options_json(gpu);
+                        encoder_options_at = qpc_100ns();
+                    }
                     emit("{\"event\":\"encoder_options\",\"gpu\":" + json_escape(gpu_name()) + ",\"gpuVendor\":" + json_escape(gpu_vendor()) +
                          ",\"options\":" + cached_encoder_options + "}");
                 } catch (const std::exception& e) {
@@ -194,7 +208,9 @@ class CompositorEngine {
                         prof = requested_profile;
                         selected_encoder = requested_encoder_id;
                         chs = audio_channels;
+                        audio_added.store(false);
                     }
+                    audio_late = false;
                     uint32_t out_w = prof.width, out_h = prof.height;
                     if (prof.native_size) {
                         std::vector<const LayerPlan*> vis;
@@ -228,24 +244,14 @@ class CompositorEngine {
                     sources.set_profile(prof.fps, out_h);
 
 #ifdef RCS_STEM_TEST
-                    chs.resize(2);chs[0].label="Game";chs[1].label="Chat";
+                    if(!audio_chosen){chs.resize(2);chs[0].label="Game";chs[1].label="Chat";}
 #endif
                     bool any_audio = std::any_of(chs.begin(), chs.end(), [](const auto& c) { return c.enabled; });
                     ring.configure(prof.replay_ms, prof.bitrate_mbps, any_audio);
                     encode_audio_requested.store(any_audio);
 
                     if (any_audio) {
-                        audio.start_encoding(chs, [this](AudioPacket&& pkt) {
-                            if (recording_flag.load()) recorder.push_audio(pkt);
-                            if (armed.load()) ring.push_audio(std::move(pkt));
-                        });
-                        auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-                        while (want_encoder.load() && !audio.failed() && (!audio.ready() || !audio.output_type()) && std::chrono::steady_clock::now() < dl) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                        }
-                        if (audio.failed()) throw std::runtime_error(audio.failure());
-                        if (!audio.ready() || !audio.output_type()) throw std::runtime_error("Could not initialize all selected audio devices. Check devices and retry.");
-                        ring.set_audio_type(audio.output_type().Get());
+                        audio.start_encoding(chs, on_audio_packet);
                     } else {
                         audio.stop_encoding();
                         audio.reset_failure();
@@ -253,7 +259,17 @@ class CompositorEngine {
 
                     if (!want_encoder.load()) throw std::runtime_error("Capture startup cancelled.");
                     encoder = std::make_unique<VideoEncoder>(gpu, renderer, out_w, out_h, prof.fps, prof.bitrate_mbps, selected_encoder);
-                    if (any_audio && audio.failed()) throw std::runtime_error(audio.failure());
+                    // Both start side by side; sound is usually ready first.
+                    if (any_audio) {
+                        auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                        while (want_encoder.load() && !audio.failed() && (!audio.ready() || !audio.output_type()) && std::chrono::steady_clock::now() < dl) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        if (audio.failed()) throw std::runtime_error(audio.failure());
+                        if (!audio.ready() || !audio.output_type()) throw std::runtime_error("Could not initialize all selected audio devices. Check devices and retry.");
+                        ring.set_audio_type(audio.output_type().Get());
+                    }
+                    if (!want_encoder.load()) throw std::runtime_error("Capture startup cancelled.");
                     ring.set_video_type(encoder->output_type());
                     {
                         std::lock_guard<std::mutex> lk(state_mu);
@@ -316,6 +332,34 @@ class CompositorEngine {
                     emit(R"({"event":"idle"})");
                     capture_session_busy.store(false);
                 }
+            }
+
+            // Sound added while replay or a recording runs. The picture never waits for it.
+            if (encoder && encoder_ready.load() && want_encoder.load() && audio_added.exchange(false)) {
+                std::vector<AudioChannelPlan> chs;
+                { std::lock_guard<std::mutex> lk(state_mu); chs = audio_channels; }
+                try {
+                    if (encode_audio_requested.load()) audio.add_channels(chs);
+                    else if (std::any_of(chs.begin(), chs.end(), [](const auto& c) { return c.enabled; })) {
+                        audio.start_encoding(chs, on_audio_packet, true);
+                        audio_late = true;
+                        encode_audio_requested.store(true);
+                    }
+                } catch (const std::exception& e) {
+                    emit("{\"event\":\"error\",\"message\":" + json_escape(std::string("That sound could not be added: ") + e.what()) + "}");
+                }
+            }
+            if (encoder && encode_audio_requested.load() && audio.type_version() != audio_type_seen) {
+                audio_type_seen = audio.type_version();
+                if (auto type = audio.output_type()) ring.set_audio_type(type.Get(), audio.silence());
+            }
+            if (encoder && audio_late && encode_audio_requested.load() && audio.failed()) {
+                // Capture was fine without sound; it goes on without it.
+                emit("{\"event\":\"error\",\"message\":" + json_escape("Sound stopped: " + audio.failure()) + "}");
+                audio.stop_encoding();
+                audio.reset_failure();
+                encode_audio_requested.store(false);
+                audio_late = false;
             }
 
             // A failed AAC mixer must not leave the capture falsely marked healthy.
@@ -705,11 +749,15 @@ public:
             auto chs = parse_audio_plan(j);
             {
                 std::lock_guard<std::mutex> lk(state_mu);
-                if ((capture_session_busy.load() && !same_audio_topology(audio_channels, chs)) || !audio.sync_channels(chs)) {
+                if ((capture_session_busy.load() && !only_adds_audio(audio_channels, chs)) || !audio.sync_channels(chs)) {
                     emit(R"({"event":"error","message":"Stop capture before changing audio devices."})");
                     return;
                 }
+                if (capture_session_busy.load() && !same_audio_topology(audio_channels, chs)) audio_added.store(true);
                 audio_channels = chs;
+#ifdef RCS_STEM_TEST
+                audio_chosen.store(true);
+#endif
             }
             emit("{\"event\":\"audio_ok\",\"count\":" + std::to_string(chs.size()) + "}");
         } else if (cmd == "watch") {

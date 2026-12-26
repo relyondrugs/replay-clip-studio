@@ -307,7 +307,7 @@ impl NativeEngine{
   if !self.exact_camera_identity && prepared.value["plan"]["layers"].as_array().is_some_and(|layers|layers.iter().any(|l|l.get("cameraSymbolicLink").is_some())){
    return Err("This recorder cannot bind an exact camera identity. Use the qualified Rust Studio build.".into());
   }
-  if self.capture_busy&&!gate.preserves_audio_topology(&prepared.effect){return Err("stop capture before changing audio topology".into())}
+  if self.capture_busy&&!gate.preserves_audio_topology(&prepared.effect){return Err("stop capture before removing or changing sound".into())}
   self.dispatch_checked_value(&prepared.value)?;
   gate.commit(prepared.effect);
   // ABI success means dispatched, not that a device or encoder actually started.

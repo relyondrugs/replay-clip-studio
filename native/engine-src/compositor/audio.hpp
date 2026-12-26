@@ -12,6 +12,7 @@ struct AudioPacket {
     unsigned track=0;
     int64_t qpc_100ns = 0;
     int64_t duration_100ns = 0;
+    bool solo = false; // the only device then: its own track starts with the same sound
     std::vector<uint8_t> data;
 };
 
@@ -537,6 +538,16 @@ inline bool same_audio_topology(const std::vector<AudioChannelPlan>& a,
     }
 }
 
+// The same tracks in the same order, perhaps with new ones after them.
+inline bool only_adds_audio(const std::vector<AudioChannelPlan>& a, std::vector<AudioChannelPlan> b) {
+    const auto on=[](const AudioChannelPlan& c){return c.enabled;};
+    size_t left=size_t(std::count_if(a.begin(),a.end(),on));
+    auto end=b.begin();
+    for(;left && end!=b.end();++end) if(on(*end)) --left;
+    b.erase(end,b.end());
+    return !left && same_audio_topology(a,b);
+}
+
 // Audio endpoints are opened by explicit start_encoding (Arm/Record), or by watch() for the
 // meters of devices the person added. Never by settings/scene restore.
 class AudioEngine {
@@ -561,86 +572,115 @@ class AudioEngine {
     std::function<void(AudioPacket&&)> on_packet;
 
     ComPtr<IMFMediaType> aac_out_type;
+    std::vector<uint8_t> aac_silence; // guarded by type_mu, like the type
+    std::atomic<uint32_t> type_no{0};
     std::mutex type_mu;
 
-    void run_mixer(std::vector<AudioChannelPlan> routes) {
+    static ComPtr<IMFTransform> make_aac() {
+        MFT_REGISTER_TYPE_INFO out_info{ MFMediaType_Audio, MFAudioFormat_AAC };
+        IMFActivate** acts = nullptr;
+        UINT32 count = 0;
+        hr_check(MFTEnumEx(MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            nullptr, &out_info, &acts, &count), "MFTEnumEx AAC");
+        struct Activations {
+            IMFActivate** p; UINT32 count;
+            ~Activations() { if (p) { for (UINT32 i=0;i<count;++i) p[i]->Release(); CoTaskMemFree(p); } }
+        } owned_acts{acts,count};
+        if (!count) throw std::runtime_error("AAC audio encoder unavailable.");
+        ComPtr<IMFTransform> enc;
+        hr_check(acts[0]->ActivateObject(IID_PPV_ARGS(&enc)), "Activate AAC");
+
+        ComPtr<IMFMediaType> in_type;
+        hr_check(MFCreateMediaType(&in_type), "in_type");
+        hr_check(in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "major");
+        hr_check(in_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM), "pcm");
+        hr_check(in_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "ch");
+        hr_check(in_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "rate");
+        hr_check(in_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "bits");
+        hr_check(in_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4), "align");
+        hr_check(in_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4), "bps");
+        hr_check(enc->SetInputType(0, in_type.Get(), 0), "AAC SetInputType");
+
+        ComPtr<IMFMediaType> out_type;
+        hr_check(MFCreateMediaType(&out_type), "out_type");
+        hr_check(out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "major");
+        hr_check(out_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC), "aac");
+        hr_check(out_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "ch");
+        hr_check(out_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "rate");
+        hr_check(out_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "bits");
+        hr_check(out_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000), "192kbps");
+        hr_check(out_type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0), "raw aac");
+        hr_check(out_type->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29), "aac-lc");
+        hr_check(enc->SetOutputType(0, out_type.Get(), 0), "AAC SetOutputType");
+
+        hr_check(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "AAC begin");
+        hr_check(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "AAC start");
+        return enc;
+    }
+    // One packet of encoded silence, for the part of a clip from before a device was added.
+    void keep_silence() {
+        { std::lock_guard<std::mutex> lk(type_mu); if(!aac_silence.empty()) return; }
+        auto enc=make_aac();
+        std::vector<uint8_t> last;
+        for(int i=0;i<8;++i) {
+            const DWORD bytes=1024*4;
+            ComPtr<IMFMediaBuffer> in; ComPtr<IMFSample> sample;
+            hr_check(MFCreateMemoryBuffer(bytes,&in),"silence buffer");
+            BYTE* p=nullptr; hr_check(in->Lock(&p,nullptr,nullptr),"silence lock");
+            std::memset(p,0,bytes); in->Unlock(); in->SetCurrentLength(bytes);
+            hr_check(MFCreateSample(&sample),"silence sample");
+            sample->AddBuffer(in.Get()); sample->SetSampleTime(i*213333LL); sample->SetSampleDuration(213333);
+            hr_check(enc->ProcessInput(0,sample.Get(),0),"silence input");
+            for(;;) {
+                MFT_OUTPUT_STREAM_INFO osi{}; hr_check(enc->GetOutputStreamInfo(0,&osi),"silence info");
+                ComPtr<IMFSample> out; ComPtr<IMFMediaBuffer> ob; MFT_OUTPUT_DATA_BUFFER odb{};
+                if(!(osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+                    hr_check(MFCreateSample(&out),"silence output");
+                    hr_check(MFCreateMemoryBuffer(std::max<DWORD>(osi.cbSize,4096),&ob),"silence output buffer");
+                    out->AddBuffer(ob.Get()); odb.pSample=out.Get();
+                }
+                DWORD status=0; const HRESULT hr=enc->ProcessOutput(0,1,&odb,&status);
+                if(odb.pEvents) odb.pEvents->Release();
+                if(odb.pSample && odb.pSample!=out.Get()) out.Attach(odb.pSample);
+                if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT) break;
+                hr_check(hr,"encode silence");
+                ComPtr<IMFMediaBuffer> cb; hr_check(out->ConvertToContiguousBuffer(&cb),"silence bytes");
+                BYTE* q=nullptr; DWORD n=0;
+                if(SUCCEEDED(cb->Lock(&q,nullptr,&n))) { if(n) last.assign(q,q+n); cb->Unlock(); }
+            }
+        }
+        if(last.empty()) throw std::runtime_error("The sound encoder returned nothing for silence.");
+        std::lock_guard<std::mutex> lk(type_mu);
+        aac_silence=std::move(last);
+    }
+    // A new object each time: clips being written keep the one they started with.
+    void publish_type(IMFTransform* enc, unsigned tracks, const std::vector<AudioChannelPlan>& routes) {
+        ComPtr<IMFMediaType> now;
+        hr_check(enc->GetOutputCurrentType(0,&now),"GetOutputCurrentType AAC");
+        std::string labels="[";
+        for(auto& r:routes){if(labels.size()>1)labels+=","; labels+=json_escape(r.label);}
+        labels+="]";
+        ComPtr<IMFMediaType> own;
+        hr_check(MFCreateMediaType(&own),"AAC type");
+        hr_check(now->CopyAllItems(own.Get()),"copy AAC type");
+        hr_check(own->SetUINT32(StemCount,tracks),"AAC stem count");
+        hr_check(own->SetBlob(StemNames,reinterpret_cast<const BYTE*>(labels.data()),UINT32(labels.size())),"AAC stem names");
+        std::lock_guard<std::mutex> lk(type_mu);
+        aac_out_type=own;
+        ++type_no;
+    }
+
+    void run_mixer(std::vector<AudioChannelPlan> routes, bool late) {
         TimedThread timed(L"Audio");
         HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
-            // A silent loopback stream may never deliver a packet. Readiness means
-            // the exact selected client initialized and Start succeeded, not that samples exist.
-#ifndef RCS_STEM_TEST
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
-            while(encode_running.load()) {
-                bool all_ready=true;
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    for (const auto& r:routes) {
-                        auto it=endpoints.find(r.endpoint_id);
-                        if(it==endpoints.end()) throw std::runtime_error("Selected audio input disappeared during setup.");
-                        all_ready=all_ready && (it->second->ready() || it->second->failed());
-                    }
-                }
-                if(all_ready) break;
-                if(std::chrono::steady_clock::now()>=deadline)
-                    break; // it joins on its own track as soon as it starts
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-#endif
-            const unsigned tracks=routes.size()>1 ? unsigned(routes.size()+1) : 1;
+            // Nothing waits for the devices here: each one joins its own track as soon as
+            // Windows has opened it, and a slow or silent one never holds up replay.
+            unsigned tracks=routes.size()>1 ? unsigned(routes.size()+1) : 1;
             std::vector<ComPtr<IMFTransform>> encoders(tracks);
-            for(auto& encoder:encoders){
-            MFT_REGISTER_TYPE_INFO out_info{ MFMediaType_Audio, MFAudioFormat_AAC };
-            IMFActivate** acts = nullptr;
-            UINT32 count = 0;
-            hr_check(MFTEnumEx(MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-                nullptr, &out_info, &acts, &count), "MFTEnumEx AAC");
-            struct Activations {
-                IMFActivate** p; UINT32 count;
-                ~Activations() { if (p) { for (UINT32 i=0;i<count;++i) p[i]->Release(); CoTaskMemFree(p); } }
-            } owned_acts{acts,count};
-            if (!count) throw std::runtime_error("AAC audio encoder unavailable.");
-            ComPtr<IMFTransform> enc;
-            hr_check(acts[0]->ActivateObject(IID_PPV_ARGS(&enc)), "Activate AAC");
-
-            ComPtr<IMFMediaType> in_type;
-            hr_check(MFCreateMediaType(&in_type), "in_type");
-            hr_check(in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "major");
-            hr_check(in_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM), "pcm");
-            hr_check(in_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "ch");
-            hr_check(in_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "rate");
-            hr_check(in_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "bits");
-            hr_check(in_type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4), "align");
-            hr_check(in_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4), "bps");
-            hr_check(enc->SetInputType(0, in_type.Get(), 0), "AAC SetInputType");
-
-            ComPtr<IMFMediaType> out_type;
-            hr_check(MFCreateMediaType(&out_type), "out_type");
-            hr_check(out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "major");
-            hr_check(out_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC), "aac");
-            hr_check(out_type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "ch");
-            hr_check(out_type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "rate");
-            hr_check(out_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16), "bits");
-            hr_check(out_type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000), "192kbps");
-            hr_check(out_type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0), "raw aac");
-            hr_check(out_type->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29), "aac-lc");
-            hr_check(enc->SetOutputType(0, out_type.Get(), 0), "AAC SetOutputType");
-
-            hr_check(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "AAC begin");
-            hr_check(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "AAC start");
-            encoder=enc;
-            }
-            ComPtr<IMFMediaType> actual_out;
-            hr_check(encoders.front()->GetOutputCurrentType(0, &actual_out), "GetOutputCurrentType AAC");
-            std::string labels="[";
-            for(auto& r:routes){if(labels.size()>1)labels+=","; labels+=json_escape(r.label);}
-            labels+="]";
-            hr_check(actual_out->SetUINT32(StemCount,tracks), "AAC stem count");
-            hr_check(actual_out->SetBlob(StemNames,reinterpret_cast<const BYTE*>(labels.data()),UINT32(labels.size())), "AAC stem names");
-            {
-                std::lock_guard<std::mutex> lk(type_mu);
-                aac_out_type = actual_out;
-            }
+            for(auto& encoder:encoders) encoder=make_aac();
+            if(late) keep_silence();
+            publish_type(encoders.front().Get(),tracks,routes);
             constexpr size_t kChunkFrames = 480; // 10 ms at 48 kHz
             constexpr int64_t kChunk100ns = 100000;
             std::vector<std::vector<float>> blocks(tracks,std::vector<float>(kChunkFrames*2));
@@ -658,8 +698,26 @@ class AudioEngine {
                 }
             }
 
+            int64_t solo_end = tracks==1 ? INT64_MAX : 0;
             while (encode_running.load()) {
                 int64_t target_qpc = start_qpc + frame_cursor * kChunk100ns;
+                // Devices added meanwhile get their own track from here on. Track 0 goes on unbroken.
+                std::vector<AudioChannelPlan> added;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    for(size_t i=routes.size();i<active_routes.size();++i) added.push_back(active_routes[i]);
+                }
+                if(!added.empty()) {
+                    if(tracks==1) solo_end=target_qpc;
+                    keep_silence();
+                    routes.insert(routes.end(),added.begin(),added.end());
+                    tracks=unsigned(routes.size()+1);
+                    while(encoders.size()<tracks) encoders.push_back(make_aac());
+                    blocks.resize(tracks,std::vector<float>(kChunkFrames*2));
+                    publish_type(encoders.front().Get(),tracks,routes);
+                    std::lock_guard<std::mutex> lk(mu);
+                    for(auto& [k,ep]:endpoints) ep->set_encode_active(true);
+                }
                 int64_t now = qpc_100ns();
                 if (target_qpc > now) {
                     int64_t sleep_ms = (target_qpc - now) / 10000;
@@ -744,6 +802,7 @@ class AudioEngine {
                     AudioPacket pkt;
                     pkt.track=track;
                     pkt.qpc_100ns = start_qpc + pts;
+                    pkt.solo = pkt.qpc_100ns < solo_end;
                     pkt.duration_100ns = dur > 0 ? dur : (1024LL * 10000000LL / 48000LL);
                     pkt.data.assign(p, p + len);
                     HRESULT hr_unlock=cbuf->Unlock();
@@ -794,11 +853,11 @@ public:
     }
 
     // Idle selection persistence has no device side effects. Existing active tracks
-    // accept gain/mute changes only; topology/labels stay fixed until re-arm.
+    // accept gain/mute changes; new devices join through add_channels.
     bool sync_channels(const std::vector<AudioChannelPlan>& channels) {
         std::lock_guard<std::mutex> lk(mu);
         if(!session_active) return true;
-        if(!same_audio_topology(active_routes,channels)) return false;
+        if(!only_adds_audio(active_routes,channels)) return false;
         const bool feed=mixer_ready.load() && encode_running.load() && !failed();
         for(const auto& c:channels) {
             if(!c.enabled) continue;
@@ -808,7 +867,25 @@ public:
         return true;
     }
 
-    void start_encoding(const std::vector<AudioChannelPlan>& channels, std::function<void(AudioPacket&&)> cb) {
+    // Opens what the person added while replay or a recording runs. The mixer then
+    // starts a track for it; everything already in the buffer stays.
+    void add_channels(const std::vector<AudioChannelPlan>& channels) {
+        std::lock_guard<std::mutex> lk(mu);
+        if(!session_active || !only_adds_audio(active_routes,channels)) return;
+        size_t known=active_routes.size();
+        for(const auto& c:channels) {
+            if(!c.enabled) continue;
+            if(known) { --known; continue; }
+            if(active_routes.size()>=8) break;
+#ifndef RCS_STEM_TEST
+            endpoints.emplace(c.endpoint_id,std::make_unique<WasapiEndpoint>(c,false));
+#endif
+            active_routes.push_back(c);
+        }
+    }
+
+    // late: replay or a recording already runs without any sound.
+    void start_encoding(const std::vector<AudioChannelPlan>& channels, std::function<void(AudioPacket&&)> cb, bool late=false) {
         stop_encoding();
         reset_failure();
         std::vector<AudioChannelPlan> routes;
@@ -846,7 +923,7 @@ public:
             }
             unused.clear();
             on_packet=std::move(cb);
-            mix_thread=std::thread([this,routes=std::move(routes)] { run_mixer(routes); });
+            mix_thread=std::thread([this,late,routes=std::move(routes)] { run_mixer(routes,late); });
         } catch (...) {
             stop_encoding();
             throw;
@@ -894,6 +971,12 @@ public:
     ComPtr<IMFMediaType> output_type() {
         std::lock_guard<std::mutex> lk(type_mu);
         return aac_out_type;
+    }
+
+    uint32_t type_version() const { return type_no.load(); }
+    std::vector<uint8_t> silence() {
+        std::lock_guard<std::mutex> lk(type_mu);
+        return aac_silence;
     }
 
     std::vector<AudioLevel> levels() {

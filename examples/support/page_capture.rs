@@ -529,10 +529,13 @@ impl App {
         if self.studio.texture.is_some() && (!lost || ready) {
             return;
         }
-        let waiting = self.preset_name().filter(|_| !ready);
+        let place = self.studio.game_name().is_some();
+        let waiting = self.preset_name().filter(|_| !ready && place);
         let waiting = waiting.map(|n| format!("Waiting for {n} to open"));
         let (text, act) = if let Some(w) = &waiting {
             (w.as_str(), "")
+        } else if rows.is_empty() && self.studio.scenes.len() > 1 {
+            ("This scene is empty", "Add a source")
         } else if rows.is_empty() {
             ("Nothing to capture yet", "Pick a game")
         } else if !ready && lost {
@@ -558,12 +561,13 @@ impl App {
                 act,
                 Look {
                     main: true,
-                    after: if act == "Pick a game" { "down" } else { "" },
+                    after: if matches!(act, "Pick a game" | "Add a source") { "down" } else { "" },
                     ..Default::default()
                 },
             );
             match act {
                 "Pick a game" => drop_menu(&b, |ui| self.game_menu(ui)),
+                "Add a source" => drop_menu(&b, |ui| self.add_menu(ui)),
                 "Connect" if b.clicked() => {
                     self.studio.reconnect(self.qa_title.as_deref());
                     self.studio.preview = true;
@@ -2231,10 +2235,6 @@ impl App {
 
     // ------------------------------------------------------------------ sound
     pub(crate) fn sound_menu(&mut self, ui: &mut Ui) {
-        if self.active() {
-            menu_title(ui, "Turn replay off to add sound");
-            return;
-        }
         let used: Vec<_> = self
             .audio_plan
             .sources()
@@ -2288,6 +2288,12 @@ impl App {
                                 n += 1;
                             }
                             self.note = Some(match self.audio_plan.add(d, name.clone()) {
+                                Ok(()) if self.studio.recording() => {
+                                    format!("{name} added. This recording has it in the mix only")
+                                }
+                                Ok(()) if self.active() => {
+                                    format!("{name} added. Clips have it from now on")
+                                }
                                 Ok(()) => format!("{name} gets its own track in every clip"),
                                 Err(e) => e,
                             });
@@ -2424,7 +2430,7 @@ impl App {
             .retain(|id, _| list.iter().any(|s| s.selection.device.id == *id));
         if list.is_empty() {
             note(ui, "No sound yet. Press + to add your game or a mic.");
-            if !self.studio.last_audio().is_empty() && !self.active() {
+            if !self.studio.last_audio().is_empty() {
                 ui.add_space(4.0);
                 if button(
                     ui,
