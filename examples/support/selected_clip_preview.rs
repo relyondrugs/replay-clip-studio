@@ -111,8 +111,14 @@ impl Cursor {
         self.shown.as_ref().map(|(_, t)| t)
     }
     /// One picture from playback; reuses the same texture.
-    pub fn play_frame(&mut self, ctx: &egui::Context, at: u64, size: [usize; 2], px: &[u8]) {
-        let img = egui::ColorImage::from_rgba_unmultiplied(size, px);
+    pub fn play_frame(
+        &mut self,
+        ctx: &egui::Context,
+        at: u64,
+        size: [usize; 2],
+        px: Vec<egui::Color32>,
+    ) {
+        let img = egui::ColorImage::new(size, px);
         self.error = None;
         self.asked = None;
         match &mut self.shown {

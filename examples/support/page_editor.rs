@@ -11,6 +11,7 @@ use std::{
 const GAP: u64 = 100;
 const RULER: f32 = 20.0;
 const ROW: f32 = 40.0;
+const VIDEO_ROW: f32 = 56.0;
 const PART: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x30);
 const LANE: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
 const WAVE: Color32 = Color32::from_rgb(0xc9, 0xc9, 0xcb);
@@ -26,6 +27,13 @@ struct Track {
     parts: Vec<[u64; 2]>,
 }
 impl Track {
+    fn tall(&self) -> f32 {
+        if self.stream.is_none() {
+            VIDEO_ROW
+        } else {
+            ROW
+        }
+    }
     fn at(&self, x: u64) -> Option<usize> {
         self.parts.iter().position(|[a, b]| (*a..=*b).contains(&x))
     }
@@ -99,6 +107,7 @@ pub(crate) struct Editor {
     show_info: bool,
     probe: Option<ClipProbe>,
     info: Option<clip_inspect::ClipInfo>,
+    file: FileMark,
     error: Option<String>,
     duration: u64,
     fps: f64,
@@ -123,9 +132,45 @@ pub(crate) struct Editor {
     save: Option<SaveAs>,
     note: Option<String>,
 }
+/// An edit that was left without saving, for as long as the window is open.
+struct Kept {
+    path: PathBuf,
+    file: FileMark,
+    tracks: Vec<Track>,
+    undo: Vec<Vec<Track>>,
+}
+type FileMark = Option<(u64, std::time::SystemTime)>;
+/// Changes whenever the file is written again, so an old edit never lands on it.
+fn mark_of(path: &Path) -> FileMark {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(vec![]) };
+}
 impl Drop for Editor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if self.file.is_none() || self.tracks.is_empty() {
+            return;
+        }
+        let kept = Kept {
+            path: std::mem::take(&mut self.path),
+            file: self.file,
+            tracks: std::mem::take(&mut self.tracks),
+            undo: std::mem::take(&mut self.undo),
+        };
+        // Not reachable only while the app itself is closing.
+        let _ = KEPT.try_with(|k| {
+            let mut k = k.borrow_mut();
+            k.retain(|k| k.path != kept.path);
+            if !kept.undo.is_empty() {
+                k.push(kept);
+            }
+            if k.len() > 20 {
+                k.remove(0);
+            }
+        });
     }
 }
 impl Editor {
@@ -140,6 +185,7 @@ impl Editor {
             show_info: true,
             probe: Some(probe),
             info: None,
+            file: None,
             error: None,
             duration: 0,
             fps: 60.0,
@@ -219,6 +265,22 @@ impl Editor {
             .map_or(60.0, |(a, b)| f64::from(a) / f64::from(b.max(1)))
             .clamp(1.0, 240.0);
         self.tracks = tracks_of(&info, stems, self.duration);
+        self.file = mark_of(&self.path);
+        let kept = KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            let i = k.iter().position(|k| k.path == self.path)?;
+            Some(k.remove(i))
+        });
+        if let Some(k) = kept.filter(|k| {
+            k.file == self.file
+                && k.file.is_some()
+                && k.tracks.len() == self.tracks.len()
+                && (k.tracks.iter().zip(&self.tracks)).all(|(a, b)| a.stream == b.stream)
+        }) {
+            (self.tracks, self.undo) = (k.tracks, k.undo);
+            self.cursor.move_to(self.tracks[0].parts[0][0]);
+            self.note = Some("Your last edit of this clip is still here".into());
+        }
         self.info = Some(info);
         // One worker, one file at a time, so opening a clip stays light.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -239,10 +301,9 @@ impl Editor {
                     return;
                 }
             }
-            if !stop.load(Ordering::Acquire)
-                && let Ok(px) = clip_edit::film(&path, duration)
-            {
-                send(Media::Film(px));
+            if !stop.load(Ordering::Acquire) {
+                // A missing strip only leaves the track plain.
+                let _ = clip_edit::film(&path, duration, |px| send(Media::Film(px.to_vec())));
             }
         });
     }
@@ -315,6 +376,16 @@ impl Editor {
                 let ms = (n.max(0.0) * 1000.0 / self.fps).round() as u64;
                 self.cursor.move_to(ms.min(self.duration));
             }
+            "jump:back" | "jump:next" | "jump:home" | "jump:end" => {
+                self.player = None; // playback goes on from the new place
+                let parts = &self.tracks[0].parts;
+                self.cursor.move_to(match id {
+                    "jump:back" => x.saturating_sub(1000),
+                    "jump:next" => (x + 1000).min(self.duration),
+                    "jump:home" => parts[0][0],
+                    _ => parts[parts.len() - 1][1],
+                });
+            }
             "ed:split" => {
                 if self.tracks.iter().any(|t| t.parts.len() >= MAX_PARTS) {
                     self.note = Some(format!("A track can have {MAX_PARTS} parts"));
@@ -360,11 +431,16 @@ impl Editor {
         }
     }
     /// Keeps the player in step with the edit, and the shown picture with the line.
-    fn run(&mut self, ctx: &egui::Context, deck: &mut Deck, sharp: bool) {
+    fn run(&mut self, ctx: &egui::Context, deck: &mut Deck, tall: f32) {
         let Some(v) = self.info.as_ref().and_then(|i| i.video.clone()) else {
             return;
         };
-        let most = if sharp { [1280, 720] } else { [960, 540] };
+        // As sharp as the space it is shown in, and no more work than that.
+        let most = match tall {
+            t if t > 760.0 => [1920, 1080],
+            t if t > 560.0 => [1280, 720],
+            _ => [960, 540],
+        };
         let size = fit([v.width, v.height], most);
         if !self.playing || self.scrubbing {
             self.player = None;
@@ -416,11 +492,28 @@ impl Editor {
         let p = self.player.as_mut().unwrap();
         if let Some(px) = p.player.frame() {
             let at = to_source(&joined(&p.cut.video), p.from + p.player.at());
-            self.cursor.play_frame(ctx, at, p.size, &px);
+            #[cfg(feature = "ui-script")]
+            if let Some(f) = std::env::var_os("REPLAY_STUDIO_PLAY_LOG") {
+                use std::io::Write;
+                static T: std::sync::LazyLock<std::time::Instant> =
+                    std::sync::LazyLock::new(std::time::Instant::now);
+                let f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(f);
+                let t = T.elapsed().as_secs_f64() * 1000.0;
+                let _ = writeln!(f.unwrap(), "{t:.2} {at} {}", p.size[1]);
+            }
+            self.cursor.play_frame(ctx, at, p.size, px);
             self.cursor.move_to(at);
         }
-        // New pictures wake the window; this only covers a full queue.
-        ctx.request_repaint_after(Duration::from_secs_f64(0.5 / self.fps.clamp(24.0, 60.0)));
+        // Wake for the next picture, not in between. egui takes one picture's time (at
+        // 60 a second) off this wait. The long one only notices the end.
+        let wait = match p.player.next_in() {
+            Some(t) => t + Duration::from_micros(16_700),
+            None => Duration::from_millis(60),
+        };
+        ctx.request_repaint_after(wait);
     }
 }
 /// Parts that touch play as one, which also needs fewer open files.
@@ -537,10 +630,19 @@ impl App {
             let on = self.editor.as_ref().is_some_and(|e| !e.full);
             self.set_full(ctx, on);
         }
-        if !Self::typing(ctx)
-            && ctx.input_mut(|i| i.consume_key(Default::default(), egui::Key::Delete))
-        {
-            self.edit_action("ed:remove");
+        if Self::typing(ctx) || self.editor.as_ref().is_some_and(Editor::dialog_open) {
+            return;
+        }
+        for (key, id) in [
+            (egui::Key::Delete, "ed:remove"),
+            (egui::Key::ArrowLeft, "jump:back"),
+            (egui::Key::ArrowRight, "jump:next"),
+            (egui::Key::Home, "jump:home"),
+            (egui::Key::End, "jump:end"),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(Default::default(), key)) {
+                self.edit_action(id);
+            }
         }
     }
     fn edit_action(&mut self, id: &str) {
@@ -558,7 +660,14 @@ impl App {
         let ctx = ui.ctx().clone();
         e.poll(&ctx);
         let area = ui.max_rect();
-        let rows = (e.tracks.len().max(1)) as f32 * (ROW + 4.0) + RULER + 8.0;
+        let rows = e
+            .tracks
+            .iter()
+            .map(|t| t.tall() + 4.0)
+            .sum::<f32>()
+            .max(VIDEO_ROW + 4.0)
+            + RULER
+            + 8.0;
         let below = if e.show_tracks {
             rows.min(area.height() * 0.38)
         } else {
@@ -569,8 +678,8 @@ impl App {
         let details = e.show_info && !e.full && ctx.content_rect().width() >= 1180.0;
         let (video, info) =
             top.split_left_right_at_x(top.right() - if details { 260.0 } else { 0.0 });
-        let sharp = e.full || video.height() * ctx.pixels_per_point() > 620.0;
-        e.run(&ctx, &mut self.clip_deck, sharp);
+        let tall = video.height().min(video.width() * 9.0 / 16.0) * ctx.pixels_per_point();
+        e.run(&ctx, &mut self.clip_deck, tall);
         self.edit_video(ui, &mut e, video);
         if details {
             vline(ui.painter(), info.left() + 0.5, info);
@@ -823,7 +932,11 @@ impl App {
             // AV1 files store 1080 rows rounded up to 1088; players show 1080.
             let h = if v.height == 1088 { 1080 } else { v.height };
             // The first picture of a clip can stand a little longer and pull the average down.
-            let fps = if (e.fps - 60.0).abs() < 1.5 { 60.0 } else { e.fps };
+            let fps = if (e.fps - 60.0).abs() < 1.5 {
+                60.0
+            } else {
+                e.fps
+            };
             rows.push(("Quality", format!("{h}p, {fps:.0} fps")));
             rows.push(("Format", v.codec.to_uppercase()));
         }
@@ -880,7 +993,7 @@ impl App {
         if icon_button_sized(
             ui,
             if e.playing { "pause" } else { "play" },
-            "Play or pause",
+            "Play or pause. Left and Right jump 1 second, Home and End go to the ends",
             36.0,
             TEXT,
             false,
@@ -1013,6 +1126,14 @@ impl App {
                 if icon_button(ui, "minus", "Zoom out").clicked() {
                     e.zoom_by(1.0 / 1.5);
                 }
+                if e.zoom > 1.0
+                    && ui.available_width() > 50.0
+                    && button(ui, "Fit", small)
+                        .on_hover_text("Show the whole clip")
+                        .clicked()
+                {
+                    (e.zoom, e.scroll) = (1.0, 0.0);
+                }
             }
         });
         match act {
@@ -1044,7 +1165,11 @@ impl App {
         });
         if by.is_some_and(|q| view.contains(q)) {
             if wheel != 1.0 {
-                e.zoom_by(if wheel > 1.0 { 1.2 } else { 1.0 / 1.2 });
+                // The moment under the pointer stays where it is.
+                let k = by.map_or(0.5, |q| (q.x - view.left()) / view.width());
+                let there = e.scroll + k / e.zoom;
+                e.zoom = (e.zoom * if wheel > 1.0 { 1.2 } else { 1.0 / 1.2 }).clamp(1.0, 12.0);
+                e.scroll = there - k / e.zoom;
             } else if side != 0.0 {
                 e.scroll -= side / (view.width() * e.zoom);
             }
@@ -1061,6 +1186,10 @@ impl App {
         let x_of = |ms: u64| left + ms as f32 / d * full_w;
         let ms_of = |x: f32| (((x - left) / full_w).clamp(0.0, 1.0) * d) as u64;
 
+        // The moment under the pointer, before anything is clicked.
+        let look = by.filter(|q| {
+            e.drag.is_none() && !e.scrubbing && view.contains(*q) && ui.rect_contains_pointer(view)
+        });
         // Ruler, with bookmarks.
         let p = ui.painter_at(view.expand2(vec2(6.0, 0.0)));
         let secs = d / 1000.0;
@@ -1070,7 +1199,7 @@ impl App {
             .unwrap_or(60);
         for t in (step..=(secs as u64)).step_by(step as usize) {
             let x = x_of(t * 1000);
-            if x + 16.0 > view.right() {
+            if x + 16.0 > view.right() || look.is_some_and(|q| (q.x - x).abs() < 44.0) {
                 continue;
             }
             p.text(
@@ -1113,9 +1242,11 @@ impl App {
             .show(&mut u, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for i in 0..e.tracks.len() {
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(area.width() - 12.0, ROW), Sense::hover());
-                    let head = Rect::from_min_size(row.min, vec2(head_w - 8.0, ROW));
+                    let (row, _) = ui.allocate_exact_size(
+                        vec2(area.width() - 12.0, e.tracks[i].tall()),
+                        Sense::hover(),
+                    );
+                    let head = Rect::from_min_size(row.min, vec2(head_w - 8.0, row.height()));
                     self.track_head(ui, e, i, head);
                     let lane = Rect::from_min_max(
                         pos2(view.left(), row.top()),
@@ -1134,6 +1265,22 @@ impl App {
         let p = ui.painter_at(view.expand2(vec2(7.0, 0.0)));
         if let Some(s) = e.drag.as_ref().and_then(|d| d.snapped) {
             p.vline(x_of(s), body_area.y_range(), pen(1.5, ACCENT));
+        }
+        if let Some(q) = look {
+            p.vline(
+                q.x,
+                egui::Rangef::new(body_area.top(), area.bottom()),
+                pen(1.0, MUTED),
+            );
+            let text = clock_tenths(ms_of(q.x));
+            let half = width(&p, &text, num(11.5)) / 2.0 + 6.0;
+            let c = pos2(
+                q.x.clamp(view.left() + half, view.right() - half),
+                area.top() + 10.0,
+            );
+            let chip = Rect::from_center_size(c, vec2(half * 2.0, 16.0));
+            p.rect_filled(chip, 4.0, HOVER);
+            p.text(c, Align2::CENTER_CENTER, text, num(11.5), TEXT);
         }
         let x = x_of(e.cursor.at());
         p.vline(x, area.y_range(), pen(2.0, TEXT));
@@ -1402,6 +1549,14 @@ impl App {
                 e.part = 0;
             });
         }
+        if pick(ui, "Start over with the whole clip") {
+            e.change(|e| {
+                for t in &mut e.tracks {
+                    t.parts = vec![[0, e.duration]];
+                }
+                e.part = 0;
+            });
+        }
         menu_line(ui);
         for (name, id, back, can) in [
             ("Undo", "app:undo", true, !e.undo.is_empty()),
@@ -1616,6 +1771,11 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
             let text = format!("{:.1} s", (b - a) as f64 / 1000.0);
             let tw = width(&p, &text, num(12.0));
             let c = r.intersect(lane).center();
+            // Makes way for the line under the pointer.
+            let by = ui.input(|i| i.pointer.latest_pos());
+            if !moving && by.is_some_and(|q| (q.x - c.x).abs() < tw / 2.0 + 10.0) {
+                continue;
+            }
             p.rect_filled(
                 Rect::from_center_size(c, vec2(tw + 12.0, 18.0)),
                 4.0,
@@ -1665,7 +1825,7 @@ fn draw_film(
     let Some(film) = film else { return };
     let n = FILM.0 as f32;
     let span = full_w / n;
-    let w = ROW * FILM.1 as f32 / FILM.2 as f32;
+    let w = area.height() * FILM.1 as f32 / FILM.2 as f32;
     let tint = Color32::WHITE.gamma_multiply(shade);
     let mut m = egui::Mesh::with_texture(film.id());
     for i in 0..FILM.0 {
@@ -1673,7 +1833,10 @@ fn draw_film(
         let mut x = start;
         // Repeated instead of stretched when zoomed in.
         while x < start + span - 0.5 {
-            let r = Rect::from_min_size(pos2(x, area.top()), vec2(w.min(start + span - x), ROW));
+            let r = Rect::from_min_size(
+                pos2(x, area.top()),
+                vec2(w.min(start + span - x), area.height()),
+            );
             if r.intersects(area) {
                 let u = i as f32 / n;
                 let uv = Rect::from_min_max(pos2(u, 0.0), pos2(u + r.width() / w / n, 1.0));

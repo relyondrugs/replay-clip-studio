@@ -132,6 +132,8 @@ fn mix_graph(names: &[String]) -> String {
         n => format!("{taps}amix=inputs={n}:normalize=0:duration=longest,{GUARD}"),
     }
 }
+/// Starting between two pictures would make some of them land in the same slot, so
+/// each part first moves, by less than one picture, onto the grid.
 fn video_graph(cut: &Cut, stream: &str, fps: &str, after: &str) -> Vec<String> {
     let mut out: Vec<_> = cut
         .video
@@ -139,7 +141,7 @@ fn video_graph(cut: &Cut, stream: &str, fps: &str, after: &str) -> Vec<String> {
         .enumerate()
         .map(|(i, [a, b])| {
             format!(
-                "[{i}:{stream}]fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end={},setsar=1,format=yuv420p[v{i}]",
+                "[{i}:{stream}]setpts='PTS-mod(STARTPTS*TB,1/{fps})/TB',fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end={},setsar=1,format=yuv420p[v{i}]",
                 secs(b - a)
             )
         })
@@ -250,40 +252,53 @@ pub fn waveform(
     Ok(out)
 }
 
-pub const FILM: (usize, usize, usize) = (16, 96, 54);
+pub const FILM: (usize, usize, usize) = (16, 128, 72);
 /// A row of `FILM.0` small pictures for the Editor, RGBA, from the nearest key frames.
-pub fn film(clip: &Path, duration_ms: u64) -> io::Result<Vec<u8>> {
+/// `show` gets the row each time a few more are in it, and says whether to go on.
+pub fn film(clip: &Path, duration_ms: u64, mut show: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
     let (n, w, h) = FILM;
-    let want = n * w * h * 4;
-    let mut out = Vec::with_capacity(want);
+    let mut row = vec![0; n * w * h * 4];
     // Seeking to each place reads far less than decoding the whole clip.
-    for i in 0..n as u64 {
-        let at = duration_ms * (2 * i + 1) / (2 * n as u64);
-        let mut cmd = crate::tools::command("ffmpeg");
-        cmd.args(["-nostdin", "-v", "error", "-threads", "1"])
-            .args(["-protocol_whitelist", "file,pipe", "-noaccurate_seek"])
-            .args(["-ss", &secs(at), "-i"])
-            .arg(clip)
-            .args(["-an", "-frames:v", "1", "-vf"])
-            .arg(format!(
-                "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
-            ))
-            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
-        let one = run(&mut cmd, Duration::from_secs(10))?;
-        if one.len() != w * h * 4 {
-            return Err(io::Error::other("no picture"));
+    let places: Vec<usize> = (0..n).collect();
+    for few in places.chunks(4) {
+        let got: Vec<_> = std::thread::scope(|s| {
+            let work: Vec<_> = few
+                .iter()
+                .map(|i| s.spawn(|| film_picture(clip, duration_ms, *i as u64)))
+                .collect();
+            work.into_iter().map(|t| t.join()).collect()
+        });
+        for (i, one) in few.iter().zip(got) {
+            let one = one.map_err(|_| io::Error::other("no picture"))??;
+            for (y, line) in one.chunks_exact(w * 4).enumerate() {
+                let at = (y * n + i) * w * 4;
+                row[at..at + w * 4].copy_from_slice(line);
+            }
         }
-        out.extend(one);
-    }
-    // One wide picture, row by row.
-    let mut row = Vec::with_capacity(want);
-    for y in 0..h {
-        for i in 0..n {
-            let at = (i * h + y) * w * 4;
-            row.extend_from_slice(&out[at..at + w * 4]);
+        if !show(&row) {
+            break;
         }
     }
-    Ok(row)
+    Ok(())
+}
+fn film_picture(clip: &Path, duration_ms: u64, i: u64) -> io::Result<Vec<u8>> {
+    let (n, w, h) = FILM;
+    let at = duration_ms * (2 * i + 1) / (2 * n as u64);
+    let mut cmd = crate::tools::command("ffmpeg");
+    cmd.args(["-nostdin", "-v", "error", "-threads", "1"])
+        .args(["-protocol_whitelist", "file,pipe", "-noaccurate_seek"])
+        .args(["-ss", &secs(at), "-i"])
+        .arg(clip)
+        .args(["-an", "-frames:v", "1", "-vf"])
+        .arg(format!(
+            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+        ))
+        .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    let one = run(&mut cmd, Duration::from_secs(10))?;
+    match one.len() == w * h * 4 {
+        true => Ok(one),
+        false => Err(io::Error::other("no picture")),
+    }
 }
 /// The full-size picture at one moment, as a new PNG.
 pub fn save_frame(clip: &Path, at_ms: u64, dest: &Path) -> io::Result<()> {
@@ -573,6 +588,31 @@ mod tests {
         assert!(bad.validate(9000).is_err());
     }
     #[test]
+    #[ignore = "synthetic FFmpeg integration; run with --ignored"]
+    fn clip_cuts_between_pictures_repeat_none() -> io::Result<()> {
+        let f = std::env::temp_dir().join(format!("replay-grid-{}.mp4", std::process::id()));
+        let made = crate::tools::command("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["nullsrc=size=64x36:rate=60:duration=2,geq=lum='mod(N*7,220)+16':cb=128:cr=128"])
+            .args(["-crf", "1", "-pix_fmt", "yuv420p"])
+            .arg(&f)
+            .status()?;
+        assert!(made.success());
+        for start in [500, 504, 508, 509, 512, 516] {
+            let cut = Cut {
+                video: vec![[start, start + 1000]],
+                ..Default::default()
+            };
+            let out = crate::tools::command("ffmpeg")
+                .args(play_args(&f, &cut, Some((64, 36, 60))))
+                .output()?;
+            let all: Vec<_> = out.stdout.chunks_exact(64 * 36 * 4).collect();
+            assert_eq!(all.len(), 60, "{start}");
+            assert!(all.windows(2).all(|w| w[0] != w[1]), "{start}");
+        }
+        fs::remove_file(f)
+    }
+    #[test]
     fn small_sizes_lower_the_picture_and_refuse_the_impossible() {
         let mut cut = Cut {
             video: vec![[0, 10_000]],
@@ -674,7 +714,16 @@ mod tests {
         let wave = waveform(&old, 2, 6000, &AtomicBool::new(false))?;
         assert_eq!(wave.len(), 300);
         assert!(wave[20..280].iter().all(|v| *v > 10));
-        assert_eq!(film(&old, 6000)?.len(), FILM.0 * FILM.1 * FILM.2 * 4);
+        let mut rows = vec![];
+        film(&old, 6000, |row| {
+            rows.push(row.to_vec());
+            true
+        })?;
+        assert_eq!(rows.len(), 4);
+        // Every place in the last row holds a picture; the first row is a quarter full.
+        let full = |row: &[u8]| row.chunks_exact(4).filter(|p| p[3] == 255).count();
+        assert_eq!(full(&rows[3]), FILM.0 * FILM.1 * FILM.2);
+        assert_eq!(full(&rows[0]), 4 * FILM.1 * FILM.2);
         let png = stage.0.join("frame.png");
         save_frame(&old, 5990, &png)?;
         assert!(save_frame(&old, 0, &png).is_err()); // never replaces
