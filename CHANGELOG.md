@@ -4,7 +4,7 @@ Every update to Replay Clip Studio, newest first.
 
 ## 0.3.1 (December 26, 2026)
 
-- Replay gives memory back. Before, memory went up when a game got busy and stayed up afterwards, so it kept climbing in the tray.
+- Replay uses a little less memory, about 10 MB in our test. Memory still rises while the replay buffer fills, then levels off.
 - Closing the window frees the preview's pictures as well.
 
 ## 0.3.0 (December 26, 2026)
