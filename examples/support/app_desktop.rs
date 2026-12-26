@@ -83,6 +83,10 @@ pub(crate) struct Desktop {
     pub(crate) library_stale: bool,
     pub(crate) to_tray: bool,
     pub(crate) exiting: bool,
+    /// Start again after closing, to install an update. True goes back to the tray.
+    pub(crate) restart: Option<bool>,
+    update_said: bool,
+    update_looked: Option<Instant>,
     show: bool,
     pub(crate) place: Option<egui::Rect>,
     /// When the window was last checked for being hidden, and since when it is.
@@ -196,6 +200,7 @@ impl App {
     }
     /// Runs without a window. True means open one again, false means exit.
     pub(crate) fn wait_in_tray(&mut self) -> bool {
+        let since = Instant::now();
         loop {
             let busy = self.active() || self.dispatch.busy() || self.studio.stopping();
             wait(if self.desktop.exiting {
@@ -210,6 +215,11 @@ impl App {
                 Duration::from_secs(30)
             });
             self.service(false);
+            if !self.desktop.exiting && !self.desktop.show && self.may_update(since) {
+                self.desktop.restart = Some(true);
+                self.desktop.exiting = true;
+                self.retire_capture();
+            }
             if self.desktop.exiting {
                 if !self.studio.stopping() && !self.dispatch.busy() && self.saving.is_none() {
                     return false;
@@ -217,6 +227,42 @@ impl App {
             } else if std::mem::take(&mut self.desktop.show) {
                 return true;
             }
+        }
+    }
+    /// An update waits and nobody would notice a restart: no window for a minute,
+    /// nothing recorded or saved, and no replay that waits for its game.
+    fn may_update(&self, since: Instant) -> bool {
+        let quiet = since.elapsed() > Duration::from_secs(if cfg!(feature = "update-test") { 3 } else { 60 })
+            && !self.active()
+            && !self.studio.stopping()
+            && !self.dispatch.busy()
+            && self.saving.is_none()
+            && self.desktop.moving == 0
+            && !self.games.want;
+        quiet && self.extras.auto_update && updater::ready().is_some()
+    }
+    /// Says once that an update waits. The window's own copy looks now and then.
+    fn mention_update(&mut self) {
+        if self.desktop.update_said
+            || self.note.is_some()
+            || (self.desktop.update_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        {
+            return;
+        }
+        self.desktop.update_looked = Some(Instant::now());
+        if let Some(v) = updater::ready() {
+            self.desktop.update_said = true;
+            self.note = Some(format!("Version {v} is ready. Update now in Settings, or it installs itself later"));
+        }
+    }
+    pub(crate) fn update_now(&mut self) {
+        if self.active() || self.games.want {
+            self.note = Some("Turn replay and recording off first".into());
+        } else if self.saving.is_some() || self.dispatch.busy() || self.desktop.moving > 0 {
+            self.note = Some("Wait until your clip is saved, then try again".into());
+        } else {
+            self.desktop.restart = Some(false);
+            self.desktop.exiting = true;
         }
     }
     pub(crate) fn take_show(&mut self) -> bool {
@@ -290,7 +336,11 @@ impl App {
         if visible && self.desktop.library_stale && listed {
             self.load();
         }
+        if visible && updater::enabled() {
+            self.mention_update();
+        }
         self.sync_shortcuts();
+        updater::BUSY.store(self.active(), std::sync::atomic::Ordering::Relaxed);
         let state = TrayState {
             ready: self.save_session.is_some() && self.can_save_now(),
             capturing: self.active() && !self.studio.stopping(),

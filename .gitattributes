@@ -1,1 +1,3 @@
 * -text
+packaging/update-sample.txt -text
+packaging/update-key.pub text eol=lf

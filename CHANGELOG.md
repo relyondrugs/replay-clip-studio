@@ -2,6 +2,12 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.0 (December 26, 2026)
+
+- The app updates itself. It looks for a new version every few hours, downloads it while nothing is recording, and installs it when the app starts or sits in the tray with replay off.
+- Every update is checked to be signed by Replay Clip Studio. If a new version does not start, the old one comes back.
+- Update automatically, Check now and Update now are under Settings, General.
+
 ## 0.3.2 (December 26, 2026)
 
 - Report a problem, under Settings, General. It makes a short report you can read and copy. Nothing is sent by itself.

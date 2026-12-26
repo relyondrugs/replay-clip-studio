@@ -110,6 +110,8 @@ Section "un.${NAME} (your clips are kept)" UnApp
     ${EndIf}
   ${EndIf}
   Delete "$INSTDIR\${EXE}"
+  Delete "$INSTDIR\Replay Clip Studio.old.exe"
+  Delete "$INSTDIR\Replay Clip Studio.new.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\CHANGELOG.md"
   Delete "$INSTDIR\Uninstall.exe"
@@ -119,8 +121,11 @@ Section "un.${NAME} (your clips are kept)" UnApp
   DeleteRegKey HKCU "${UNINST}"
   ; The unpacked video tools; the program makes them again when it needs them.
   RMDir /r "${DATA}\app"
+  RMDir /r "${DATA}\update"
 SectionEnd
 Section /o "un.Settings and scenes too" UnData
+  Delete "${DATA}\problems.txt"
+  Delete "${DATA}\problems.old.txt"
   Delete "${DATA}\studio-preferences.txt"
   Delete "${DATA}\.replay-studio-extras-v1.txt"
   Delete "${DATA}\.replay-studio-scenes-v1.json"

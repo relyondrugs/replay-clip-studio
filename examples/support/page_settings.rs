@@ -18,6 +18,8 @@ pub(crate) struct Panel {
     group: Option<&'static str>,
     top: bool,
     news: bool,
+    waiting: Option<String>,
+    looked: Option<Instant>,
     /// The text of a problem report while its window is open.
     report: Option<String>,
 }
@@ -270,6 +272,9 @@ impl App {
                 self.settings.news = true;
             }
         });
+        if updater::enabled() {
+            self.updates(ui);
+        }
         option(
             ui,
             "Something not working?",
@@ -326,6 +331,42 @@ impl App {
             });
             self.settings.news = !close;
         }
+    }
+    fn updates(&mut self, ui: &mut Ui) {
+        // The waiting update is a file, so it is not looked up for every picture.
+        let old = self.settings.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        if old {
+            self.settings.looked = Some(Instant::now());
+            self.settings.waiting = updater::ready();
+        }
+        self.flag_row(
+            ui,
+            "Update automatically",
+            "Gets new versions from GitHub and installs them when nothing is recording",
+            "auto_update",
+        );
+        let state = updater::state();
+        let about = match (&self.settings.waiting, &state) {
+            (Some(v), _) => format!("Version {v} is ready. The app closes and opens again"),
+            (_, updater::State::Checking) => "Checking".into(),
+            (_, updater::State::Newest) => "You have the newest version".into(),
+            (_, updater::State::Failed(e)) => format!("Could not check: {e}"),
+            (_, updater::State::Quiet) => String::new(),
+        };
+        let ready = self.settings.waiting.is_some();
+        option(ui, "Updates", &about, |ui| {
+            let look = Look { main: ready, ..Default::default() };
+            let text = if ready { "Update now" } else { "Check now" };
+            ui.add_enabled_ui(ready || state != updater::State::Checking, |ui| {
+                if button(ui, text, look).clicked() {
+                    if ready {
+                        self.update_now();
+                    } else {
+                        updater::check_now(wake);
+                    }
+                }
+            });
+        });
     }
     fn report_text(&self) -> String {
         let e = &self.extras;

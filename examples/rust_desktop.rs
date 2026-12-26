@@ -45,7 +45,7 @@ use replay_clip_core::{
     replay_dispatch::{CaptureSave, ReplayDispatch},
     shortcut::Shortcut,
     studio_preferences::Preferences,
-    trouble,
+    trouble, updater,
     window_targets::{self, WindowTarget},
 };
 use std::{
@@ -1440,6 +1440,7 @@ fn homes() -> (PathBuf, PathBuf) {
 
 fn main() -> eframe::Result {
     // The tray copy starts this program again with --window to show the window.
+    let updated = updater::arrive();
     let is_window = std::env::args_os().nth(1).is_some_and(|a| a == "--window");
     if is_window {
         window_link::join_host();
@@ -1457,12 +1458,14 @@ fn main() -> eframe::Result {
     } else {
         first
     };
-    replay_clip_core::tools::prepare();
     let (root, clips) = homes();
     replay_clip_core::trouble::start(
         root.join("problems.txt"),
         if is_window { "window" } else { "tray" },
     );
+    if cfg!(feature = "package") && arg.is_none() {
+        updater::set_home(root.join("update"));
+    }
     let prefs_path = if arg.is_none() {
         Some(root.join("studio-preferences.txt"))
     } else {
@@ -1538,13 +1541,21 @@ fn main() -> eframe::Result {
                 return Ok(());
             }
             Ok(i) => {
-                let _ = i.watch(|| {
+                let mut claim = Some(i);
+                if updater::ready().is_some() {
+                    if updater::install(|| drop(claim.take())) {
+                        return Ok(());
+                    }
+                }
+                // Another start reaches this copy from here on.
+                let _ = claim.unwrap().watch(|| {
                     app_desktop::push(app_desktop::Event::Tray(desktop_shell::TrayEvent::Open))
                 });
             }
             Err(e) => trouble::note(&format!("Single instance check failed: {e}")),
         }
     }
+    replay_clip_core::tools::prepare();
     let mut studio = live_studio::Studio::new(
         prefs_path
             .as_ref()
@@ -1640,11 +1651,33 @@ fn main() -> eframe::Result {
         // This copy never opens a window itself, so no graphics driver or font
         // memory stays behind while a game is running.
         app.start_desktop();
+        updater::arrived();
+        updater::tidy();
+        if updater::enabled() {
+            if updated {
+                app.note = Some(format!("Updated to {}. See What's new in Settings", updater::version()));
+            }
+            if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(|p| p.parent()) {
+                desktop_shell::set_installed_version(dir, &updater::version());
+            }
+            if let Some(p) = app.prefs_path.clone() {
+                // Read again each time: the window may have changed the setting.
+                updater::watch(move || {
+                    let p = studio_extras::StudioExtras::sidecar_path(&p);
+                    studio_extras::StudioExtras::load(&p).is_ok_and(|e| e.auto_update)
+                });
+            }
+        }
         if !start_in_tray {
             app.run_window();
         }
         while app.wait_in_tray() {
             app.run_window();
+        }
+        if let Some(tray) = app.desktop.restart
+            && let Err(e) = updater::relaunch(tray)
+        {
+            trouble::note(&format!("The app could not start again: {e}"));
         }
         return Ok(());
     }

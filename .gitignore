@@ -8,3 +8,6 @@ __pycache__/
 *.mp4
 # The website needs its videos
 !/site/media/*.mp4
+
+# The private half of the update key is never kept here
+*.pem

@@ -17,6 +17,8 @@ const MAX_BINDS: usize = 128;
 pub struct StudioExtras {
     pub resolution: OutputResolution,
     pub bitrate_mbps: u32,
+    /// Fetches new versions by itself. Off still allows checking by hand.
+    pub auto_update: bool,
     pub start_with_windows: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,
@@ -103,6 +105,7 @@ impl Default for StudioExtras {
             mixer_vertical: true,
             encoder: String::new(),
             encoder_name: String::new(),
+            auto_update: true,
             snap: true,
             snap_px: 10,
             snap_edges: true,
@@ -130,7 +133,8 @@ impl Default for StudioExtras {
     }
 }
 
-const FLAGS: [&str; 16] = [
+const FLAGS: [&str; 17] = [
+    "auto_update",
     "safe",
     "cursor",
     "border",
@@ -163,6 +167,7 @@ const NEW_BINDS: &[(u32, &str)] = &[
 impl StudioExtras {
     pub fn flag(&mut self, key: &str) -> Option<&mut bool> {
         Some(match key {
+            "auto_update" => &mut self.auto_update,
             "safe" => &mut self.safe,
             "cursor" => &mut self.cursor,
             "border" => &mut self.border,

@@ -343,7 +343,7 @@ impl App {
         let exit = self.desktop.exiting || !self.desktop.to_tray;
         link.out
             .note(json!({"k": "closing", "state": self.carry(), "exit": exit,
-            "open": self.take_show()}));
+            "restart": self.desktop.restart.is_some(), "open": self.take_show()}));
         link.out.flush();
     }
 
@@ -464,6 +464,8 @@ impl App {
                             capturing: on(1),
                             recording: on(2),
                         });
+                        // This copy does the downloading, so it must know about a game.
+                        updater::BUSY.store(on(1), std::sync::atomic::Ordering::Relaxed);
                         state = Some(v["state"].clone());
                     }
                     Some("closing") => closing = Some(v),
@@ -499,6 +501,9 @@ impl App {
         self.studio.save_if_needed();
         if let Some(s) = host.slot.take() {
             self.keep_session(s.session, s.quit);
+        }
+        if v["restart"] == true {
+            self.desktop.restart = Some(false);
         }
         if v["exit"] == true {
             self.desktop.exiting = true;

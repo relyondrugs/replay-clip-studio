@@ -175,6 +175,23 @@ pub fn reg_text(machine: bool, key: &str, name: &str) -> Option<String> {
     let n = buf.iter().position(|c| *c == 0)?;
     (ok && n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
 }
+/// Tells Windows' list of apps about a new version, when this folder is the installed one.
+pub fn set_installed_version(folder: &Path, version: &str) {
+    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ReplayClipStudio";
+    let here = reg_text(false, KEY, "InstallLocation").is_some_and(|p| Path::new(&p) == folder);
+    if !here || reg_text(false, KEY, "DisplayVersion").as_deref() == Some(version) {
+        return;
+    }
+    let (path, text) = (wide(KEY), wide(version));
+    unsafe {
+        let mut key = HKEY::default();
+        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), &mut key).is_ok() {
+            let bytes = std::slice::from_raw_parts(text.as_ptr().cast(), text.len() * 2);
+            let _ = RegSetValueExW(key, w!("DisplayVersion"), None, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(key);
+        }
+    }
+}
 /// Names one level below `key`.
 pub fn reg_children(machine: bool, key: &str) -> Vec<String> {
     let mut out = vec![];

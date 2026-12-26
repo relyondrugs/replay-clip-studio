@@ -1,6 +1,6 @@
 [package]
 name = "replay-clip-core"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -24,6 +24,8 @@ ui-script = []
 # The copy that is given to other people, as one file: settings in %LOCALAPPDATA%,
 # clips in Videos, and the recorder and video tools packed inside (packaging/).
 package = ["replay-release-engine/embedded"]
+# Never shipped: updates from a page, key and version named by the environment.
+update-test = []
 desktop-ui = ["dep:eframe", "dep:raw-window-handle", "dep:replay-release-engine", "dep:serde_json", "dep:replay-browser-overlay", "dep:replay-desktop-shell"]
 native-quality-candidate = []
 # Experimental event-ready selected WASAPI routes; off in normal builds.

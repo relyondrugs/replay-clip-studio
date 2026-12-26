@@ -19,7 +19,17 @@ With [NSIS](https://nsis.sourceforge.io) installed it also makes `Replay Clip St
 
 1. Raise the version in `Cargo.toml` and `packaging/app.rc`, then run `rc.exe`.
 2. Add what changed to the top of `CHANGELOG.md`. The app shows that part under What's new.
-3. Run the tests and `packaging\build.ps1`, then commit, tag `v<version>` and publish the files from `target\dist` as a release.
+3. Run the tests and `packaging\build.ps1`, then commit and push `main`.
+4. Run `python packaging/publish.py`. It puts the files on the `downloads` branch and signs `latest.txt`, which every installed copy reads. This reaches everyone by itself, so try the build first.
+5. Change the version in `site/index.html` and publish the website.
+
+## Automatic updates
+
+`src/updater.rs` downloads with Windows' own curl, checks an ECDSA P-256 signature and SHA-256, swaps the program by renaming, and goes back to the old one if the new one does not start. It never restarts while replay, a recording or a save is on, or while replay waits for a game.
+
+The private key is `~/.replay-clip-studio/update-key.pem` and must never be in this repository. Without it, existing copies can not be updated any more. A version that turns out to be bad is fixed by publishing a higher one; copies never go down.
+
+To test, build with `--features desktop-ui,package,update-test`. `REPLAY_TEST_VERSION`, `REPLAY_TEST_PAGE`, `REPLAY_TEST_KEY` and `REPLAY_TEST_WAIT` then replace the real values. Never ship that build.
 
 ## How it fits together
 
@@ -54,4 +64,4 @@ Sound devices are opened only by replay, recording or the "Check sound" button, 
 
 ## Website
 
-`site/` is the whole website: plain HTML, CSS and JavaScript with no build step and nothing loaded from other sites. To see it, run `python -m http.server 8123 --bind 127.0.0.1 --directory site` and open `http://localhost:8123`. The app on the page is a demo written in HTML, so update it when the real capture screen changes. In `site/media/`, the snow race (`sled.mp4`) and its three sound tracks were generated with AI. The other videos are Fortnite gameplay, cropped and blurred to hide player names, with the sound removed. Keep the Epic Games notice in the footer while they are used. It is hosted on Cloudflare Pages at https://replayclipstudio.pages.dev. To publish a change, zip the contents of `site/` and upload it as a new deployment. The Download buttons use the `downloads` branch, so for every release add a commit to that branch, after pushing `main`, with new files named `Replay.Clip.Studio.Setup.exe` and `Replay.Clip.Studio.exe`.
+`site/` is the whole website: plain HTML, CSS and JavaScript with no build step and nothing loaded from other sites. To see it, run `python -m http.server 8123 --bind 127.0.0.1 --directory site` and open `http://localhost:8123`. The app on the page is a demo written in HTML, so update it when the real capture screen changes. In `site/media/`, the snow race (`sled.mp4`) and its three sound tracks were generated with AI. The other videos are Fortnite gameplay, cropped and blurred to hide player names, with the sound removed. Keep the Epic Games notice in the footer while they are used. It is hosted on Cloudflare Pages at https://replayclipstudio.pages.dev. To publish a change, zip the contents of `site/` and upload it as a new deployment. The Download buttons use the `downloads` branch, which `packaging/publish.py` fills.
