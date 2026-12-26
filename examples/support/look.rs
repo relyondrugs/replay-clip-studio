@@ -849,29 +849,83 @@ pub(crate) fn right_menu(on: &Response, add: impl FnOnce(&mut Ui)) {
     egui::Popup::context_menu(on).show(|ui| menu_body(ui, f32::INFINITY, add));
 }
 
-/// The mark, for the title bar and taskbar: two orange arrows on near-black.
+// The mark is a letter R with a rewind arrow in it, 138 wide and 160 high.
+// packaging/icon.py draws the same shapes.
+const LOGO: Vec2 = vec2(138.0, 160.0);
+const LOGO_LEG: [Pos2; 4] = [
+    pos2(58.0, 110.0),
+    pos2(104.0, 106.0),
+    pos2(138.0, 160.0),
+    pos2(90.0, 160.0),
+];
+const LOGO_ARROW: [Pos2; 3] = [pos2(36.0, 57.0), pos2(87.0, 28.0), pos2(87.0, 86.0)];
+const LOGO_WHITE: Color32 = Color32::from_rgb(0xf4, 0xf2, 0xee);
+
+/// The mark without its dark tile.
+pub(crate) fn logo(p: &egui::Painter, center: Pos2, height: f32) {
+    let k = height / LOGO.y;
+    let at = |q: Pos2| center + (q.to_vec2() - LOGO / 2.0) * k;
+    let shape = |pts: Vec<Pos2>, c| {
+        let pts = pts.into_iter().map(at).collect();
+        p.add(egui::Shape::convex_polygon(pts, c, egui::Stroke::NONE));
+    };
+    let mut bowl = vec![pos2(0.0, 112.0), pos2(0.0, 0.0)];
+    bowl.extend((0..=24).map(|i| {
+        let a = (i as f32 / 24.0 - 0.5) * std::f32::consts::PI;
+        pos2(77.0 + 56.0 * a.cos(), 56.0 + 56.0 * a.sin())
+    }));
+    shape(bowl, LOGO_WHITE);
+    shape(LOGO_LEG.to_vec(), LOGO_WHITE);
+    let stem = Rect::from_min_max(at(pos2(0.0, 100.0)), at(pos2(42.0, 160.0)));
+    p.rect_filled(stem, 0.0, LOGO_WHITE);
+    shape(LOGO_ARROW.to_vec(), ACCENT);
+}
+/// The mark on its dark tile, for the taskbar.
 pub(crate) fn app_icon() -> std::sync::Arc<egui::IconData> {
     const N: usize = 64;
-    // Coverage from 4 by 4 samples keeps the slanted edges clean.
-    let inside = |x: f32, y: f32| {
-        [6.0, 30.0].iter().any(|tip| {
-            let d = x - tip;
-            (0.0..=24.0).contains(&d) && (y - 32.0).abs() <= d * 0.75
+    // Clockwise corners: a point is inside when it is right of every edge.
+    fn within(q: Pos2, c: &[Pos2]) -> bool {
+        (0..c.len()).all(|i| {
+            let (e, d) = (c[(i + 1) % c.len()] - c[i], q - c[i]);
+            e.x * d.y - e.y * d.x >= 0.0
+        })
+    }
+    let color = |x: f32, y: f32| {
+        // Rounded tile corners.
+        let r = N as f32 * 0.2;
+        let edge = |v: f32| (r - v).max(v - (N as f32 - r)).max(0.0);
+        if edge(x).hypot(edge(y)) > r {
+            return None;
+        }
+        let k = N as f32 * 0.66 / LOGO.y;
+        let q = ((pos2(x, y) - pos2(32.0, 32.0)) / k + LOGO / 2.0).to_pos2();
+        let bowl = (0.0..=77.0).contains(&q.x) && (0.0..=112.0).contains(&q.y)
+            || q.distance(pos2(77.0, 56.0)) <= 56.0;
+        let stem = (0.0..=42.0).contains(&q.x) && (0.0..=160.0).contains(&q.y);
+        Some(if within(q, &LOGO_ARROW) {
+            ACCENT
+        } else if bowl || stem || within(q, &LOGO_LEG) {
+            LOGO_WHITE
+        } else {
+            BG
         })
     };
     let mut rgba = Vec::with_capacity(N * N * 4);
     for i in 0..N * N {
         let (x, y) = ((i % N) as f32, (i / N) as f32);
-        let hits = (0..16)
-            .filter(|s| {
-                inside(
-                    x + (s % 4) as f32 / 4.0 + 0.125,
-                    y + (s / 4) as f32 / 4.0 + 0.125,
-                )
-            })
-            .count();
-        let c = mix(BG, ACCENT, hits as f32 / 16.0);
-        rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
+        // The average of 4 by 4 samples keeps slanted edges clean.
+        let mut sum = [0u32; 4];
+        for s in 0..16 {
+            let (sx, sy) = ((s % 4) as f32, (s / 4) as f32);
+            if let Some(c) = color(x + sx / 4.0 + 0.125, y + sy / 4.0 + 0.125) {
+                for (t, v) in sum.iter_mut().zip([c.r(), c.g(), c.b(), 1]) {
+                    *t += u32::from(v);
+                }
+            }
+        }
+        let hits = sum[3].max(1);
+        rgba.extend(sum[..3].iter().map(|v| (v / hits) as u8));
+        rgba.push((sum[3] * 255 / 16) as u8);
     }
     let side = N as u32;
     std::sync::Arc::new(egui::IconData {

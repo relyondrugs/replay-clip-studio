@@ -660,13 +660,7 @@ impl App {
         }
         let p = ui.painter().clone();
         hline(&p, bar, bar.bottom() - 0.5);
-        icon(
-            &p,
-            pos2(bar.left() + 32.0, bar.center().y),
-            22.0,
-            "logo",
-            ACCENT,
-        );
+        logo(&p, pos2(bar.left() + 32.0, bar.center().y), 22.0);
 
         // Window buttons.
         let bw = if bar.width() < 1010.0 { 38.0 } else { 46.0 };

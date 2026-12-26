@@ -118,25 +118,14 @@ impl Desktop {
     }
 }
 
-/// The same frame-and-dot mark as the title bar.
+/// The app icon at the size of the tray.
 fn tray_picture() -> [u8; 4096] {
-    let mut px = [0u8; 4096];
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            let edge = (2..30).contains(&x)
-                && (4..28).contains(&y)
-                && !((5..27).contains(&x) && (7..25).contains(&y));
-            let (dx, dy) = (2 * x - 31, 2 * y - 31);
-            let color = if edge {
-                [245, 245, 247, 255]
-            } else if dx * dx + dy * dy <= 110 {
-                [34, 197, 94, 255]
-            } else {
-                continue;
-            };
-            let i = ((y * 32 + x) * 4) as usize;
-            px[i..i + 4].copy_from_slice(&color);
-        }
+    let big = look::app_icon(); // 64 by 64; every 2 by 2 pixels become one
+    let mut px = [0; 4096];
+    for (i, v) in px.iter_mut().enumerate() {
+        let (x, y, c) = (i / 4 % 32 * 2, i / 128 * 2, i % 4);
+        let at = |dx, dy| u32::from(big.rgba[((y + dy) * 64 + x + dx) * 4 + c]);
+        *v = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4) as u8;
     }
     px
 }

@@ -5,6 +5,7 @@ Every update to Replay Clip Studio, newest first.
 ## 0.3.0 (December 26, 2026)
 
 - Your last session comes back: sound devices and which ones were muted, window size and place, and how your library is sorted. Sound is only listed. Nothing is opened until you turn on replay or record.
+- A new logo.
 - An installer, with a Start menu entry and an uninstaller. The single exe still works without installing.
 - Change scenes, and add sources or sound devices, while replay or a recording is on.
 - Replay starts faster.

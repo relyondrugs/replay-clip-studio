@@ -1,3 +1,5 @@
+<img src="packaging/logo.png" width="96" alt="Replay Clip Studio logo">
+
 # Replay Clip Studio
 
 A free, open source clipping app for Windows. It keeps the last seconds of your game in memory, and saves them as a clip when you press a shortcut.
@@ -10,7 +12,6 @@ Download one of these from the Releases page:
 - **Replay Clip Studio.exe** is the same app as one file, with nothing to install.
 
 To update, choose Exit next to the clock, then run the new version. Your clips, scenes and settings stay. [What's new](CHANGELOG.md) lists every update.
-
 
 - Needs 64-bit Windows 10 or 11 and a graphics card that can encode video (NVIDIA, AMD or Intel).
 - The app is not signed yet, so Windows may say it protected your PC. Only continue (More info, then Run anyway) if you downloaded it from this project.
