@@ -1,0 +1,6 @@
+d62c58db9aef3229c2d37018444524bd17bdb64ce4aca707bd528eb447732bd13bd8f1f140c8cdb2eada522eb882d892a62addf33a252f51a64fffbfd2637336
+Replay Clip Studio update 1
+version=0.4.0
+size=79663104
+sha256=dfa9938f873e6d2f405097fafd746977128a2c71af8c3efba58eef60c131cf99
+url=https://raw.githubusercontent.com/relyondrugs/replay-clip-studio/17114b252d412f731fcd34c98129b78e3b5fefc6/Replay.Clip.Studio.exe
