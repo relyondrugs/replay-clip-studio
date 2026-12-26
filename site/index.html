@@ -4,143 +4,157 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Replay Clip Studio: clip it after it happens</title>
-<meta name="description" content="A free, open source clipping app for Windows. It keeps the last seconds of your game, and saves them when you press a shortcut.">
+<meta name="description" content="A free, open source clipping app for Windows. It keeps the last seconds of your game and saves them when you press a shortcut.">
 <meta name="theme-color" content="#0a0a0b">
 <meta property="og:title" content="Replay Clip Studio">
-<meta property="og:description" content="It already happened. Clip it anyway. Free and open source, for Windows.">
+<meta property="og:description" content="Clip it after it happens. Free and open source, for Windows.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/BarlowSemiCondensed600.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="media/sled.webp" as="image">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<a class="skip" href="#scenes">Skip the game</a>
-
-<header class="nav">
-  <a class="brand" href="#top" aria-label="Replay Clip Studio, top of page">
-    <svg viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg>
-    <span>Replay Clip Studio</span>
-  </a>
+<a class="skip" href="#editor">Skip to the editor</a>
+<header class="nav" id="nav">
+  <a class="brand" href="#top" aria-label="Replay Clip Studio, top of page"><svg viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg><span>Replay Clip Studio</span></a>
   <nav aria-label="Main">
-    <a href="#scenes">Scenes</a>
-    <a href="#editor">Editor</a>
-    <a href="#library">Library</a>
-    <a href="#questions">Questions</a>
-    <a href="https://github.com/relyondrugs/replay-clip-studio">GitHub</a>
+    <a href="#editor">Editor</a><a href="#library">Library</a><a href="#features">Features</a><a href="#questions">Questions</a><a href="https://github.com/relyondrugs/replay-clip-studio">GitHub</a>
   </nav>
   <a class="btn small" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download</a>
 </header>
 
 <main id="top">
-  <section class="range" aria-label="Try it: a small shooting range">
-    <canvas id="field" aria-hidden="true"></canvas>
-    <div class="range-copy">
-      <h1>It already happened. Clip&nbsp;it&nbsp;anyway.</h1>
-      <p>Replay Clip Studio holds on to the last seconds of your game. Do something great, press a shortcut, and it’s a clip.</p>
-      <div class="actions">
-        <a class="btn" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download for Windows</a>
-        <span>Free and open source</span>
+<section class="stage" id="stage">
+  <div class="pin">
+    <p class="stage-title" id="stage-title">This is the app. Switch scenes, then save a clip.</p>
+
+    <div class="app" id="app" role="group" aria-label="A working demo of the app">
+      <div class="bar">
+        <svg class="mark" viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg>
+        <span class="pill"><svg><use href="#i-pad"/></svg><span id="pill-game">Snow race</span></span>
+        <span class="pill"><i class="dot on" id="dot-replay"></i><span id="pill-replay">Replay on</span></span>
+        <span class="pill"><i class="dot" id="dot-rec"></i><span id="pill-rec">Not recording</span></span>
+        <span class="pill end">Native 60 fps</span>
+      </div>
+      <div class="rail"><span class="here"><svg><use href="#i-screen"/></svg>Capture</span><a href="#library"><svg><use href="#i-film"/></svg>Library</a></div>
+      <div class="preview" id="preview">
+        <video class="shot live" id="shot0" src="media/sled.mp4" poster="media/sled.webp" muted loop playsinline preload="auto" aria-label="Gameplay from a snow racing game"></video>
+        <video class="shot" id="shot0back" src="media/sled-back.mp4" muted playsinline preload="auto" aria-hidden="true"></video>
+        <video class="shot" id="shot1" data-src="media/canyon.mp4" poster="media/canyon.webp" muted loop playsinline preload="none" aria-label="Gameplay from a canyon adventure game"></video>
+        <video class="shot" id="shot2" data-src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-label="Gameplay from a cave game"></video>
+        <video class="pip" id="pip" data-src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+        <span class="toast" id="toast" role="status"></span>
+      </div>
+      <div class="latest"><h3>Latest clips</h3><ol id="latest"></ol></div>
+      <div class="dock">
+        <div class="box scenes"><h3>Scenes</h3><div id="scenes"></div></div>
+        <div class="box sources"><h3>Sources</h3><div id="sources"></div></div>
+        <div class="box sound"><h3>Sound</h3><div class="mixer" id="mixer"></div></div>
+        <div class="box replay">
+          <h3>Replay buffer <button class="switch" id="replay" type="button" role="switch" aria-checked="true" aria-label="Replay buffer"></button></h3>
+          <div class="lengths" id="lengths" role="group" aria-label="Replay length"><button type="button" aria-pressed="false">15 s</button><button type="button" aria-pressed="true">30 s</button><button type="button" aria-pressed="false">60 s</button></div>
+          <div class="fill"><i id="fill"></i></div>
+          <p id="kept"></p>
+          <button class="save" id="app-save" type="button">Save clip <kbd>Ctrl Shift F9</kbd></button>
+          <button class="rec" id="rec" type="button"><i class="dot red"></i><span>Record</span></button>
+        </div>
       </div>
     </div>
-    <div class="buffer">
-      <p id="hint">Try it here. Shoot a few clays, then save the clip.</p>
-      <canvas id="tape" aria-hidden="true"></canvas>
-      <button id="save" class="btn heat" type="button">Save clip <kbd>Ctrl Shift F9</kbd></button>
-    </div>
-  </section>
 
-  <section class="scenes" id="scenes">
-    <div class="head">
-      <h2>Switch scenes. The replay keeps rolling.</h2>
-      <p>Set up a scene for ranked, one with your friends’ view, one for a break. Change scenes, or add a source or a microphone, without turning anything off.</p>
+    <div class="hero" id="hero">
+      <div class="hero-copy">
+        <h1>Clip it after it&nbsp;happens.</h1>
+        <div class="lead">
+          <p>Replay Clip Studio always holds on to the last seconds of your game. Something great happens, you press a shortcut, and it’s saved.</p>
+          <div class="get"><a class="btn" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download for Windows</a><span>Free and open source, version 0.3.0</span></div>
+        </div>
+      </div>
+      <div class="buffer">
+        <p id="hint">This page is keeping the last 8 seconds. Save them.</p>
+        <div class="reel"><canvas id="reel" aria-hidden="true"></canvas><div class="reel-dim" id="reel-dim"></div><i id="reel-head"></i></div>
+        <button class="btn heat" id="save" type="button">Save clip <kbd>Ctrl Shift F9</kbd></button>
+      </div>
     </div>
-    <div class="switcher" role="group" aria-label="Scene">
-      <button type="button" aria-pressed="true" data-shot="0">Ranked</button>
-      <button type="button" aria-pressed="false" data-shot="1">With friends</button>
-    </div>
-    <div class="shots">
-      <img src="img/ranked.webp" width="1600" height="1000" alt="The capture page: a large preview of a snow racing game, with scenes, sources, sound meters and the replay buffer below it.">
-      <img src="img/friends.webp" width="1600" height="1000" alt="The same page on another scene: a canyon adventure game with a second view in the corner." hidden>
-    </div>
-  </section>
+  </div>
+</section>
 
-  <section class="editor" id="editor">
-    <div class="head">
+<section class="editor" id="editor">
+  <div class="cut">
+    <div class="cut-copy">
       <h2>Cut your mic. Keep the game.</h2>
-      <p>Game, voice chat and microphone are saved as separate tracks, and each one has its own trimmer. Drag the ends, or mute what nobody needs to hear.</p>
+      <p>Your game, voice chat and microphone are saved as separate tracks. Trim or mute one and the others stay as they were.</p>
+      <p>Press play. Then mute Mic, and listen to what’s left.</p>
+      <div class="controls"><button class="btn dark" id="play" type="button">Play with sound</button><output id="time">0:00.0</output></div>
     </div>
-    <div class="desk" id="desk">
-      <div class="desk-top">
-        <button class="btn dark" id="play" type="button">Play</button>
-        <output id="time">0:00.0</output>
-        <p id="hear" aria-live="off"></p>
-      </div>
-      <div class="lanes" id="lanes"></div>
-    </div>
-    <img class="wide" src="img/editor.webp" width="1600" height="1000" loading="lazy" alt="The clip editor in the app: the video above, and below it the video track with game, chat and mic tracks.">
-  </section>
+    <video id="cut" src="media/sled.mp4" poster="media/clip4.webp" muted playsinline preload="metadata" aria-label="The clip being edited"></video>
+  </div>
+  <div class="lanes" id="lanes"></div>
+  <p class="hear" id="hear"></p>
+</section>
 
-  <section class="library" id="library">
-    <div class="head">
-      <h2>Your clips stay on your PC.</h2>
-      <p>No account and no upload. Clips are normal video files in a folder you choose. Sort them into folders, star the good ones, and set a storage limit so old ones make room.</p>
-    </div>
-    <img class="wide" src="img/library.webp" width="1600" height="800" loading="lazy" alt="The library with eight clips, grouped by day.">
-  </section>
+<section class="library" id="library">
+  <div class="head"><h2>Your clips stay on your&nbsp;PC.</h2><p>No account and no upload. They’re normal video files in a folder you choose. Sort them, star the good ones, and set a storage limit so old ones make room.</p></div>
+  <h3>Today</h3><div class="row" data-row="0"></div>
+  <h3>Yesterday</h3><div class="row" data-row="1"></div>
+</section>
 
-  <section class="facts">
-    <h2>What’s in it</h2>
-    <dl>
-      <div><dt>Instant replay</dt><dd>The last 15, 30 or 60 seconds, up to 60 fps. It can turn on by itself when your game opens.</dd></div>
-      <div><dt>Recording</dt><dd>Record the whole session, and save clips from it while it runs. Bookmark moments to find them later.</dd></div>
-      <div><dt>Sources</dt><dd>Games, windows, screens, cameras, pictures, text and web pages. Move, crop and stack them.</dd></div>
-      <div><dt>Games it knows</dt><dd>Fortnite, Rainbow Six Siege, Valorant, Minecraft and Roblox are ready to pick. For anything else, choose its window.</dd></div>
-      <div><dt>Light on your game</dt><dd>Your graphics card does the video work. Close the window and it unloads. The recorder stays next to the clock.</dd></div>
-      <div><dt>Ways to save</dt><dd>Full size, vertical for phones, under 10 MB, or with every sound track kept apart.</dd></div>
-    </dl>
-  </section>
+<section class="phone" id="phone">
+  <video data-play src="media/canyon.mp4" poster="media/canyon.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+  <div class="tall"></div>
+  <div class="phone-copy"><h2>Wide for you. Tall for your&nbsp;phone.</h2><p>Save any clip upright for Shorts, Reels and TikTok, or under 10 MB so it fits in a chat.</p></div>
+</section>
 
-  <section class="questions" id="questions">
-    <h2>Before you install</h2>
-    <div>
-      <details><summary>What does it cost?</summary><p>Nothing. There is no paid version. The code is public under the GPL-3.0 license, so you can read it, change it and share it.</p></details>
-      <details><summary>Why does Windows show a warning?</summary><p>The app isn’t signed yet, so Windows doesn’t recognize it. If you downloaded it from our GitHub page, choose More info, then Run anyway.</p></details>
-      <details><summary>What do I need?</summary><p>64-bit Windows 10 or 11, and a graphics card that can encode video. On first start it unpacks about 460 MB of video tools.</p></details>
-      <details><summary>Is it recording me all the time?</summary><p>No. Nothing is captured until you turn on replay, press Record, or choose to start with your game. Replay is kept in memory and only becomes a file when you save.</p></details>
-      <details><summary>Is it finished?</summary><p>It’s an early version. It has mostly been tested on one PC with an NVIDIA card, so AMD, Intel and cameras still need testing. <a href="https://github.com/relyondrugs/replay-clip-studio/issues">Tell us what you find</a>.</p></details>
-    </div>
-  </section>
+<section class="features" id="features">
+  <h2>Everything else you’d&nbsp;expect</h2>
+  <dl>
+    <div><dt>Starts with your game</dt><dd>Fortnite, Rainbow Six Siege, Valorant, Minecraft and Roblox are ready to pick. For anything else, choose its window. Replay can turn on by itself when the game opens.</dd></div>
+    <div><dt>Light while you play</dt><dd>Your graphics card does the video work, up to 60 fps. Close the window and it unloads. The recorder stays next to the clock.</dd></div>
+    <div><dt>Scenes and sources</dt><dd>Games, windows, screens, cameras, pictures, text and web pages. Move, crop and stack them, even while replay is running.</dd></div>
+    <div><dt>Whole sessions</dt><dd>Record everything, save clips from it as you go, and bookmark moments to find them later.</dd></div>
+  </dl>
+  <div class="keys">
+    <p><span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd class="hot">F9</kbd></span>Save clip</p>
+    <p><span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F7</kbd></span>Start replay</p>
+    <p><span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F10</kbd></span>Record</p>
+    <p><span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F6</kbd></span>Mute mic</p>
+  </div>
+</section>
 
-  <section class="last">
-    <svg viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg>
-    <div>
-      <h2>Be ready for the next one.</h2>
-      <div class="actions">
-        <a class="btn" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download for Windows</a>
-        <a class="plain" href="https://github.com/relyondrugs/replay-clip-studio/blob/main/CHANGELOG.md">See what’s new</a>
-      </div>
-    </div>
-  </section>
+<section class="questions" id="questions">
+  <h2>Before you install</h2>
+  <div>
+    <details><summary>What does it cost?</summary><p>Nothing. There is no paid version. The code is public under the GPL-3.0 license, so you can read it, change it and share it.</p></details>
+    <details><summary>Why does Windows show a warning?</summary><p>The app isn’t signed yet, so Windows doesn’t recognize it. If you downloaded it from our GitHub page, choose More info, then Run anyway.</p></details>
+    <details><summary>What do I need?</summary><p>64-bit Windows 10 or 11, and a graphics card that can encode video. On first start it unpacks about 460 MB of video tools.</p></details>
+    <details><summary>Is it recording me all the time?</summary><p>No. Nothing is captured until you turn on replay, press Record, or choose to start with your game. Replay is kept in memory and only becomes a file when you save.</p></details>
+    <details><summary>Is it finished?</summary><p>It’s an early version. It has mostly been tested on one PC with an NVIDIA card, so AMD, Intel and cameras still need testing. <a href="https://github.com/relyondrugs/replay-clip-studio/issues">Tell us what you find</a>.</p></details>
+  </div>
+</section>
+
+<section class="last">
+  <video data-play src="media/cave.mp4" poster="media/cave.webp" muted loop playsinline preload="none" aria-hidden="true"></video>
+  <div><h2>Don’t miss the next&nbsp;one.</h2>
+  <div class="get"><a class="btn" href="https://github.com/relyondrugs/replay-clip-studio/releases/latest">Download for Windows</a><a href="https://github.com/relyondrugs/replay-clip-studio/blob/main/CHANGELOG.md">See what’s new</a></div></div>
+</section>
 </main>
 
 <footer>
   <p>Replay Clip Studio is free software under the <a href="https://github.com/relyondrugs/replay-clip-studio/blob/main/LICENSE">GPL-3.0 license</a>.</p>
-  <p>The screenshots show the real app with pictures of made-up games, generated with AI.</p>
+  <p>The games, videos and voices on this page are made up and were generated with AI. The app shown here is a demo of the real one.</p>
 </footer>
 
-<dialog id="clip" aria-labelledby="clip-title">
-  <div class="clip-head">
-    <h2 id="clip-title">Clip saved</h2>
-    <button type="button" class="close" id="close" aria-label="Close clip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
-  </div>
-  <canvas id="screen" width="1280" height="720" role="img" aria-label="A replay of the last seconds on the shooting range"></canvas>
-  <div class="trim" id="trim"></div>
-  <div class="clip-foot">
-    <p id="clip-text"></p>
-    <button type="button" class="btn dark" id="again">Clip another</button>
-  </div>
-</dialog>
-
-<svg width="0" height="0" class="defs" aria-hidden="true"><symbol id="mark" viewBox="0 0 138 160"><path fill="#f4f2ee" d="M0 0h77a56 56 0 0 1 27.500 104.800L138 160H90L58.500 112H42v48H0z"/><path fill="#ff5a26" d="M36 57 87 28v58z"/></symbol></svg>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 138 160"><path fill="#f4f2ee" d="M0 0h77a56 56 0 0 1 27.500 104.800L138 160H90L58.500 112H42v48H0z"/><path fill="#ff5a26" d="M36 57 87 28v58z"/></symbol>
+  <g fill="none" stroke="currentColor" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round">
+  <symbol id="i-pad" viewBox="0 0 24 24"><path d="M7 7h10a5 5 0 0 1 5 5v1a4 4 0 0 1-7 2H9a4 4 0 0 1-7-2v-1a5 5 0 0 1 5-5zM7 10v4M5 12h4M16 11h.01M18 13h.01"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><path d="M3 4h18v12H3zM8 20h8M12 16v4"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM3 9h18M8 5v4M16 5v4M10 12l4 2-4 2z"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 4h16v12H9l-5 4z"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM6 11a6 6 0 0 0 12 0M12 17v4"/></symbol>
+  <symbol id="i-vol" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></symbol>
+  </g>
+</svg>
 <script src="site.js"></script>
 </body>
 </html>

@@ -52,4 +52,4 @@ Sound devices are opened only by replay, recording or the "Check sound" button, 
 
 ## Website
 
-`site/` is the whole website: plain HTML, CSS and JavaScript with no build step and nothing loaded from other sites. To see it, run `python -m http.server 8123 --bind 127.0.0.1 --directory site` and open `http://localhost:8123`. The app pictures are real screenshots made with a throwaway profile. The games in them are made up.
+`site/` is the whole website: plain HTML, CSS and JavaScript with no build step and nothing loaded from other sites. To see it, run `python -m http.server 8123 --bind 127.0.0.1 --directory site` and open `http://localhost:8123`. The app on the page is a demo written in HTML, so update it when the real capture screen changes. The videos and voices in `site/media/` were generated with AI and show made-up games.
