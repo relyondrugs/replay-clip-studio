@@ -48,6 +48,8 @@ Builds with `ui-script` can check themselves for overlaps. `REPLAY_STUDIO_FAKE_S
 made-up sound devices with moving levels, and `REPLAY_STUDIO_LAYOUT=<file>` lists every text or
 control that covers another one in the current picture. An empty file means nothing overlaps.
 
+`examples/memory_check.rs` prints replay memory every two seconds without opening a screen, camera or sound. Its first lines explain the sources. Use it to check that memory falls again after a busy picture.
+
 Sound devices are opened only by replay, recording or the "Check sound" button, never at start.
 
 ## Website

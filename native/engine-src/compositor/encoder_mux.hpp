@@ -56,10 +56,52 @@ struct VideoPacket {
     std::vector<uint8_t> data;
 };
 
+// Replay video, packed one packet after another into 1 MiB blocks taken directly from
+// Windows. Thousands of packets of different sizes on the normal heap leave gaps that
+// are never handed back, so memory crept up for as long as replay ran. A block goes
+// back to Windows with its last packet; a clip being saved keeps its own blocks.
+class PacketBytes {
+    std::shared_ptr<const uint8_t> bytes;
+    size_t count = 0;
+    friend class PacketStore;
+public:
+    const uint8_t* data() const { return bytes.get(); }
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+};
+class PacketStore {
+    static constexpr size_t kBlock = 1ull << 20;
+    std::shared_ptr<uint8_t> block;
+    size_t used = 0, room = 0;
+public:
+    PacketBytes put(const std::vector<uint8_t>& v) {
+        if (!block || v.size() > room - used) {
+            const size_t size = std::max(kBlock, (v.size() + 0xFFFF) & ~size_t(0xFFFF));
+            auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!p) throw std::bad_alloc();
+            block = std::shared_ptr<uint8_t>(p, [](uint8_t* q) { VirtualFree(q, 0, MEM_RELEASE); });
+            used = 0; room = size;
+        }
+        std::memcpy(block.get() + used, v.data(), v.size());
+        PacketBytes out;
+        out.bytes = std::shared_ptr<const uint8_t>(block, block.get() + used);
+        out.count = v.size();
+        used += v.size();
+        return out;
+    }
+    void clear() { block.reset(); used = room = 0; }
+};
+struct StoredVideo {
+    int64_t qpc_100ns = 0;
+    int64_t duration_100ns = 0;
+    bool is_idr = false;
+    PacketBytes data;
+};
+
 struct RingSnapshot {
     // Packet payloads are immutable after admission; snapshots retain ownership
     // without copying compressed video or audio bytes under the ring mutex.
-    std::vector<std::shared_ptr<const VideoPacket>> video;
+    std::vector<std::shared_ptr<const StoredVideo>> video;
     std::vector<std::shared_ptr<const AudioPacket>> audio;
     ComPtr<IMFMediaType> video_type;
     ComPtr<IMFMediaType> audio_type;
@@ -168,10 +210,10 @@ inline ComPtr<IMFSinkWriter> open_passthrough_writer(
     return writer;
 }
 
-inline void write_compressed_sample(
+template<class Bytes> void write_compressed_sample(
     IMFSinkWriter* writer,
     DWORD stream_idx,
-    const std::vector<uint8_t>& data,
+    const Bytes& data,
     int64_t pts_100ns,
     int64_t dur_100ns,
     bool clean_point)
@@ -260,7 +302,8 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
 // ---------------- Dynamic Compressed Replay Ring ----------------
 class ReplayRing {
     std::mutex mu;
-    std::deque<std::shared_ptr<const VideoPacket>> video;
+    std::deque<std::shared_ptr<const StoredVideo>> video;
+    PacketStore store;
     std::deque<std::shared_ptr<const AudioPacket>> audio;
     size_t video_bytes = 0;
     size_t audio_bytes = 0;
@@ -292,6 +335,7 @@ class ReplayRing {
                 // A broken encoder may stop producing clean points. Never retain an
                 // unbounded GOP: drop it and reject predictive input until the next IDR.
                 video.clear();
+                store.clear();
                 video_bytes = 0;
                 audio.clear();
                 audio_bytes = 0;
@@ -317,6 +361,7 @@ public:
         std::lock_guard<std::mutex> lk(mu);
         video.clear();
         audio.clear();
+        store.clear();
         video_bytes = 0;
         audio_bytes = 0;
         video_type.Reset();
@@ -328,6 +373,7 @@ public:
         std::lock_guard<std::mutex> lk(mu);
         video.clear();
         audio.clear();
+        store.clear();
         video_bytes = 0;
         audio_bytes = 0;
         size_locked(replay_ms, bitrate_mbps, with_audio);
@@ -355,11 +401,11 @@ public:
         std::lock_guard<std::mutex> lk(mu);
         if (p.data.empty() || p.data.size() > cap_bytes) {
             // Losing a compressed packet can invalidate following predictive frames.
-            video.clear(); audio.clear(); video_bytes = audio_bytes = 0;
+            video.clear(); audio.clear(); store.clear(); video_bytes = audio_bytes = 0;
             return;
         }
         if (video.empty() && !p.is_idr) return; // first packet must decode independently
-        auto packet = std::make_shared<const VideoPacket>(std::move(p));
+        auto packet = std::make_shared<const StoredVideo>(StoredVideo{ p.qpc_100ns, p.duration_100ns, p.is_idr, store.put(p.data) });
         video_bytes += packet->data.size();
         video.push_back(std::move(packet));
         trim_locked();
@@ -462,7 +508,7 @@ public:
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu);
-        video.clear(); audio.clear();
+        video.clear(); audio.clear(); store.clear();
         video_bytes = 0; audio_bytes = 0;
     }
 };

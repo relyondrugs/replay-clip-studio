@@ -2,6 +2,11 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.3.1 (December 26, 2026)
+
+- Replay gives memory back. Before, memory went up when a game got busy and stayed up afterwards, so it kept climbing in the tray.
+- Closing the window frees the preview's pictures as well.
+
 ## 0.3.0 (December 26, 2026)
 
 - Your last session comes back: sound devices and which ones were muted, window size and place, and how your library is sorted. Sound is only listed. Nothing is opened until you turn on replay or record.

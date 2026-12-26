@@ -597,6 +597,11 @@ public:
     // The old staging texture can contain a different selected source. Drop it
     // before the first frame of a new preview generation.
     void reset_preview_readback() { pv_discard = pv_pending; }
+    // Nothing shows the preview any more: give its pictures back.
+    void release_preview() {
+        pv_tex.Reset(); pv_rtv.Reset(); pv_staging.Reset(); pv_done.Reset();
+        pv_pending = pv_discard = false;
+    }
 
     // Converts program canvas -> RGBA8 packed bytes in `out` at up to (max_w x max_h).
     bool readback_preview_rgba(uint32_t max_w, uint32_t max_h, std::vector<uint8_t>& out, uint32_t& out_w, uint32_t& out_h, bool submit_preview_only = true) {

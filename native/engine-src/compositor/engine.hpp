@@ -125,6 +125,7 @@ class CompositorEngine {
         int64_t fps_win_qpc = last_tick_qpc;
         uint64_t fps_win_enc = 0;
         std::vector<uint8_t> pv_bytes;
+        bool pv_held = false; int64_t pv_off_since = 0; // preview pictures still allocated
         uint64_t last_preview_generation = UINT64_MAX;
         bool record_started_notified = false;
         int64_t record_pending_since = 0;
@@ -417,6 +418,15 @@ class CompositorEngine {
             }
 
             const bool pv_on = preview_enabled.load();
+            if (pv_on) { pv_off_since = 0; pv_held = true; }
+            else if (pv_held && !pv_off_since) pv_off_since = now;
+            else if (pv_held && now - pv_off_since > 20000000LL) {
+                // The window closed or was covered for two seconds.
+                std::lock_guard<std::mutex> gmlk(gpu_draw_mu);
+                renderer.release_preview();
+                std::vector<uint8_t>().swap(pv_bytes);
+                pv_held = false;
+            }
             const bool need_render = (encoder != nullptr) || pv_on;
             if (!need_render) {
                 // Minimized or off Capture tab while idle -> sleep quietly (~0% CPU!)
