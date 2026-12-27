@@ -2,7 +2,7 @@
 
 Every update to Replay Clip Studio, newest first.
 
-## Next version
+## 0.4.3 (December 27, 2026)
 
 - The installer shows what the app sends over the internet and how to turn it off. The website has the same page.
 - Scenes, sources and clips with Japanese, Chinese, Korean or Thai names show their names instead of empty boxes.
