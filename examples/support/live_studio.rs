@@ -293,6 +293,8 @@ pub(crate) struct Studio {
     pub(crate) preview: bool,
     /// After a failure the preview waits a moment before it tries again.
     rest: Option<Instant>,
+    /// Since when the preview should show something and does not.
+    pub(crate) no_picture_since: Option<Instant>,
     fails: usize,
     /// Why there is no preview, until there is one again.
     pub(crate) why: Option<String>,
@@ -353,6 +355,7 @@ impl Studio {
             retiring: None,
             preview: true,
             rest: None,
+            no_picture_since: None,
             fails: 0,
             why: None,
             sent_preview: 0,
@@ -683,10 +686,15 @@ impl Studio {
             self.rest = None;
         }
         let show = visible && self.preview && self.has_picture() && self.rest.is_none();
+        match show && self.texture.is_none() {
+            true => _ = self.no_picture_since.get_or_insert_with(Instant::now),
+            false => self.no_picture_since = None,
+        }
         if show && self.session.is_none() && self.retiring.is_none() {
             if let Err(e) = self.ensure(folder, store) {
                 self.rest = Some(Instant::now());
-                self.note = Some(format!("Preview unavailable: {e}"));
+                self.why = Some(format!("Preview unavailable: {e}")); // stays on the empty picture
+                self.note = self.why.clone();
             }
         }
         self.flush();

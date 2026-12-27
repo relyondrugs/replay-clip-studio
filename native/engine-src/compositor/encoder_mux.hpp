@@ -787,29 +787,22 @@ class VideoEncoder {
     static std::vector<HardwareCandidate> enumerate(GpuDevice& g) {
         auto all = enumerate(g, MFVideoFormat_H264, "H.264");
         for (auto [f, n] : { std::pair{ MFVideoFormat_HEVC, "HEVC" }, std::pair{ MFVideoFormat_AV1, "AV1" } })
-            try { for (auto& c : enumerate(g, f, n)) all.push_back(std::move(c)); } catch (const std::exception&) {}
+            try {
+                for (auto& c : enumerate(g, f, n)) {
+                    // One encoder that makes several formats is one choice for each of them.
+                    if (std::any_of(all.begin(), all.end(), [&](const auto& o) { return o.id == c.id; })) c.id += std::string("|") + n;
+                    all.push_back(std::move(c));
+                }
+            } catch (const std::exception&) {}
         return all;
     }
     static std::vector<HardwareCandidate> enumerate(GpuDevice& g, const GUID& format, const char* label) {
-        ComPtr<IMFAttributes> a;
-        hr_check(MFCreateAttributes(&a, 1), "encoder discovery attributes");
-        hr_check(a->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<BYTE*>(&g.desc.AdapterLuid), sizeof(LUID)), "encoder adapter identity");
-        MFT_REGISTER_TYPE_INFO in_info{ MFMediaType_Video, MFVideoFormat_NV12 };
-        MFT_REGISTER_TYPE_INFO out_info{ MFMediaType_Video, format };
-        struct ActivationList {
-            IMFActivate** all = nullptr;
-            UINT32 count = 0;
-            ~ActivationList() {
-                if (all) { for (UINT32 i=0; i<count; ++i) if (all[i]) all[i]->Release(); CoTaskMemFree(all); }
-            }
-        } list;
-        hr_check(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            &in_info, &out_info, a.Get(), &list.all, &list.count), "MFTEnum2 hardware H.264");
+        auto list = hardware_encoders(g.desc, format);
+        if (list.empty()) list = hardware_encoders(g.desc, format, true);
         std::vector<HardwareCandidate> candidates;
         std::unordered_set<std::string> seen;
-        for (UINT32 i = 0; i < list.count; ++i) {
-            auto* act = list.all[i];
+        for (const auto& found : list) {
+            auto* act = found.Get();
             std::string name = attribute_string(act, MFT_FRIENDLY_NAME_Attribute);
             std::string url = attribute_string(act, MFT_ENUM_HARDWARE_URL_Attribute);
             GUID clsid{};

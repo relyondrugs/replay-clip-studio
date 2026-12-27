@@ -2,6 +2,13 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.6 (December 27, 2026)
+
+- Replay and recording no longer stop with "unsupported or undiscovered capture profile". Some graphics cards, such as the GT 1030 and MX cards in laptops, cannot make video. The app now uses another card in the PC that can.
+- If the encoder you picked is gone, for example after a new graphics card, the app uses Automatic and tells you.
+- If no card can make video, the message names the card and says what to do. The app looks again each time you start, because the driver can be late right after Windows starts.
+- The preview no longer stays on "Starting the preview" when an overlay of another program lies over the app.
+
 ## 0.4.5 (December 27, 2026)
 
 - Choose the sound you hear when you clip: Original, Chime, Shutter, Pop or Thump, or turn it off. It is in Settings, General. Picking one plays it.

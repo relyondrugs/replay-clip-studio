@@ -235,8 +235,8 @@ impl CaptureGate {
   let blank=self.active.is_empty()&&self.outgoing.is_empty()&&self.scene_id.as_deref().is_some_and(|s|s!="native-idle");
   if !(blank||self.scene_current())||!self.audio_current(){return Err("explicit current source/audio selection required".into())}
   if !(64..=3840).contains(&p.width)||!(64..=3840).contains(&p.height)||p.width%2!=0||p.height%2!=0
-    ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!matches!(p.replay_ms,15000|30000|60000)
-    ||!self.encoders.contains(&p.encoder_id){return Err("unsupported or undiscovered capture profile".into())}
+    ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!matches!(p.replay_ms,15000|30000|60000){return Err("This size, frame rate, bitrate or replay length cannot be recorded. Choose another in Settings, Recording.".into())}
+  if !self.encoders.contains(&p.encoder_id){return Err("No video encoder is ready on this PC. Check Settings, Recording.".into())}
   Ok(json!({"cmd":cmd,"nativeSize":p.native_size,"width":p.width,"height":p.height,"fps":p.fps,
    "bitrateMbps":p.bitrate_mbps,"replayMs":p.replay_ms,"encoderId":p.encoder_id,
    "outDir":unchanged(&self.output_dir,true)?}))

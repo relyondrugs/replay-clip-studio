@@ -34,7 +34,7 @@ pub fn size(hwnd: usize) -> Option<(i32, i32)> {
 }
 
 /// True when other windows hide this one completely, for example a full-screen game.
-/// Looks at which window is on top at nine points; no pixels are read.
+/// Looks at where the windows in front of it are, at nine points; no pixels are read.
 pub fn covered(hwnd: usize) -> bool {
     platform::covered(hwnd)
 }
@@ -73,13 +73,11 @@ mod platform {
 
     type Hwnd = *mut c_void;
     type Bool = i32;
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
     const GA_ROOT: u32 = 2;
     const DWMWA_CLOAKED: u32 = 14;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TRANSPARENT: i32 = 0x20;
+    const WS_EX_LAYERED: i32 = 0x8_0000;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -90,7 +88,8 @@ mod platform {
         fn IsWindow(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn WindowFromPoint(at: Point) -> Hwnd;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
         fn GetWindowRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> Bool;
         fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
@@ -119,22 +118,59 @@ mod platform {
     }
 
     pub(super) fn covered(raw: usize) -> bool {
-        let mut r = [0; 4];
         let hwnd = raw as Hwnd;
+        let mut r = [0; 4];
         // SAFETY: plain queries by value; RECT is four i32 values.
         unsafe {
-            if GetWindowRect(hwnd, &mut r) == 0 || r[2] - r[0] < 40 || r[3] - r[1] < 40 {
+            // The window someone works in is never hidden, whatever lies over it.
+            if GetForegroundWindow() == hwnd || GetWindowRect(hwnd, &mut r) == 0 {
                 return false;
             }
-            let at = |a: i32, b: i32, i: i32| a + 12 + (b - a - 24) * i / 2;
-            !(0..9).any(|i| {
-                let top = WindowFromPoint(Point {
-                    x: at(r[0], r[2], i % 3),
-                    y: at(r[1], r[3], i / 3),
-                });
-                !top.is_null() && GetAncestor(top, GA_ROOT) == hwnd
-            })
         }
+        let mut found = Above { me: hwnd, rects: vec![], met: false };
+        // SAFETY: runs synchronously, and `found` outlives the call.
+        unsafe { EnumWindows(above, (&mut found as *mut Above) as isize) };
+        found.met && hides(&found.rects, r)
+    }
+    struct Above {
+        me: Hwnd,
+        rects: Vec<[i32; 4]>,
+        met: bool,
+    }
+    /// Collects the solid windows in front of one window; Windows lists the front one first.
+    /// Overlays of games, drivers and chat apps are see-through (layered), so they do not count.
+    unsafe extern "system" fn above(hwnd: Hwnd, state: isize) -> Bool {
+        // SAFETY: `state` is the caller's Above for this enumeration; the rest are queries.
+        unsafe {
+            let found = &mut *(state as *mut Above);
+            if hwnd == found.me {
+                found.met = true;
+                return 0;
+            }
+            let (mut r, mut cloaked) = ([0; 4], 0u32);
+            let see_through = GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT) != 0;
+            if !see_through
+                && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4) >= 0
+                && cloaked == 0
+                && GetWindowRect(hwnd, &mut r) != 0
+            {
+                found.rects.push(r);
+            }
+        }
+        1
+    }
+    /// Whether windows in front hide all nine points looked at.
+    fn hides(front: &[[i32; 4]], r: [i32; 4]) -> bool {
+        if r[2] - r[0] < 40 || r[3] - r[1] < 40 {
+            return false;
+        }
+        let at = |a: i32, b: i32, i: i32| a + 12 + (b - a - 24) * i / 2;
+        (0..9).all(|i| {
+            let (x, y) = (at(r[0], r[2], i % 3), at(r[1], r[3], i / 3));
+            front.iter().any(|f| (f[0]..f[2]).contains(&x) && (f[1]..f[3]).contains(&y))
+        })
     }
 
     pub(super) fn exists(raw: usize, pid: u32) -> bool {
@@ -236,6 +272,46 @@ mod platform {
         fn desktop_is_not_an_application_even_with_matching_pid() {
             let hwnd = unsafe { GetDesktopWindow() };
             assert!(!matches(hwnd as usize, owner(hwnd).unwrap_or(0)));
+        }
+        #[test]
+        fn only_windows_over_all_of_it_hide_a_window() {
+            let me = [100, 100, 900, 700];
+            assert!(!hides(&[], me));
+            assert!(hides(&[[0, 0, 1920, 1080]], me));
+            assert!(!hides(&[[0, 0, 500, 1080]], me));
+            assert!(hides(&[[0, 0, 500, 1080], [500, 0, 1920, 1080]], me));
+            assert!(!hides(&[[1920, 0, 3840, 1080]], me)); // a game on the other screen
+        }
+        /// Opens three small windows for a moment. Run by hand with --ignored.
+        #[test]
+        #[ignore = "opens windows"]
+        fn a_see_through_window_in_front_hides_nothing() {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32,
+                    h: i32, parent: Hwnd, menu: Hwnd, instance: Hwnd, extra: *const c_void) -> Hwnd;
+                fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> Bool;
+                fn DestroyWindow(hwnd: Hwnd) -> Bool;
+            }
+            let class: Vec<u16> = "Static\0".encode_utf16().collect();
+            // Topmost, no taskbar button, no focus; shown at once as a plain popup.
+            let open = |ex: u32, at: i32, size: i32| unsafe {
+                let none = std::ptr::null_mut();
+                CreateWindowExW(ex | 0x0800_0088, class.as_ptr(), class[6..].as_ptr(), 0x9000_0000, at, at, size, size,
+                    none, none, none, std::ptr::null())
+            };
+            let me = open(0, 60, 120);
+            assert!(!covered(me as usize));
+            let overlay = open(WS_EX_LAYERED as u32, 40, 200);
+            unsafe { SetLayeredWindowAttributes(overlay, 0, 1, 2) };
+            let clear = covered(me as usize);
+            let solid = open(0, 40, 200);
+            let hidden = covered(me as usize);
+            for w in [solid, overlay, me] {
+                unsafe { DestroyWindow(w) };
+            }
+            assert!(!clear, "an overlay must not count");
+            assert!(hidden, "a solid window must count");
         }
     }
 }

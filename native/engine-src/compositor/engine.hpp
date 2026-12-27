@@ -175,7 +175,7 @@ class CompositorEngine {
             if (want_encoder_options.exchange(false)) {
                 try {
                     // The list is asked for twice while starting; making it takes a while.
-                    if (cached_encoder_options.empty() || (!want_encoder.load() && now - encoder_options_at > 50000000LL)) {
+                    if (cached_encoder_options.size() < 3 || (!want_encoder.load() && now - encoder_options_at > 50000000LL)) {
                         cached_encoder_options = VideoEncoder::options_json(gpu);
                         encoder_options_at = qpc_100ns();
                     }

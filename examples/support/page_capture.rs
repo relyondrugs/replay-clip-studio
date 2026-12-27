@@ -558,6 +558,10 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             match &why {
                 Some(w) => (w.as_str(), ""),
+                None if self.desktop.covered() => ("The preview is paused while other windows hide the app", ""),
+                None if self.studio.no_picture_since.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) => {
+                    ("Still no picture. Updating your graphics driver can help", "")
+                }
                 None => ("Starting the preview", ""),
             }
         };

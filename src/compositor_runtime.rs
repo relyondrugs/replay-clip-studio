@@ -615,6 +615,28 @@ fn pairs(v: &serde_json::Value) -> Vec<(String, String)> {
     })
     .collect()
 }
+/// Why nothing can be recorded, from the recorder's answer to which encoders there are.
+fn no_encoder(v: &serde_json::Value) -> Option<String> {
+    if v["options"].as_array().is_some_and(|o| !o.is_empty()) && v["error"].is_null() {
+        return None;
+    }
+    let card = v["gpu"].as_str().filter(|s| !s.is_empty()).unwrap_or("Your graphics card");
+    let mut text = format!(
+        "{card} has no video encoder the app can use. Update its driver, or pick another card in Settings, Recording, Record with."
+    );
+    if let Some(e) = v["error"].as_str() {
+        text += &format!(" ({e})");
+    }
+    Some(text)
+}
+/// The chosen encoder, or Automatic when this PC no longer has it. True if it was replaced.
+fn existing_encoder(p: &mut Profile, encoders: &[(String, String)]) -> bool {
+    let gone = p.encoder_id != "auto" && !encoders.iter().any(|(id, _)| *id == p.encoder_id);
+    if gone {
+        p.encoder_id = "auto".into();
+    }
+    gone
+}
 /// What Windows calls a problem, in words that say what to do.
 fn plain_reason(why: &str) -> String {
     let code = |list: &[&str]| list.iter().any(|c| why.to_ascii_uppercase().contains(c));
@@ -679,6 +701,9 @@ fn run(
         refused: HashMap::new(),
         scene_id: String::new(),
         known: false,
+        no_encoder: None,
+        looked_again: false,
+        told_gone: false,
         begun: Instant::now(),
         later: vec![],
         next_scene: None,
@@ -748,6 +773,11 @@ struct Worker<'a> {
     scene_id: String,
     /// The recorder has said which encoders there are. The preview does not need them.
     known: bool,
+    /// Why nothing can be recorded, when no encoder was found.
+    no_encoder: Option<String>,
+    /// This start already made the recorder look for encoders once more.
+    looked_again: bool,
+    told_gone: bool,
     begun: Instant,
     /// Starts asked for before the recorder could take them; done as soon as it can.
     later: Vec<Command>,
@@ -925,6 +955,16 @@ impl Worker<'_> {
             Command::Arm(_) | Command::Record(_) if self.ending() || !self.known => {
                 self.later.push(command);
             }
+            Command::Arm(_) | Command::Record(_) if self.no_encoder.is_some() => {
+                // Right after Windows starts, the graphics driver may not be ready yet.
+                if std::mem::replace(&mut self.looked_again, true) {
+                    self.looked_again = false;
+                    return Err(self.no_encoder.clone().unwrap_or_default());
+                }
+                self.ui.discover(&mut self.engine)?;
+                (self.known, self.begun) = (false, Instant::now());
+                self.later.push(command);
+            }
             Command::Audio(a) => return self.routes(a),
             Command::Event => (),
             Command::Preview(fps) => self.preview_wanted = fps,
@@ -935,11 +975,13 @@ impl Worker<'_> {
             Command::Meters(on) => {
                 self.meters = on;
             }
-            Command::Arm(p) => {
+            Command::Arm(mut p) => {
+                self.check_encoder(&mut p);
                 self.ui.arm(&mut self.engine, p)?;
                 self.starting = Some(Instant::now());
             }
-            Command::Record(p) => {
+            Command::Record(mut p) => {
+                self.check_encoder(&mut p);
                 self.ui.start_recording(&mut self.engine, p)?;
                 self.starting = Some(Instant::now());
             }
@@ -991,6 +1033,15 @@ impl Worker<'_> {
             }
         }
         Ok(())
+    }
+    fn check_encoder(&mut self, p: &mut Profile) {
+        self.looked_again = false;
+        let gone = existing_encoder(p, &self.shared.state.lock().unwrap().status.encoders);
+        if gone && !std::mem::replace(&mut self.told_gone, true) {
+            self.shared.notice(Notice::Problem(
+                "The encoder you picked is not on this PC anymore, so Automatic is used. You can pick another in Settings, Recording.".into(),
+            ));
+        }
     }
     /// Asks for one source. The person chose exactly this one in this run.
     fn permit(&mut self, scene: &str, layer: &Layer, source: &Source) -> Result<(), String> {
@@ -1301,6 +1352,7 @@ impl Worker<'_> {
         match kind {
             "encoder_options" => {
                 self.known = true;
+                self.no_encoder = no_encoder(v);
                 self.shared.state.lock().unwrap().status.encoders = encoder_names(&v["options"]);
                 (self.shared.notify)();
             }
@@ -1447,6 +1499,23 @@ mod tests {
         assert_eq!((p.bitrate_mbps, p.replay_ms), (20, 30_000));
         assert!(!p.native_size);
         assert!(profile(video, EncodeTarget::default(), "").unwrap().native_size);
+    }
+    #[test]
+    fn a_missing_encoder_is_replaced_or_explained() {
+        let mut p = Profile { encoder_id: "old".into(), ..Default::default() };
+        let have = vec![("new".to_owned(), "H.264: new".to_owned())];
+        assert!(existing_encoder(&mut p, &have));
+        assert_eq!(p.encoder_id, "auto");
+        assert!(!existing_encoder(&mut p, &have));
+        p.encoder_id = "new".into();
+        assert!(!existing_encoder(&mut p, &have));
+        assert_eq!(p.encoder_id, "new");
+        let v = |o, e| serde_json::json!({"gpu": "Card X", "options": o, "error": e});
+        let one = serde_json::json!([{"id": "auto"}, {"id": "new"}]);
+        let none = serde_json::json!([]);
+        assert_eq!(no_encoder(&v(&one, None::<&str>)), None);
+        assert!(no_encoder(&v(&none, None)).unwrap().starts_with("Card X has no video encoder"));
+        assert!(no_encoder(&v(&none, Some("0x1"))).unwrap().ends_with("(0x1)"));
     }
     #[test]
     fn levels_follow_the_input_order() {

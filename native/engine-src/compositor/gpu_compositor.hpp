@@ -214,6 +214,40 @@ inline std::string adapter_id(const DXGI_ADAPTER_DESC1& d) {
 // Set by the host before the engine is created; empty = automatic.
 inline std::string& wanted_adapter() { static std::string id; return id; }
 
+// Hardware video encoders Windows lists for one card. By default only those the driver ties to
+// exactly this card. `same_maker` also takes those it only ties to the maker of the card.
+inline std::vector<ComPtr<IMFActivate>> hardware_encoders(const DXGI_ADAPTER_DESC1& card, const GUID& format, bool same_maker = false) {
+#ifdef RCS_ENCODER_TEST
+    if (RCS_ENCODER_TEST(card)) return {}; // acts like a PC without them
+#endif
+    MFT_REGISTER_TYPE_INFO in{ MFMediaType_Video, MFVideoFormat_NV12 }, out{ MFMediaType_Video, format };
+    const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    IMFActivate** all = nullptr;
+    UINT32 count = 0;
+    if (same_maker) hr_check(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &in, &out, &all, &count), "Search for video encoders");
+    else {
+        ComPtr<IMFAttributes> a;
+        hr_check(MFCreateAttributes(&a, 1), "encoder discovery attributes");
+        hr_check(a->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const BYTE*>(&card.AdapterLuid), sizeof(LUID)), "encoder adapter identity");
+        hr_check(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, &in, &out, a.Get(), &all, &count), "Search for video encoders of the card");
+    }
+    std::vector<ComPtr<IMFActivate>> list(count);
+    for (UINT32 i = 0; i < count; ++i) list[i].Attach(all[i]);
+    CoTaskMemFree(all);
+    if (same_maker) {
+        wchar_t maker[16];
+        swprintf_s(maker, L"VEN_%04X", card.VendorId);
+        std::erase_if(list, [&](const auto& e) {
+            wchar_t id[64]{};
+            return FAILED(e->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, id, 64, nullptr)) || _wcsicmp(id, maker);
+        });
+    }
+    return list;
+}
+inline bool can_encode(const DXGI_ADAPTER_DESC1& card) {
+    try { return !hardware_encoders(card, MFVideoFormat_H264).empty(); } catch (const std::exception&) { return false; }
+}
+
 class GpuDevice {
 public:
     std::vector<std::pair<std::string, std::string>> all; // id, name
@@ -240,9 +274,10 @@ public:
             if (std::none_of(all.begin(), all.end(), [&](const auto& a) { return a.first == id; }))
                 all.emplace_back(id, wide_to_utf8(d.Description));
         }
-        // Prefer NVIDIA, otherwise any hardware adapter. One that does not work is passed over.
+        // Prefer NVIDIA, otherwise any hardware adapter. One that does not work is passed over, and
+        // so is one that cannot make video (GT 1030, MX laptops) while another card can.
         std::string why;
-        for (int pass = 0; pass < 2 && !vc; ++pass) {
+        for (int pass = 0; pass < 4 && !vc; ++pass) {
             for (UINT i = 0; !vc; ++i) {
                 ComPtr<IDXGIAdapter1> cand;
                 if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
@@ -251,7 +286,7 @@ public:
                 if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
                 const bool nvidia = d.VendorId == 0x10de;
                 if (!wanted_adapter().empty()) { if (pass || adapter_id(d) != wanted_adapter()) continue; }
-                else if (nvidia != (pass == 0)) continue;
+                else if (nvidia != (pass % 2 == 0) || (pass < 2 && !can_encode(d))) continue;
                 try {
                     open(cand.Get());
                     desc = d;

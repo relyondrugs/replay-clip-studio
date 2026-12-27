@@ -106,6 +106,10 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    /// Other windows have hidden this one for a moment, so the preview rests.
+    pub(crate) fn covered(&self) -> bool {
+        self.hidden.is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+    }
     pub(crate) fn release_keys(&mut self) {
         self.keys = None;
         self.key_ids.clear();
@@ -619,7 +623,7 @@ impl App {
                 false => self.desktop.hidden = None,
             }
         }
-        self.desktop.hidden.is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+        self.desktop.covered()
     }
     pub(crate) fn stop_capture(&mut self) {
         self.games.off_by_hand();
