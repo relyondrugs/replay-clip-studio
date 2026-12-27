@@ -2,6 +2,12 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.4 (December 27, 2026)
+
+- The installer replaces the app you have. It finds an open copy or an older one on your desktop or in Downloads, closes it after asking, and moves it to the Recycle Bin. Before, an old copy that was still running came up instead of the new one and never updated.
+- AMD graphics: replay and recording also work when no monitor is plugged into the AMD card, and a normal message from the AMD driver no longer stops them.
+- AMD graphics: recording again right after stopping no longer fails.
+
 ## 0.4.3 (December 27, 2026)
 
 - The installer shows what the app sends over the internet and how to turn it off. The website has the same page.

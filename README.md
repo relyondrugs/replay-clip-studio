@@ -40,7 +40,7 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 
 ## Beta
 
-It has mostly been tested on one PC with an NVIDIA card. AMD and Intel encoding, cameras and more than one PC still need testing. If something goes wrong, open Settings, General and press Report a problem. It makes a short report to paste into a [new issue](https://github.com/relyondrugs/replay-clip-studio/issues/new). Nothing is sent by itself. Crashes are noted in `%LOCALAPPDATA%\Replay Clip Studio Native\problems.txt`, only on your PC.
+It has mostly been tested on one PC with an NVIDIA card. AMD was tested on the graphics of a Ryzen 7 7800X3D, not yet on a Radeon card. Intel encoding, cameras and more than one PC still need testing. If something goes wrong, open Settings, General and press Report a problem. It makes a short report to paste into a [new issue](https://github.com/relyondrugs/replay-clip-studio/issues/new). Nothing is sent by itself. Crashes are noted in `%LOCALAPPDATA%\Replay Clip Studio Native\problems.txt`, only on your PC.
 
 ## Privacy
 

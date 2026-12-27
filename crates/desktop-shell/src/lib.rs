@@ -26,6 +26,8 @@ use windows::{
     core::{HRESULT, PCWSTR, Ref, Result as W, implement, w},
 };
 
+pub mod setup;
+
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }

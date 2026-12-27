@@ -32,6 +32,7 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "Replay Clip Studio contributors. GPL-3.0-or-later"
 
+Var Found
 !define MUI_ICON "app.ico"
 !define MUI_UNICON "app.ico"
 !define MUI_ABORTWARNING
@@ -39,6 +40,7 @@ VIAddVersionKey "LegalCopyright" "Replay Clip Studio contributors. GPL-3.0-or-la
 !define MUI_LICENSEPAGE_BUTTON "Next"
 !define MUI_LICENSEPAGE_TEXT_BOTTOM "You may use, share and change it under these terms. Press Next to go on."
 !define MUI_COMPONENTSPAGE_NODESC
+!define MUI_COMPONENTSPAGE_TEXT_TOP "$Found"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !define MUI_PAGE_HEADER_TEXT "Privacy"
@@ -55,7 +57,35 @@ VIAddVersionKey "LegalCopyright" "Replay Clip Studio contributors. GPL-3.0-or-la
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Never ends the program: replay may be running. Asks the person to close it.
+Function .onInit
+  StrCpy $Found "Older copies of the app on your desktop or in Downloads go to the Recycle Bin. Clips, scenes and settings stay."
+  IfFileExists "$INSTDIR\${EXE}" 0 done
+  ${GetFileVersion} "$INSTDIR\${EXE}" $0
+  StrCpy $Found "You have version $0. Setup replaces it with ${VERSION}. Older copies on your desktop or in Downloads go to the Recycle Bin. Clips, scenes and settings stay."
+  done:
+FunctionEnd
+
+; Two copies cannot run together, so an old one that is open or lies in Downloads would
+; come up instead of this one. The new program closes and replaces it, after asking.
+!define NEWCOPY "$INSTDIR\Replay Clip Studio.new.exe"
+Function ReplaceOld
+  ExecWait '"${NEWCOPY}" --setup-running' $0
+  ${If} $0 > 0
+    ${If} ${Silent}
+      Delete "${NEWCOPY}"
+      SetErrorLevel 3
+      Abort "${NAME} is running."
+    ${EndIf}
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "${NAME} is open. Setup will close it and put version ${VERSION} in its place. Older copies go to the Recycle Bin.$\r$\n$\r$\nIf you are recording, stop the recording first. Your clips, scenes and settings stay." IDOK go
+    Delete "${NEWCOPY}"
+    Abort "Cancelled. Nothing was changed."
+    go:
+  ${EndIf}
+  DetailPrint "Replacing older copies"
+  ExecWait '"${NEWCOPY}" --setup-replace "$INSTDIR"' $0
+FunctionEnd
+
+; The last check: a file that is still in use is never overwritten.
 !macro WAIT_CLOSED UN
 Function ${UN}WaitClosed
   again:
@@ -79,9 +109,16 @@ FunctionEnd
 
 Section "${NAME}" SecApp
   SectionIn RO
-  Call WaitClosed
   SetOutPath "$INSTDIR"
-  File "..\target\dist\${EXE}"
+  File "/oname=Replay Clip Studio.new.exe" "..\target\dist\${EXE}"
+  Call ReplaceOld
+  Call WaitClosed
+  ClearErrors
+  Delete "$INSTDIR\${EXE}"
+  Rename "${NEWCOPY}" "$INSTDIR\${EXE}"
+  ${If} ${Errors}
+    Abort "The new version could not be put in place. Close ${NAME} and run Setup again."
+  ${EndIf}
   File "..\LICENSE"
   File "..\CHANGELOG.md"
   WriteUninstaller "$INSTDIR\Uninstall.exe"

@@ -914,11 +914,15 @@ impl Worker<'_> {
         }
         self.act(command)
     }
+    /// A new start waits its turn while the last capture is still being closed.
+    fn ending(&self) -> bool {
+        self.ui.stopping() || self.engine.winding_down()
+    }
     fn act(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::Scene(s) if self.ui.stopping() => self.next_scene = Some(s),
             Command::Scene(s) => return self.scene(s),
-            Command::Arm(_) | Command::Record(_) if self.ui.stopping() || !self.known => {
+            Command::Arm(_) | Command::Record(_) if self.ending() || !self.known => {
                 self.later.push(command);
             }
             Command::Audio(a) => return self.routes(a),

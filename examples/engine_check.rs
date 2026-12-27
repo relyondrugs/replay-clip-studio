@@ -86,6 +86,20 @@ fn main() {
         resolution: OutputResolution::P1080,
         bitrate_mbps: 16,
     };
+    // A replay clip, as the shortcut saves it.
+    s.arm(rt::profile(video, target, "").unwrap());
+    let ready = wait(15, || s.status().can_save || s.status().failed.is_some());
+    std::thread::sleep(Duration::from_secs(4));
+    let dispatch = replay_clip_core::replay_dispatch::ReplayDispatch::new(|| {});
+    println!("save asked={:?}", s.save_session(&dispatch).request());
+    let mut saved = None;
+    wait(15, || {
+        saved = saved.take().or(dispatch.drain().pop());
+        saved.is_some()
+    });
+    println!("replay: ready={ready} fps={:.1} saved={saved:?}", s.status().stats.fps);
+    s.stop_replay();
+    wait(10, || !s.status().busy());
     let mut list = vec![("".to_owned(), "Auto".to_owned())];
     list.extend(s.status().encoders);
     for (id, name) in list {

@@ -328,6 +328,9 @@ impl NativeEngine{
   let off=self.command(gate,EngineCommand::Preview{enabled:false,max_w:1280,max_h:720,fps:30});
   stop.and(off)
  }
+ /// Nothing is wanted any more, but the encoder has not said "idle" yet. Some graphics
+ /// drivers (AMD) take a moment to close it.
+ pub fn winding_down(&self)->bool{self.capture_busy&&!self.replay_requested&&!self.record_requested}
  fn observe(&mut self,event:&NativeEvent){
   let NativeEvent::Json(v)=event else{return};
   match v["event"].as_str().unwrap_or(""){

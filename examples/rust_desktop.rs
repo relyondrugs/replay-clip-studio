@@ -1437,8 +1437,33 @@ fn homes() -> (PathBuf, PathBuf) {
     (root, clips)
 }
 
+/// The installer runs the new program for this before it takes the place of the old one.
+fn setup_helper() -> Option<i32> {
+    use desktop_shell::setup::{Scope, open_copies, take_over};
+    let mut args = std::env::args_os().skip(1);
+    let what = args.next()?;
+    let scope = || {
+        if cfg!(feature = "ui-script") {
+            Scope::test(std::env::var_os("REPLAY_SETUP_ONLY").expect("a test folder").into())
+        } else {
+            Scope::person()
+        }
+    };
+    if what == "--setup-running" {
+        return Some(open_copies(&scope()).map_or(0, |n| n.min(100) as i32));
+    }
+    if what == "--setup-replace" {
+        let home = PathBuf::from(args.next()?);
+        return Some(i32::from(take_over(&home, &scope()).is_err()));
+    }
+    None
+}
+
 fn main() -> eframe::Result {
     // The tray copy starts this program again with --window to show the window.
+    if let Some(code) = setup_helper() {
+        std::process::exit(code);
+    }
     let updated = updater::arrive();
     let is_window = std::env::args_os().nth(1).is_some_and(|a| a == "--window");
     if is_window {
@@ -1551,6 +1576,13 @@ fn main() -> eframe::Result {
                         return Ok(());
                     }
                 }
+                // The installer of a later version ends this copy the proper way.
+                let quit = desktop_shell::setup::quit_name(std::process::id());
+                let _ = desktop_shell::SingleInstance::open(&quit).and_then(|q| {
+                    q.watch(|| {
+                        app_desktop::push(app_desktop::Event::Tray(desktop_shell::TrayEvent::Exit))
+                    })
+                });
                 // Another start reaches this copy from here on.
                 let _ = claim.unwrap().watch(|| {
                     app_desktop::push(app_desktop::Event::Tray(desktop_shell::TrayEvent::Open))

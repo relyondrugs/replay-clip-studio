@@ -763,6 +763,7 @@ class VideoEncoder {
     uint32_t W = 0, H = 0, FPS = 60, bitrate_bps = 16000000;
     std::atomic<uint64_t> encoded_count{0};
     std::atomic<uint64_t> dropped_count{0};
+    bool header_known = false;
     std::string selected_name;
     std::string selected_id;
 
@@ -863,9 +864,12 @@ public:
             activation = choice.activate;
             try {
         const HRESULT woke = activation->ActivateObject(IID_PPV_ARGS(&mft));
-        if (woke == HRESULT(0x8876086C)) // AMD, when the card drives no screen
-            throw std::runtime_error("this encoder only starts when a monitor is plugged into its graphics card");
-        hr_check(woke, "Activate encoder");
+        GUID clsid{};
+        // AMD refuses this way (0x8876086C) when the card drives no screen, yet the encoder
+        // itself works. It gets our device below, so it runs on the right card.
+        if (FAILED(woke) && SUCCEEDED(activation->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid)))
+            CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
+        if (!mft) hr_check(FAILED(woke) ? woke : E_FAIL, "Activate encoder");
         ComPtr<IMFAttributes> attrs;
         hr_check(mft->GetAttributes(&attrs), "MFT attrs");
         attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
@@ -944,6 +948,58 @@ public:
     uint64_t encoded() const { return encoded_count.load(); }
     uint64_t dropped() const { return dropped_count.load(); }
 
+    // Some drivers (AMD) announce their exact format with the first picture. That is normal;
+    // the size and the format stay ours.
+    void accept_new_output_type() {
+        for (DWORD i = 0;; ++i) {
+            ComPtr<IMFMediaType> t;
+            hr_check(mft->GetOutputAvailableType(0, i, &t), "encoder output format");
+            GUID sub{};
+            if (FAILED(t->GetGUID(MF_MT_SUBTYPE, &sub)) || sub != format) continue;
+            UINT32 w = 0, h = 0;
+            if (FAILED(MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &w, &h)) || !w) MFSetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, W, H);
+            else if (w != W || h != H) throw std::runtime_error("The encoder changed the picture size.");
+            UINT32 rate = 0;
+            if (FAILED(t->GetUINT32(MF_MT_AVG_BITRATE, &rate)) || !rate) t->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+            hr_check(mft->SetOutputType(0, t.Get(), 0), "new encoder output format");
+            ComPtr<IMFMediaType> now;
+            if (SUCCEEDED(mft->GetOutputCurrentType(0, &now)) && now) out_type = now;
+            return;
+        }
+    }
+
+    // An MP4 needs SPS and PPS up front. A driver that only puts them in the first picture
+    // has them copied from there. True once nothing is left to do.
+    bool keep_header(const uint8_t* p, size_t n) {
+        UINT32 size = 0;
+        if (format != MFVideoFormat_H264 || (SUCCEEDED(out_type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) && size)) return true;
+        std::vector<uint8_t> head;
+        bool sps = false, pps = false;
+        const auto start = [&](size_t i) { return i + 3 < n && !p[i] && !p[i + 1] && p[i + 2] == 1; };
+        for (size_t i = 0; i + 3 < n; ++i) {
+            if (!start(i)) continue;
+            const uint8_t kind = p[i + 3] & 0x1F;
+            if (kind == 5) break; // the picture itself
+            size_t end = i + 3;
+            while (end < n && !start(end)) ++end;
+            if (kind == 7 || kind == 8) {
+                size_t last = end;
+                while (last < n && last > i + 4 && !p[last - 1]) --last; // zeros belong to the next start code
+                head.push_back(0);
+                head.insert(head.end(), p + i, p + last);
+                (kind == 7 ? sps : pps) = true;
+            }
+            i = end - 1;
+        }
+        if (!sps || !pps) return false;
+        ComPtr<IMFMediaType> t; // the old one may be in use for a clip
+        hr_check(MFCreateMediaType(&t), "video header");
+        hr_check(out_type->CopyAllItems(t.Get()), "video header");
+        hr_check(t->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, head.data(), UINT32(head.size())), "video header");
+        out_type = t;
+        return true;
+    }
+
     void drain_events(const std::function<void(VideoPacket&&)>& on_packet) {
         for (int i = 0; i < 32; ++i) {
             ComPtr<IMFMediaEvent> ev;
@@ -974,7 +1030,7 @@ public:
                 HRESULT ho = mft->ProcessOutput(0, 1, &odb, &status);
                 if (odb.pEvents) odb.pEvents->Release();
                 if (ho == MF_E_TRANSFORM_NEED_MORE_INPUT) continue;
-                if (ho == MF_E_TRANSFORM_STREAM_CHANGE) throw std::runtime_error("H.264 encoder format changed unexpectedly; re-arm to continue.");
+                if (ho == MF_E_TRANSFORM_STREAM_CHANGE) { accept_new_output_type(); continue; }
                 hr_check(ho, "H.264 ProcessOutput");
                 ComPtr<IMFSample> s = alloc;
                 if (!s && odb.pSample) s.Attach(odb.pSample);
@@ -1001,6 +1057,7 @@ public:
                             ComPtr<IMFMediaType> refreshed;
                             if (SUCCEEDED(mft->GetOutputCurrentType(0, &refreshed)) && refreshed) out_type = refreshed;
                         }
+                        if (idr && !header_known) header_known = keep_header(p, len);
                         VideoPacket pkt;
                         pkt.qpc_100ns = qpc;
                         pkt.duration_100ns = dur;
