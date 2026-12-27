@@ -86,6 +86,8 @@ pub(crate) struct Desktop {
     /// Start again after closing, to install an update. True goes back to the tray.
     pub(crate) restart: Option<bool>,
     update_said: bool,
+    /// Opening the window looks for an update once, whatever the tray copy did before.
+    update_opened: bool,
     /// The version the update window asks about.
     pub(crate) update_ask: Option<String>,
     /// Update as soon as replay is off; the person said so.
@@ -248,10 +250,17 @@ impl App {
     /// Asks once each time the window opens. In the tray it says so once, and only when
     /// replay keeps the update from installing itself.
     fn mention_update(&mut self, visible: bool) {
+        if visible && !std::mem::replace(&mut self.desktop.update_opened, true)
+            && self.extras.auto_update
+            && !self.active()
+        {
+            updater::check_now(wake);
+        }
+        let fresh = updater::FRESH.swap(false, std::sync::atomic::Ordering::Relaxed);
         if self.desktop.update_said
             || self.studio.recording()
             || !visible && (!self.active() || SHARED.lock().unwrap().window.is_some())
-            || (self.desktop.update_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            || !fresh && (self.desktop.update_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(30))
         {
             return;
         }

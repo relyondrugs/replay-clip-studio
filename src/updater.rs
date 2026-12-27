@@ -59,7 +59,9 @@ pub enum State {
 }
 static STATE: Mutex<State> = Mutex::new(State::Quiet);
 static HOME: OnceLock<PathBuf> = OnceLock::new();
-/// Nothing is downloaded while this is set, so a game keeps its connection.
+/// A check has just ended, so it is worth looking for a waiting update.
+pub static FRESH: AtomicBool = AtomicBool::new(false);
+/// Downloads wait or go slowly while this is set, so a game keeps its connection.
 pub static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn state() -> State {
@@ -134,13 +136,13 @@ fn read_latest(file: &[u8], key: &str) -> io::Result<Latest> {
 }
 
 // -------------------------------------------------------------------- checking
-/// Checks a minute after the start and every four hours. `wanted` reads the setting.
+/// Checks right after the start and every half hour. Looking is one tiny file. `wanted` reads the setting.
 pub fn watch(wanted: impl Fn() -> bool + Send + 'static) {
     if !enabled() {
         return;
     }
     let _ = std::thread::Builder::new().name("studio-updates".into()).spawn(move || {
-        let first = setting("REPLAY_TEST_WAIT", "60").parse().unwrap_or(60);
+        let first = setting("REPLAY_TEST_WAIT", "3").parse().unwrap_or(3);
         std::thread::sleep(Duration::from_secs(first));
         let mut put_off = 0;
         loop {
@@ -152,12 +154,12 @@ pub fn watch(wanted: impl Fn() -> bool + Send + 'static) {
             } else {
                 put_off = 0;
                 match if wanted() { check() } else { Ok(()) } {
-                    Ok(()) => 4 * 3600,
+                    Ok(()) => 1800,
                     // Offline is nothing to report; it only looks again sooner.
-                    Err(e) if e.kind() == io::ErrorKind::NotConnected => 900,
+                    Err(e) if e.kind() == io::ErrorKind::NotConnected => 300,
                     Err(e) => {
                         crate::trouble::note(&format!("Update check: {e}"));
-                        4 * 3600
+                        1800
                     }
                 }
             };
@@ -168,11 +170,22 @@ pub fn watch(wanted: impl Fn() -> bool + Send + 'static) {
 /// Checks now, in the background.
 pub fn check_now(done: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
-        if let Err(e) = check() {
+        if let Err(e) = check()
+            && e.kind() != io::ErrorKind::NotConnected
+        {
             crate::trouble::note(&format!("Update check: {e}"));
         }
+        FRESH.store(true, Relaxed);
         done();
     });
+}
+/// The version that is being downloaded and how much of it is here, in percent. Read from
+/// the files, because the tray copy may be the one that loads it.
+pub fn progress() -> Option<(String, u64)> {
+    let dir = HOME.get()?;
+    let here = fs::metadata(dir.join("ready.part")).ok()?.len();
+    let l = read_latest(&fs::read(dir.join("latest.part")).ok()?, &setting("REPLAY_TEST_KEY", KEY)).ok()?;
+    Some((l.version, (here * 100 / l.size).min(100)))
 }
 fn check() -> io::Result<()> {
     {
@@ -189,6 +202,18 @@ fn check() -> io::Result<()> {
     };
     r
 }
+/// The other copy may be downloading; its result is as good as ours.
+fn patient_lock(dir: &Path) -> io::Result<File> {
+    let until = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        match lock(dir) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
 /// One copy of the app at a time may touch the folder.
 fn lock(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir)?;
@@ -198,11 +223,11 @@ fn lock(dir: &Path) -> io::Result<File> {
         .truncate(false)
         .share_mode(0)
         .open(dir.join("lock"))
-        .map_err(|_| io::Error::other("another check is running"))
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "another check is running"))
 }
 fn fetch() -> io::Result<()> {
     let dir = home()?;
-    let _lock = lock(dir)?;
+    let _lock = patient_lock(dir)?;
     let part = dir.join("latest.part");
     download(&setting("REPLAY_TEST_PAGE", PAGE), &part, 10_000, 30)?;
     let text = fs::read(&part)?;
@@ -232,7 +257,7 @@ fn download(url: &str, to: &Path, most: u64, seconds: u32) -> io::Result<()> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let curl = Path::new(&root).join("System32").join("curl.exe");
     let kinds = if cfg!(feature = "update-test") { "=http,https" } else { "=https" };
-    let rate = if BUSY.load(Relaxed) { "1M" } else { "6M" };
+    let rate = if BUSY.load(Relaxed) { "1M" } else { "0" }; // 0 is as fast as it goes
     let run = |lenient: bool| {
         let mut c = Command::new(&curl);
         c.args(["-q", "-fsSL", "--proto", kinds, "--proto-redir", kinds]);

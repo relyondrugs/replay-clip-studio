@@ -13,7 +13,7 @@ Download one of these:
 - **[Replay Clip Studio Setup.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.Setup.exe)** installs it for you, with a Start menu entry. No administrator rights needed.
 - **[Replay Clip Studio.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.exe)** is the same app as one file, with nothing to install.
 
-From version 0.4.0 the app updates itself. Every few hours it asks GitHub for a new version, checks that it is signed by this project, and installs it when nothing is recording. Turn that off under Settings, General. To update by hand, choose Exit next to the clock, then run the new version. An update only replaces the app: your clips, scenes, sources and settings are never part of it and stay as they are. [What's new](CHANGELOG.md) lists every update.
+From version 0.4.0 the app updates itself. When it starts, and every half hour, it asks GitHub for a new version, checks that it is signed by this project, and installs it when nothing is recording. Turn that off under Settings, General. To update by hand, choose Exit next to the clock, then run the new version. An update only replaces the app: your clips, scenes, sources and settings are never part of it and stay as they are. [What's new](CHANGELOG.md) lists every update.
 
 - Needs 64-bit Windows 10 or 11 and a graphics card that can encode video (NVIDIA, AMD or Intel).
 - The app is not signed yet, so Windows may say it protected your PC. Only continue (More info, then Run anyway) if you downloaded it from this project.

@@ -342,9 +342,17 @@ impl App {
             "auto_update",
         );
         let state = updater::state();
+        let loading = (state == updater::State::Checking).then(updater::progress).flatten();
+        if state == updater::State::Checking {
+            self.settings.looked = None; // the answer shows as soon as it is there
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         let about = match (&self.settings.waiting, &state) {
             (Some(v), _) => format!("Version {v} is ready. The app closes and opens again"),
-            (_, updater::State::Checking) => "Checking".into(),
+            (_, updater::State::Checking) => match &loading {
+                Some((v, done)) => format!("Downloading version {v}, {done}%"),
+                None => "Checking".into(),
+            },
             (_, updater::State::Newest) => "You have the newest version".into(),
             (_, updater::State::Failed(e)) => format!("Could not check: {e}"),
             (_, updater::State::Quiet) => String::new(),

@@ -159,7 +159,7 @@ SHA-256:
     live = urllib.request.urlopen(f"{RAW}/{head}/latest.txt", timeout=30).read()
     if live != text:
         sys.exit("GitHub serves something else than was signed")
-    print(f"Published {version}. Installed copies see it within about four hours.")
+    print(f"Published {version}. Installed copies see it within about half an hour.")
 
 
 if __name__ == "__main__":

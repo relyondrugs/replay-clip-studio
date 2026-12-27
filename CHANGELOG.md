@@ -2,6 +2,12 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.2 (December 27, 2026)
+
+- Updates arrive much faster. The app looks when it starts, when you open its window and every half hour, instead of a minute after the start and every four hours.
+- Downloads run at full speed when replay and recording are off. With replay on they stay slow, so your game keeps its connection.
+- Settings shows how far a download is, instead of only Checking.
+
 ## 0.4.1 (December 27, 2026)
 
 - A window tells you when an update is ready, with Update now and Later.
