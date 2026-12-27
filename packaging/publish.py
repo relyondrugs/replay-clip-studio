@@ -4,11 +4,15 @@
     python packaging/publish.py --new-key  make the signing key, once
     python packaging/publish.py --samples  make the text used by the tests
 
+An update is the program and nothing else. It never carries anyone's scenes, sources or
+settings, and it never changes the ones a person has. publish() refuses to go on when it
+finds something from this PC in the files.
+
 Installed apps only accept updates signed with the private key, which is never in this
 repository: ~/.replay-clip-studio/update-key.pem. Losing it means that existing copies can
 no longer update themselves. Anyone who has it can update every copy, so keep it private.
 """
-import hashlib, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
@@ -58,6 +62,44 @@ def samples():
     (ROOT / "packaging/update-sample.txt").write_bytes(public_hex(key).encode() + b"\n" + text)
 
 
+def personal():
+    """Names from this PC and its own settings, which must never reach anyone else."""
+    names = {str(Path.home())}
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-PnpDevice -PresentOnly -Class Camera,Image,AudioEndpoint,Monitor "
+        "-ErrorAction SilentlyContinue | % FriendlyName"], capture_output=True, encoding="utf-8").stdout
+    names.update(n.strip() for n in out.splitlines() if "(" in n)
+    mine = Path(os.environ["LOCALAPPDATA"]) / "Replay Clip Studio Native" / ".replay-studio-scenes-v1.json"
+    if mine.is_file():
+        for scene in json.loads(mine.read_text(encoding="utf-8"))["scenes"]:
+            for row in scene["sources"]:
+                names.update((row["last"], row["url"]))
+    generic = re.compile(r"(Display|Screen|Generic).{0,14}")
+    return {n for n in names if len(n) > 8 and not generic.fullmatch(n)}
+
+
+def nothing_personal(files, tree):
+    names = personal()
+    for f in files:
+        data = f.read_bytes().lower()
+        for n in names:
+            if n.lower().encode() in data or n.lower().encode("utf-16-le") in data:
+                sys.exit(f"{f.name} contains something from this PC. Not published")
+    allowed = {".git", ".gitattributes", "README.md", "latest.txt",
+               "Replay.Clip.Studio.exe", "Replay.Clip.Studio.Setup.exe"}
+    extra = {p.name for p in tree.iterdir()} - allowed
+    if extra:
+        sys.exit(f"Files that do not belong in a download: {sorted(extra)}")
+
+
+def newer(version, tree):
+    numbers = lambda v: tuple(int(n) for n in v.split("."))
+    live = re.search(r"^version=(.+)$", (tree / "latest.txt").read_text(), re.M)[1]
+    if numbers(version) <= numbers(live):
+        sys.exit(f"{live} is out already; nobody would get {version}")
+
+
 def publish():
     version = re.search(r'^version = "(.+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
     dist = ROOT / "target/dist"
@@ -81,6 +123,8 @@ def publish():
     tree = tmp / "downloads"
     git("worktree", "add", "-q", "--detach", str(tree), "origin/downloads")
     try:
+        newer(version, tree)
+        nothing_personal([exe, setup], tree)
         shutil.copy(exe, tree / "Replay.Clip.Studio.exe")
         shutil.copy(setup, tree / "Replay.Clip.Studio.Setup.exe")
         (tree / "README.md").write_text(f"""# Downloads

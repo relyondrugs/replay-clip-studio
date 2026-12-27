@@ -3,7 +3,11 @@
 //! place of this one only at a start or while the app sits idle in the tray.
 //!
 //! Folder: `latest` (signed text) and `ready.exe` once an update waits, `failed` with a
-//! version that did not start, `started` written by a new version that did.
+//! version that did not start, `started` written by a new version that did, `trial` while
+//! a new version still has to prove itself, `settings` with the settings from before it.
+//!
+//! An update is the program file and nothing else. Scenes, sources and settings belong to
+//! the person: they are never part of an update and never changed by one.
 use std::{
     ffi::{OsString, c_void},
     fs::{self, File, OpenOptions},
@@ -26,6 +30,11 @@ const HEAD: &str = "Replay Clip Studio update 1";
 const MOST: u64 = 400_000_000;
 const HIDDEN: u32 = 0x0800_0000;
 const AFTER: &str = "REPLAY_STUDIO_AFTER";
+/// Everything the person set up. Lies beside the update folder.
+const SETTINGS: [&str; 3] =
+    ["studio-preferences.txt", ".replay-studio-extras-v1.txt", ".replay-studio-scenes-v1.json"];
+/// Starts a new version gets to run properly once before the old one comes back.
+const CHANCES: u32 = 3;
 const UPDATED: &str = "REPLAY_STUDIO_UPDATED";
 
 /// Test builds may pretend to be another version and use another page and key.
@@ -133,14 +142,24 @@ pub fn watch(wanted: impl Fn() -> bool + Send + 'static) {
     let _ = std::thread::Builder::new().name("studio-updates".into()).spawn(move || {
         let first = setting("REPLAY_TEST_WAIT", "60").parse().unwrap_or(60);
         std::thread::sleep(Duration::from_secs(first));
+        let mut put_off = 0;
         loop {
-            let wait = if BUSY.load(Relaxed) {
-                300 // look again after the game
+            // Better after the game. But many leave replay on all day, and they would never
+            // hear of an update: after half an hour it loads anyway, slowly.
+            let wait = if BUSY.load(Relaxed) && put_off < 6 {
+                put_off += 1;
+                if cfg!(feature = "update-test") { 2 } else { 300 }
             } else {
-                if wanted() && let Err(e) = check() {
-                    crate::trouble::note(&format!("Update check: {e}"));
+                put_off = 0;
+                match if wanted() { check() } else { Ok(()) } {
+                    Ok(()) => 4 * 3600,
+                    // Offline is nothing to report; it only looks again sooner.
+                    Err(e) if e.kind() == io::ErrorKind::NotConnected => 900,
+                    Err(e) => {
+                        crate::trouble::note(&format!("Update check: {e}"));
+                        4 * 3600
+                    }
                 }
-                4 * 3600
             };
             std::thread::sleep(Duration::from_secs(wait));
         }
@@ -213,6 +232,7 @@ fn download(url: &str, to: &Path, most: u64, seconds: u32) -> io::Result<()> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let curl = Path::new(&root).join("System32").join("curl.exe");
     let kinds = if cfg!(feature = "update-test") { "=http,https" } else { "=https" };
+    let rate = if BUSY.load(Relaxed) { "1M" } else { "6M" };
     let run = |lenient: bool| {
         let mut c = Command::new(&curl);
         c.args(["-q", "-fsSL", "--proto", kinds, "--proto-redir", kinds]);
@@ -220,7 +240,7 @@ fn download(url: &str, to: &Path, most: u64, seconds: u32) -> io::Result<()> {
             // Some networks block the certificate lists. The signature is what counts.
             c.arg("--ssl-revoke-best-effort");
         }
-        c.args(["--connect-timeout", "20", "--retry", "2", "--limit-rate", "6M"]);
+        c.args(["--connect-timeout", "20", "--retry", "2", "--limit-rate", rate]);
         c.args(["--max-time", &seconds.to_string(), "--max-filesize", &most.to_string()]);
         c.arg("-o").arg(to).arg(url);
         c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -237,7 +257,10 @@ fn download(url: &str, to: &Path, most: u64, seconds: u32) -> io::Result<()> {
     }
     let _ = fs::remove_file(to);
     Err(io::Error::other(match out.status.code() {
-        Some(5..=7 | 28 | 35 | 52 | 56) => "no connection to the download page".into(),
+        Some(5..=7 | 18 | 28 | 35 | 52 | 56) => {
+            let why = "no connection to the download page";
+            return Err(io::Error::new(io::ErrorKind::NotConnected, why));
+        }
         Some(22) => "the download page has no update information".into(),
         _ => String::from_utf8_lossy(&out.stderr).trim().replace("curl: ", ""),
     }))
@@ -284,7 +307,10 @@ pub fn tidy() {
     std::thread::spawn(move || {
         // The old copy waits for this one to start, then ends.
         for _ in 0..30 {
-            let left = [beside(&exe, "old"), beside(&exe, "new")];
+            let mut left = vec![beside(&exe, "new")];
+            if !dir.join("trial").exists() {
+                left.push(beside(&exe, "old"));
+            }
             if left.iter().filter(|p| p.exists() && fs::remove_file(p).is_err()).count() == 0 {
                 break;
             }
@@ -343,6 +369,7 @@ pub fn install(release: impl FnOnce()) -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let r = std::env::current_exe().and_then(|exe| {
         let _lock = lock(dir)?;
+        keep_settings(dir)?;
         put_in_place(dir, &exe, &new)?;
         Ok(exe)
     });
@@ -359,15 +386,150 @@ pub fn install(release: impl FnOnce()) -> bool {
     }
     // Back to the version that worked, and never again to this one.
     crate::trouble::note(&format!("Update {} did not start; went back", new.version));
-    let _ = fs::write(dir.join("failed"), &new.version);
-    let _ = fs::remove_file(dir.join("latest"));
-    let back = settle(|| fs::rename(&exe, beside(&exe, "new")))
-        .and_then(|()| settle(|| fs::rename(beside(&exe, "old"), &exe)));
-    if let Err(e) = back {
+    if let Err(e) = go_back(dir, &exe, &new.version) {
         crate::trouble::note(&format!("The earlier version could not be put back: {e}"));
     }
     let _ = Command::new(&exe).args(args).env(AFTER, std::process::id().to_string()).spawn();
     true
+}
+fn go_back(dir: &Path, exe: &Path, bad: &str) -> io::Result<()> {
+    let (old, aside) = (beside(exe, "old"), beside(exe, "new"));
+    if !old.is_file() {
+        return Err(io::Error::other("it is gone"));
+    }
+    let _ = fs::write(dir.join("failed"), bad);
+    for f in ["latest", "trial"] {
+        let _ = fs::remove_file(dir.join(f));
+    }
+    let _ = fs::remove_file(&aside);
+    settle(|| fs::rename(exe, &aside))?;
+    if let Err(e) = settle(|| fs::rename(&old, exe)) {
+        let _ = settle(|| fs::rename(&aside, exe));
+        return Err(e);
+    }
+    put_settings_back(dir);
+    Ok(())
+}
+
+// ---------------------------------------------------- the person's own settings
+fn copy_settings(from: &Path, to: &Path) -> io::Result<()> {
+    for name in SETTINGS {
+        let (from, to) = (from.join(name), to.join(name));
+        if from.is_file() {
+            fs::copy(from, to)?;
+        } else {
+            let _ = fs::remove_file(to);
+        }
+    }
+    Ok(())
+}
+/// A copy from before the update, in case the new version cannot read or keep them.
+fn keep_settings(dir: &Path) -> io::Result<()> {
+    let to = dir.join("settings");
+    fs::create_dir_all(&to)?;
+    copy_settings(dir.parent().unwrap_or(dir), &to)
+}
+fn put_settings_back(dir: &Path) {
+    let (kept, root, after) = (dir.join("settings"), dir.parent().unwrap_or(dir), dir.join("settings-after"));
+    if !kept.is_dir() {
+        return;
+    }
+    let r = fs::create_dir_all(&after)
+        .and_then(|()| copy_settings(root, &after)) // nothing is thrown away
+        .and_then(|()| copy_settings(&kept, root));
+    if let Err(e) = r {
+        crate::trouble::note(&format!("The settings could not be put back: {e}"));
+    }
+}
+/// Reads one settings file. One that cannot be read is put aside, never overwritten, and
+/// the copy from before the last update is used if that one is good. The text says so.
+pub fn rescue<T>(path: &Path, read: impl Fn(&Path) -> io::Result<T>) -> (Option<T>, Option<String>) {
+    let mut why = String::new();
+    for i in 0..4 {
+        match read(path) {
+            Ok(v) => return (Some(v), None),
+            Err(e) => why = e.to_string(),
+        }
+        if i < 3 {
+            std::thread::sleep(Duration::from_millis(150)); // another program may hold it
+        }
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".unreadable");
+    if let Err(e) = fs::copy(path, aside) {
+        return (None, Some(format!("Settings could not be read: {why}. {e}")));
+    }
+    crate::trouble::note(&format!("Unreadable {}: {why}", path.display()));
+    let kept = HOME.get().zip(path.file_name()).map(|(d, n)| d.join("settings").join(n));
+    if let Some(kept) = kept.filter(|k| k.is_file())
+        && let Ok(v) = read(&kept)
+        && fs::copy(&kept, path).is_ok()
+    {
+        return (Some(v), Some("Some settings were damaged. An earlier copy is back".into()));
+    }
+    let _ = fs::remove_file(path);
+    (None, Some("Some settings were damaged and start fresh. The old file is kept beside them".into()))
+}
+
+// ---------------------------------------------------- a new version on trial
+fn trial(dir: &Path) -> Option<(String, u32)> {
+    let text = fs::read_to_string(dir.join("trial")).ok()?;
+    let (v, n) = text.trim().split_once(' ')?;
+    Some((v.to_owned(), n.parse().ok()?))
+}
+/// Called by the copy that will stay. A new version that keeps ending before it ran
+/// properly once is replaced by the one before it. True means this copy is done.
+pub fn prove(updated: bool, release: impl FnOnce()) -> bool {
+    let (Some(dir), Ok(exe)) = (HOME.get(), std::env::current_exe()) else { return false };
+    let me = version();
+    let starts = match trial(dir) {
+        Some((v, n)) if v == me => n,
+        _ if updated => {
+            if !dir.join("settings").is_dir() {
+                let _ = keep_settings(dir); // updated by a version that did not do this yet
+            }
+            0
+        }
+        _ => {
+            let _ = fs::remove_file(dir.join("trial"));
+            return false;
+        }
+    };
+    if starts >= CHANCES {
+        crate::trouble::note(&format!("Version {me} ended early {starts} times; went back"));
+        match go_back(dir, &exe, &me) {
+            Ok(()) => {
+                release();
+                let args: Vec<_> = std::env::args_os().skip(1).collect();
+                let _ = Command::new(&exe)
+                    .args(args)
+                    .env(AFTER, std::process::id().to_string())
+                    .spawn();
+                return true;
+            }
+            Err(e) => {
+                crate::trouble::note(&format!("The earlier version could not be put back: {e}"));
+                let _ = fs::remove_file(dir.join("trial"));
+                return false;
+            }
+        }
+    }
+    let _ = fs::write(dir.join("trial"), format!("{me} {}", starts + 1));
+    let _ = std::thread::Builder::new().name("studio-trial".into()).spawn(|| {
+        let wait = setting("REPLAY_TEST_TRIAL", "120").parse().unwrap_or(120);
+        std::thread::sleep(Duration::from_secs(wait));
+        settled();
+    });
+    false
+}
+/// This version works: it ran for a while, or was closed in the normal way.
+pub fn settled() {
+    let Some(dir) = HOME.get() else { return };
+    if trial(dir).is_some_and(|(v, _)| v == version()) && fs::remove_file(dir.join("trial")).is_ok()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = fs::remove_file(beside(&exe, "old"));
+    }
 }
 /// A running program can be renamed but not overwritten.
 fn put_in_place(dir: &Path, exe: &Path, new: &Latest) -> io::Result<()> {
@@ -538,6 +700,29 @@ mod tests {
             assert!(read_latest(&good[..n], key).is_err(), "cut at {n}");
         }
         assert_eq!(hex(KEY).unwrap().len(), 64);
+    }
+    #[test]
+    fn settings_come_back_exactly_and_nothing_is_thrown_away() {
+        let root = std::env::temp_dir().join(format!("replay-settings-{}", std::process::id()));
+        let dir = root.join("update");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join(SETTINGS[0]), "theirs").unwrap();
+        fs::write(root.join(SETTINGS[2]), "their scenes").unwrap();
+        keep_settings(&dir).unwrap();
+        for name in SETTINGS {
+            fs::write(root.join(name), "changed").unwrap();
+        }
+        put_settings_back(&dir);
+        assert_eq!(fs::read_to_string(root.join(SETTINGS[0])).unwrap(), "theirs");
+        assert!(!root.join(SETTINGS[1]).exists(), "they had none before");
+        assert_eq!(fs::read_to_string(root.join(SETTINGS[2])).unwrap(), "their scenes");
+        assert_eq!(fs::read_to_string(dir.join("settings-after").join(SETTINGS[2])).unwrap(), "changed");
+        // A damaged file is kept, and the default is used.
+        let p = root.join(SETTINGS[0]);
+        let (v, note) = rescue::<()>(&p, |_| Err(io::Error::other("no")));
+        assert!(v.is_none() && note.is_some() && !p.exists());
+        assert_eq!(fs::read_to_string(root.join("studio-preferences.txt.unreadable")).unwrap(), "theirs");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn versions_compare_as_numbers() {

@@ -129,6 +129,7 @@ Section /o "un.Settings and scenes too" UnData
   Delete "${DATA}\studio-preferences.txt"
   Delete "${DATA}\.replay-studio-extras-v1.txt"
   Delete "${DATA}\.replay-studio-scenes-v1.json"
+  Delete "${DATA}\*.unreadable"
   RMDir /r "${DATA}\.clip-stems"
   RMDir "${DATA}"
 SectionEnd

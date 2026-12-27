@@ -240,32 +240,30 @@ public:
             if (std::none_of(all.begin(), all.end(), [&](const auto& a) { return a.first == id; }))
                 all.emplace_back(id, wide_to_utf8(d.Description));
         }
-        // Prefer NVIDIA hardware adapter, otherwise any hardware adapter supporting D3D11 video
-        ComPtr<IDXGIAdapter1> chosen;
-        for (int pass = 0; pass < 2 && !chosen; ++pass) {
-            for (UINT i = 0;; ++i) {
+        // Prefer NVIDIA, otherwise any hardware adapter. One that does not work is passed over.
+        std::string why;
+        for (int pass = 0; pass < 2 && !vc; ++pass) {
+            for (UINT i = 0; !vc; ++i) {
                 ComPtr<IDXGIAdapter1> cand;
                 if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
                 DXGI_ADAPTER_DESC1 d{};
                 cand->GetDesc1(&d);
                 if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
-                if (!wanted_adapter().empty()) { if (adapter_id(d) != wanted_adapter()) continue; }
-                else if (pass == 0 && d.VendorId != 0x10de) continue;
-                chosen = cand;
-                desc = d;
-                is_nvidia = (d.VendorId == 0x10de);
-                break;
+                const bool nvidia = d.VendorId == 0x10de;
+                if (!wanted_adapter().empty()) { if (pass || adapter_id(d) != wanted_adapter()) continue; }
+                else if (nvidia != (pass == 0)) continue;
+                try {
+                    open(cand.Get());
+                    desc = d;
+                    is_nvidia = nvidia;
+                } catch (const std::exception& e) {
+                    if (why.empty()) why = wide_to_utf8(d.Description) + ": " + e.what();
+                    vc.Reset(); vd.Reset(); ctx.Reset(); dev.Reset(); adapter.Reset();
+                }
             }
         }
-        if (!chosen) throw std::runtime_error(wanted_adapter().empty() ? "No hardware DXGI adapter found"
+        if (!vc) throw std::runtime_error(!why.empty() ? why : wanted_adapter().empty() ? "No hardware DXGI adapter found"
             : "The chosen graphics card was not found. Pick another one in Settings, Recording.");
-        hr_check(chosen.As(&adapter), "Query IDXGIAdapter3");
-
-        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        hr_check(D3D11CreateDevice(
-            chosen.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
-            levels, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx), "D3D11CreateDevice");
 
         ComPtr<ID3D11Multithread> mt;
         if (SUCCEEDED(ctx.As(&mt))) mt->SetMultithreadProtected(TRUE);
@@ -274,6 +272,20 @@ public:
         ComPtr<IDXGIDevice> dxgi;
         if (SUCCEEDED(dev.As(&dxgi))) dxgi->SetGPUThreadPriority(7);
 
+    }
+
+private:
+    void open(IDXGIAdapter1* chosen) {
+        hr_check(chosen->QueryInterface(IID_PPV_ARGS(&adapter)), "Query IDXGIAdapter3");
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        HRESULT hr = E_FAIL;
+        for (UINT flags : { UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT), UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT) }) {
+            dev.Reset(); ctx.Reset();
+            hr = D3D11CreateDevice(chosen, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                levels, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+            if (SUCCEEDED(hr)) break;
+        }
+        hr_check(hr, "D3D11CreateDevice");
         hr_check(dev.As(&vd), "Query ID3D11VideoDevice");
         hr_check(ctx.As(&vc), "Query ID3D11VideoContext1");
     }

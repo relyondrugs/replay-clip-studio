@@ -293,6 +293,9 @@ pub(crate) struct Studio {
     pub(crate) preview: bool,
     /// After a failure the preview waits a moment before it tries again.
     rest: Option<Instant>,
+    fails: usize,
+    /// Why there is no preview, until there is one again.
+    pub(crate) why: Option<String>,
     sent_preview: u32,
     /// Pictures a second in the preview; the same as the recording.
     pub(crate) preview_fps: u32,
@@ -307,6 +310,8 @@ pub(crate) struct Studio {
     pub(crate) canvas: Vec2,
     /// What each source delivers, in pixels, as last reported.
     sizes: HashMap<u64, (u32, u32)>,
+    /// Sources that have no picture at all, with the reason in `problems`.
+    blank: Vec<u64>,
     pub(crate) problems: Vec<(u64, String)>,
     /// Graphics cards, the chosen one, and mouse and frame in captured windows.
     pub(crate) cards: Vec<(String, String)>,
@@ -348,6 +353,8 @@ impl Studio {
             retiring: None,
             preview: true,
             rest: None,
+            fails: 0,
+            why: None,
             sent_preview: 0,
             preview_fps: 60,
             sent_meters: false,
@@ -357,6 +364,7 @@ impl Studio {
             texture: None,
             canvas: vec2(1920.0, 1080.0),
             sizes: HashMap::new(),
+            blank: vec![],
             problems: vec![],
             cards: vec![],
             card: String::new(),
@@ -396,6 +404,22 @@ impl Studio {
     }
     pub(crate) fn replaying(&self) -> bool {
         self.status().is_some_and(|s| s.replay != ReplayPhase::Idle)
+    }
+    /// On or starting, but not on its way off.
+    pub(crate) fn replay_runs(&self) -> bool {
+        self.status()
+            .is_some_and(|s| matches!(s.replay, ReplayPhase::Arming | ReplayPhase::Armed))
+    }
+    /// Why the preview is black, when none of the visible sources has a picture.
+    pub(crate) fn no_picture(&self) -> Option<String> {
+        let mut why = None;
+        for r in self.scene().rows.iter().filter(|r| r.layer.visible && r.source.is_some()) {
+            if !self.blank.contains(&r.key) {
+                return None; // it has a picture, or is only just starting
+            }
+            why = self.problems.iter().find(|(k, _)| *k == r.key).map(|p| p.1.clone());
+        }
+        why
     }
     pub(crate) fn recording(&self) -> bool {
         self.status()
@@ -654,7 +678,8 @@ impl Studio {
                 self.note = Some(format!("Graphics cards not listed: {e}"));
             }
         }
-        if self.rest.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+        let pause = Duration::from_secs([3, 3, 10, 30][self.fails.min(3)]);
+        if self.rest.is_some_and(|t| t.elapsed() > pause) {
             self.rest = None;
         }
         let show = visible && self.preview && self.has_picture() && self.rest.is_none();
@@ -699,6 +724,7 @@ impl Studio {
         }
         if show || status.busy() {
             self.problems.clear();
+            self.blank.clear();
             for r in self.scenes.iter().flat_map(|s| &s.rows) {
                 let id = r.layer_id();
                 if let Some((_, w, h, e)) = status.sources.iter().find(|x| x.0 == id) {
@@ -707,6 +733,9 @@ impl Studio {
                     }
                     if !e.is_empty() {
                         self.problems.push((r.key, e.clone()));
+                        if *w == 0 {
+                            self.blank.push(r.key);
+                        }
                     }
                 }
             }
@@ -730,7 +759,11 @@ impl Studio {
             self.listen = false; // never opened again by itself
             self.shut_down();
             self.rest = Some(Instant::now());
-            notices.push(rt::Notice::Problem(format!("Capture stopped: {why}")));
+            self.fails += 1;
+            let text = format!("Capture stopped: {why}");
+            if self.why.replace(why).as_ref() != self.why.as_ref() || self.fails < 2 {
+                notices.push(rt::Notice::Problem(text));
+            }
         } else if !status.busy() && !show && !probing && !listen {
             // Nothing is using the recorder: give its memory back.
             self.shut_down();
@@ -741,6 +774,7 @@ impl Studio {
         let Some(f) = self.session.as_ref().and_then(Session::take_frame) else {
             return;
         };
+        (self.fails, self.why) = (0, None);
         #[cfg(feature = "ui-script")]
         count_frame();
         self.canvas = vec2(1920.0, 1920.0 * f.height as f32 / f.width.max(1) as f32);
@@ -1689,6 +1723,13 @@ pub(crate) fn parse_color(s: &str) -> [u8; 3] {
             .unwrap_or(255)
     };
     [at(1), at(3), at(5)]
+}
+/// Whether this copy of the app understands a saved scenes file.
+pub(crate) fn readable(p: &Path) -> io::Result<()> {
+    match read(p)? {
+        Some(v) => Studio::new(None).restore(&v).map_err(io::Error::other),
+        None => Ok(()),
+    }
 }
 fn read(p: &Path) -> io::Result<Option<Value>> {
     match std::fs::metadata(p) {

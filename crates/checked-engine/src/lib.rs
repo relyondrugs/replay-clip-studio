@@ -385,6 +385,13 @@ impl NativeEngine{
  pub fn list_audio_devices(&mut self)->R<Value>{self.list(self.api.list_audio)}
  pub fn list_cameras(&mut self)->R<Value>{self.list(self.api.list_cameras)}
  pub fn close(mut self)->R<()>{self.shutdown()}
+ /// For a recorder that no longer answers: tells it to end by itself and lets go without
+ /// waiting. Its memory stays, because its threads may still use it.
+ pub fn abandon(mut self){
+  if self.native.is_null(){return}
+  let _=self.dispatch_checked_value(&serde_json::json!({"cmd":"abandon"}));
+  self.leak_failed_shutdown();
+ }
  fn leak_failed_shutdown(&mut self){
   // Failed foreign teardown may retain pointers. Leak rather than free memory
   // or unload executable code while native workers could still exist.

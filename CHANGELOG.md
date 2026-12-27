@@ -2,6 +2,19 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.1 (December 27, 2026)
+
+- A window tells you when an update is ready, with Update now and Later.
+- An update only replaces the app. Your scenes, sources and settings are never part of it. A copy of them is kept before each update and comes back if a new version has to be undone.
+- A new version that keeps closing early is replaced by the one before it.
+- Updates also arrive when replay is always on. After half an hour they download slowly in the background, and the app asks before it turns replay off.
+- With no connection, the app looks for updates again after 15 minutes instead of 4 hours.
+- Settings that cannot be read are kept next to the new ones and are no longer overwritten.
+- Replay turns off even when a camera or video stops answering, and stays off until you turn it on or start your game again.
+- Cameras show in the preview before you turn on replay.
+- One source that cannot be shown no longer hides the others. The reason stands next to it, and in the preview when there is no picture at all.
+- The preview tries your other graphics card when one does not work.
+
 ## 0.4.0 (December 26, 2026)
 
 - The app updates itself. It looks for a new version every few hours, downloads it while nothing is recording, and installs it when the app starts or sits in the tray with replay off.

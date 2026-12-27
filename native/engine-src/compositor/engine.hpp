@@ -486,9 +486,9 @@ class CompositorEngine {
                 }
             }
 
-            // Single pipeline: WGC window/display live immediately when visible; camera activates when Armed/Recording
+            // Windows, screens and the chosen camera run while previewed, replaying or recording
             const bool allow_wgc = (encoder != nullptr) || pv_on;
-            const bool allow_cam = (encoder != nullptr);
+            const bool allow_cam = allow_wgc;
             sources.sync(vis_ptrs, gpu, allow_wgc, allow_cam);
 
             // Render single unified GPU program canvas (Preview == Recording!)
@@ -730,6 +730,13 @@ public:
             return;
         }
         std::string cmd = j.str("cmd");
+        if (cmd == "abandon") { // the owner no longer waits; end as soon as whatever hangs returns
+            armed.store(false); arm_pending.store(false);
+            want_encoder.store(false);
+            preview_enabled.store(false);
+            quit.store(true);
+            return;
+        }
         if (engine_faulted.load() && cmd != "status" && cmd != "stop") {
             emit(R"({"event":"fatal","message":"The recorder has stopped."})");
             return;

@@ -50,6 +50,12 @@ pub use remote::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Turning replay off is quick. Finishing a long recording on a slow disk is not.
+const OFF_TIMEOUT: Duration = Duration::from_secs(8);
+const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+/// The preview sends pictures all the time, also of a still screen.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(20);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const STATUS_GAP: Duration = Duration::from_secs(1);
@@ -601,6 +607,45 @@ unsafe extern "system" {
     fn CoUninitialize();
 }
 
+fn pairs(v: &serde_json::Value) -> Vec<(String, String)> {
+    let list = v.as_array().into_iter().flatten().take(32);
+    list.filter_map(|o| {
+        let id = o["id"].as_str()?;
+        (id != "auto").then(|| (id.into(), o["name"].as_str().unwrap_or(id).into()))
+    })
+    .collect()
+}
+/// What Windows calls a problem, in words that say what to do.
+fn plain_reason(why: &str) -> String {
+    let code = |list: &[&str]| list.iter().any(|c| why.to_ascii_uppercase().contains(c));
+    let text = if why.starts_with("WIC") {
+        "This picture could not be opened. Choose another file."
+    } else if why.starts_with("Media reader") {
+        "This video could not be opened. Choose another file."
+    } else if !why.starts_with("Camera reader") {
+        why
+    } else if code(&["80070005"]) {
+        "Windows blocks the camera. Allow desktop apps under Windows Settings, Privacy, Camera."
+    } else if code(&["C00D3704", "C00D3E85", "80070020", "800705AA"]) {
+        "Another app is using this camera. Close it there first."
+    } else {
+        "This camera could not be opened. Unplug it, plug it in and choose it again."
+    };
+    text.into()
+}
+fn encoder_names(v: &serde_json::Value) -> Vec<(String, String)> {
+    let mut list = pairs(v);
+    for (id, name) in &mut list {
+        let codec = v.as_array().into_iter().flatten();
+        let codec = codec.filter(|o| o["id"] == id.as_str()).map(|o| &o["codec"]);
+        *name = match codec.last().and_then(|c| c.as_str()) {
+            Some("hevc") => format!("HEVC: {name}"),
+            Some("av1") => format!("AV1: {name}"),
+            _ => format!("H.264: {name}"),
+        };
+    }
+    list
+}
 fn run(
     shared: &Arc<Shared>,
     rx: &Receiver<Command>,
@@ -613,14 +658,6 @@ fn run(
     sweep_web_folders();
     let mut engine = NativeEngine::open_on(card)?;
     let wanted = |kind: &'static str| move |e: &NativeEvent| matches!(e, NativeEvent::Json(v) if v["event"] == kind);
-    let pairs = |v: &serde_json::Value| -> Vec<(String, String)> {
-        let list = v.as_array().into_iter().flatten().take(32);
-        list.filter_map(|o| {
-            let id = o["id"].as_str()?;
-            (id != "auto").then(|| (id.into(), o["name"].as_str().unwrap_or(id).into()))
-        })
-        .collect()
-    };
     if let NativeEvent::Json(v) = engine.wait_event(wanted("ready"), START_TIMEOUT)? {
         shared.state.lock().unwrap().status.cards = pairs(&v["adapters"]);
     }
@@ -629,21 +666,6 @@ fn run(
     });
     let mut ui = NativeUiRuntime::new(folder)?;
     ui.discover(&mut engine)?;
-    let options = engine.wait_event(wanted("encoder_options"), START_TIMEOUT)?;
-    ui.observe(&mut engine, &options)?;
-    if let NativeEvent::Json(v) = &options {
-        let mut list = pairs(&v["options"]);
-        for (id, name) in &mut list {
-            let codec = v["options"].as_array().into_iter().flatten();
-            let codec = codec.filter(|o| o["id"] == id.as_str()).map(|o| &o["codec"]);
-            *name = match codec.last().and_then(|c| c.as_str()) {
-                Some("hevc") => format!("HEVC: {name}"),
-                Some("av1") => format!("AV1: {name}"),
-                _ => format!("H.264: {name}"),
-            };
-        }
-        shared.state.lock().unwrap().status.encoders = list;
-    }
     let mut worker = Worker {
         shared,
         store: store.to_owned(),
@@ -654,6 +676,15 @@ fn run(
         ui,
         engine,
         granted: HashSet::new(),
+        refused: HashMap::new(),
+        scene_id: String::new(),
+        known: false,
+        begun: Instant::now(),
+        later: vec![],
+        next_scene: None,
+        ending: None,
+        picture_at: None,
+        stuck: false,
         audio: vec![],
         missing: vec![],
         has_scene: false,
@@ -679,9 +710,16 @@ fn run(
         engine,
         overlay,
         labelling,
+        stuck,
         ..
     } = worker;
-    let closed = engine.close();
+    // Waiting for a recorder that hangs would hang everything else with it.
+    let closed = if stuck {
+        engine.abandon();
+        Ok(())
+    } else {
+        engine.close()
+    };
     // Whoever waits for the end also gets every finished recording.
     for t in labelling {
         let _ = t.join();
@@ -705,6 +743,19 @@ struct Worker<'a> {
     ui: NativeUiRuntime,
     engine: NativeEngine,
     granted: HashSet<(String, String)>,
+    /// Sources that cannot be shown now and why. The others work without them.
+    refused: HashMap<(String, String), String>,
+    scene_id: String,
+    /// The recorder has said which encoders there are. The preview does not need them.
+    known: bool,
+    begun: Instant,
+    /// Starts asked for before the recorder could take them; done as soon as it can.
+    later: Vec<Command>,
+    next_scene: Option<SceneSpec>,
+    ending: Option<(Instant, Duration)>,
+    /// When the preview last sent a picture.
+    picture_at: Option<Instant>,
+    stuck: bool,
     audio: Vec<(String, AudioFlow, String)>,
     /// Inputs that were not there when asked for. The others work without them.
     missing: Vec<usize>,
@@ -754,18 +805,38 @@ impl Worker<'_> {
             while let Some(event) = self.engine.try_event()? {
                 self.event(&event)?;
             }
+            if !self.ui.stopping() {
+                self.ending = None;
+            } else if self.ending.is_none() {
+                let limit = match self.ui.recording() {
+                    RecordingPhase::Idle => OFF_TIMEOUT,
+                    _ => FINISH_TIMEOUT,
+                };
+                self.ending = Some((Instant::now(), limit));
+            }
+            if self.ending.is_some_and(|(t, limit)| t.elapsed() > limit) {
+                return self.hangs("The recorder did not stop, so it was closed");
+            }
             if let Some(since) = self.quitting {
-                if self.idle() && self.saving.is_none() {
+                if self.idle() && self.saving.is_none() && self.known {
                     return Ok(());
                 }
-                if since.elapsed() > STOP_TIMEOUT {
-                    return Err("Recorder took too long to stop".into());
+                if self.ending.is_none() && since.elapsed() > STOP_TIMEOUT {
+                    return self.hangs("The recorder took too long to finish");
                 }
             } else {
+                self.catch_up();
                 self.sync_preview()?;
             }
             if self.starting.is_some_and(|t| t.elapsed() > START_TIMEOUT) {
-                return Err("Recorder did not start in time".into());
+                return self.hangs("The recorder did not start in time");
+            }
+            if !self.known && self.begun.elapsed() > READY_TIMEOUT {
+                return self.hangs("The graphics driver does not answer");
+            }
+            let still = self.idle() && self.known && self.ui.preview_enabled();
+            if still && self.picture_at.is_some_and(|t| t.elapsed() > PICTURE_TIMEOUT) {
+                return self.hangs("The preview stopped responding");
             }
             // The preview also needs each source's real size.
             let watched = !self.idle() || self.preview.is_some() || self.meters;
@@ -792,10 +863,31 @@ impl Worker<'_> {
             self.publish();
         }
     }
+    fn hangs(&mut self, why: &str) -> Result<(), String> {
+        self.stuck = true;
+        Err(why.into())
+    }
+    /// What was asked for while the recorder was busy ending or still getting ready.
+    fn catch_up(&mut self) {
+        if self.ui.stopping() {
+            return;
+        }
+        let mut todo: Vec<_> = self.next_scene.take().map(Command::Scene).into_iter().collect();
+        if self.known {
+            todo.append(&mut self.later);
+        }
+        for c in todo {
+            if let Err(e) = self.act(c) {
+                self.shared.notice(Notice::Problem(e));
+            }
+        }
+    }
     fn publish(&self) {
         let mut s = self.shared.state.lock().unwrap();
         let (replay, recording) = (self.ui.replay(), self.ui.recording());
-        let changed = s.answered(self.starts)
+        // A start that waits its turn already shows as one.
+        let taken = self.starts - self.later.len() as u64;
+        let changed = s.answered(taken)
             || s.status.replay != replay
             || s.status.recording != recording;
         s.status.replay = replay;
@@ -820,8 +912,15 @@ impl Worker<'_> {
             }
             return Ok(());
         }
+        self.act(command)
+    }
+    fn act(&mut self, command: Command) -> Result<(), String> {
         match command {
+            Command::Scene(s) if self.ui.stopping() => self.next_scene = Some(s),
             Command::Scene(s) => return self.scene(s),
+            Command::Arm(_) | Command::Record(_) if self.ui.stopping() || !self.known => {
+                self.later.push(command);
+            }
             Command::Audio(a) => return self.routes(a),
             Command::Event => (),
             Command::Preview(fps) => self.preview_wanted = fps,
@@ -839,6 +938,9 @@ impl Worker<'_> {
             Command::Record(p) => {
                 self.ui.start_recording(&mut self.engine, p)?;
                 self.starting = Some(Instant::now());
+            }
+            Command::RecordStop if self.later.iter().any(|c| matches!(c, Command::Record(_))) => {
+                self.later.retain(|c| !matches!(c, Command::Record(_)));
             }
             Command::RecordStop => self.ui.stop_recording(&mut self.engine)?,
             Command::Screenshot { name, layer } => {
@@ -866,16 +968,19 @@ impl Worker<'_> {
                 }
             }
             Command::StopReplay => {
+                self.later.retain(|c| !matches!(c, Command::Arm(_)));
                 if self.ui.recording() != RecordingPhase::Starting {
                     self.starting = None;
                 }
                 self.ui.stop_replay(&mut self.engine)?;
             }
             Command::Stop => {
+                self.later.clear();
                 self.starting = None;
                 self.ui.stop(&mut self.engine)?;
             }
             Command::Quit | Command::Leave => {
+                self.later.clear();
                 self.starting = None;
                 self.quitting = Some(Instant::now());
                 self.ui.stop(&mut self.engine)?;
@@ -883,12 +988,8 @@ impl Worker<'_> {
         }
         Ok(())
     }
-    fn scene(&mut self, mut spec: SceneSpec) -> Result<(), String> {
-        for (layer, source) in &spec.layers {
-            let key = (spec.id.clone(), layer.id.clone());
-            if !layer.visible || layer.kind == LayerKind::Text || self.granted.contains(&key) {
-                continue;
-            }
+    /// Asks for one source. The person chose exactly this one in this run.
+    fn permit(&mut self, scene: &str, layer: &Layer, source: &Source) -> Result<(), String> {
             let pick = match source {
                 Source::Text => return Err("Choose a source for this layer first".into()),
                 Source::Window(w) => {
@@ -925,10 +1026,32 @@ impl Worker<'_> {
                     frames: self.frame_root()?,
                 },
             };
-            self.ui
-                .approve_source(&spec.id, &layer.id, layer.kind, pick)?;
-            self.granted.insert(key);
+            self.ui.approve_source(scene, &layer.id, layer.kind, pick)
+    }
+    fn refuse(&mut self, key: (String, String), why: String) {
+        if self.refused.get(&key) != Some(&why) {
+            self.shared.notice(Notice::Problem(why.clone()));
+            self.refused.insert(key, why);
         }
+    }
+    fn scene(&mut self, mut spec: SceneSpec) -> Result<(), String> {
+        // One source that cannot be shown must not take the others with it.
+        let mut good = vec![];
+        for (layer, source) in std::mem::take(&mut spec.layers) {
+            let key = (spec.id.clone(), layer.id.clone());
+            if layer.visible && layer.kind != LayerKind::Text && !self.granted.contains(&key) {
+                if let Err(e) = self.permit(&spec.id, &layer, &source) {
+                    self.refuse(key, e);
+                    continue;
+                }
+                self.refused.remove(&key);
+                self.granted.insert(key);
+            }
+            good.push((layer, source));
+        }
+        spec.layers = good;
+        self.scene_id = spec.id.clone();
+        self.show_refused();
         // The first scene has nothing to fade from; neither does an empty one.
         if !self.has_scene || !spec.layers.iter().any(|(l, _)| l.visible) {
             spec.transition = Transition::Cut;
@@ -972,7 +1095,31 @@ impl Worker<'_> {
             .into_iter()
             .filter_map(|(row, b)| Some((self.ui.source_id(&scene_id, &row)?, b)))
             .collect();
-        self.sync_overlay()
+        if let Err(e) = self.sync_overlay() {
+            let e = format!("Web pages cannot be shown: {e}");
+            let web = |n: &String| self.browsers.iter().any(|b| b.0 == *n);
+            let rows: Vec<_> = self.names.iter().filter(|(n, _)| web(n)).map(|n| n.1.clone()).collect();
+            for row in rows {
+                self.refuse((scene_id.clone(), row), e.clone());
+            }
+            self.show_refused();
+        }
+        Ok(())
+    }
+    fn refused_here(&self) -> impl Iterator<Item = (String, u32, u32, String)> + '_ {
+        let here = self.refused.iter().filter(|((scene, _), _)| *scene == self.scene_id);
+        here.map(|((_, row), why)| (row.clone(), 0, 0, why.clone()))
+    }
+    /// The reason stands next to the source, also while nothing else is running.
+    fn show_refused(&self) {
+        let list: Vec<_> = self.refused_here().collect();
+        if !list.is_empty() {
+            let mut s = self.shared.state.lock().unwrap();
+            s.status.sources.retain(|x| !list.iter().any(|l| l.0 == x.0));
+            s.status.sources.extend(list);
+            drop(s);
+            (self.shared.notify)();
+        }
     }
     fn frame_root(&self) -> Result<PathBuf, String> {
         let p = std::env::temp_dir()
@@ -1116,6 +1263,7 @@ impl Worker<'_> {
     }
     fn event(&mut self, event: &NativeEvent) -> Result<(), String> {
         if let NativeEvent::Preview { seq, .. } = event {
+            self.picture_at = Some(Instant::now());
             match &self.preview {
                 Some(p) => {
                     if let Some(frame) = p.drain_frame(&mut self.engine, event)? {
@@ -1141,8 +1289,18 @@ impl Worker<'_> {
                 return Ok(());
             }
         }
+        #[cfg(feature = "ui-script")]
+        if kind == "idle" && std::env::var_os("REPLAY_STUDIO_HANG").is_some_and(|p| Path::new(&p).exists()) {
+            return Ok(()); // as if a driver never came back
+        }
         self.ui.observe(&mut self.engine, event)?;
         match kind {
+            "encoder_options" => {
+                self.known = true;
+                self.shared.state.lock().unwrap().status.encoders = encoder_names(&v["options"]);
+                (self.shared.notify)();
+            }
+            "lost" => self.granted.clear(), // the recorder forgot them as well
             "armed" | "recording_started" => {
                 #[cfg(feature = "ui-script")]
                 if let (Some(t), Some(p)) = (self.starting, std::env::var_os("REPLAY_STUDIO_START_LOG")) {
@@ -1171,10 +1329,15 @@ impl Worker<'_> {
                     };
                 }
                 let mut sources = read_sources(&v["sources"]);
-                for (id, ..) in &mut sources {
+                for (id, _, _, why) in &mut sources {
+                    *why = plain_reason(why);
                     if let Some((_, ours)) = self.names.iter().find(|(n, _)| n == id) {
                         id.clone_from(ours);
                     }
+                }
+                for r in self.refused_here() {
+                    sources.retain(|s| s.0 != r.0);
+                    sources.push(r);
                 }
                 let mut levels = read_levels(&v["levels"]);
                 if let Some(last) = self.missing.iter().max()
@@ -1237,6 +1400,7 @@ impl Worker<'_> {
                 || !on && self.engine.preview_ticket().is_none()
             {
                 self.preview_fps = self.preview_wanted;
+                self.picture_at = Some(Instant::now());
                 self.ui
                     .set_preview(&mut self.engine, true, 1280, 720, self.preview_fps)?;
             }

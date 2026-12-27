@@ -13,6 +13,8 @@ const FILE: &str = ".replay-games-v1.json";
 const EVERY: Duration = Duration::from_secs(2);
 /// A game that restarts within this time just continues.
 const CLOSED: Duration = Duration::from_secs(60);
+/// Launchers and lobbies come and go faster than this.
+const REOPENED: Duration = Duration::from_secs(30);
 const TRIES: u32 = 5;
 
 #[derive(Default)]
@@ -33,6 +35,12 @@ pub(crate) struct Games {
     was_capturing: bool,
     /// The person, or the switch for their game, wants replay on. Only they end it.
     pub(crate) want: bool,
+    /// The person turned replay off. Nothing turns it on again by itself until their game
+    /// was really closed, however many windows and processes the game goes through.
+    off: bool,
+    off_closed: Option<Instant>,
+    /// Turned on while the last capture was still being finished.
+    after_stop: bool,
     /// Since when it has really been running.
     on_since: Option<Instant>,
     was_on: bool,
@@ -42,7 +50,7 @@ pub(crate) struct Games {
 impl Games {
     pub(crate) fn carry(&self) -> Value {
         json!({"seen": self.seen, "swap": self.swap, "playing": self.playing,
-            "want": self.want, "was_on": self.was_on})
+            "want": self.want, "was_on": self.was_on, "off": self.off})
     }
     pub(crate) fn adopt(&mut self, v: &Value) {
         self.seen = v["seen"].as_u64().map(|n| n as u32);
@@ -50,13 +58,23 @@ impl Games {
         self.playing = v["playing"].as_str().map(str::to_owned);
         self.want = v["want"] == true;
         self.was_on = v["was_on"] == true;
+        self.off = v["off"] == true;
         (self.on_since, self.retry, self.gone) = (None, None, None);
+    }
+    pub(crate) fn start_after_stop(&mut self) {
+        self.after_stop = true;
     }
     pub(crate) fn first_try(&mut self) {
         self.tries = 1;
     }
+    pub(crate) fn off_by_hand(&mut self) {
+        self.wanted(false);
+        self.off = true;
+    }
     pub(crate) fn wanted(&mut self, on: bool) {
         self.want = on;
+        self.off &= !on;
+        (self.after_stop, self.off_closed) = (false, None);
         (self.was_on, self.tries, self.retry, self.on_since) = (false, 0, None, None);
     }
 }
@@ -103,6 +121,14 @@ impl App {
             true => stem(Path::new(p)),
             false => p.clone(),
         })
+    }
+    /// What the switch shows: on until the person turns it off, off right after.
+    pub(crate) fn replay_on(&self) -> bool {
+        self.games.want || self.studio.replay_runs() && !self.games.off
+    }
+    pub(crate) fn replay_off(&mut self) {
+        self.games.off_by_hand();
+        self.studio.stop_replay();
     }
     /// The chosen game is not open yet and replay starts with it.
     pub(crate) fn replay_waiting(&self) -> bool {
@@ -197,7 +223,7 @@ impl App {
         if self.games.seen.replace(w.pid) == Some(w.pid) {
             return;
         }
-        if self.extras.game_auto && !self.studio.replaying() && !self.games.want {
+        if self.extras.game_auto && !self.games.off && !self.studio.replaying() && !self.games.want {
             if self.extras.game_sound
                 && (self.audio_plan.sources().is_empty() || self.studio.sound_absent())
             {
@@ -225,6 +251,7 @@ impl App {
         if let Some(name) = self.preset_name() {
             let list = live_studio::list_windows(self.qa_title.as_deref());
             let found = self.find_preset(&list);
+            self.games.closed(found.is_none());
             let bound = self.studio.game_window().filter(|b| b.2);
             // The connected window is fine while it shows, or while nothing better does.
             let shown = |h: usize| list.iter().any(|w| w.hwnd == h && big(w));
@@ -279,6 +306,12 @@ impl App {
             return;
         }
         g.on_since = None;
+        if std::mem::take(&mut g.after_stop) && g.want {
+            g.first_try();
+            self.start_replay();
+            return;
+        }
+        let g = &mut self.games;
         if !g.want || self.desktop.exiting || self.dispatch.busy() {
             return;
         }
@@ -343,8 +376,16 @@ impl App {
     }
 }
 impl Games {
+    fn closed(&mut self, gone: bool) {
+        if !gone || !self.off {
+            self.off_closed = None;
+        } else if self.off_closed.get_or_insert_with(Instant::now).elapsed() > REOPENED {
+            (self.off, self.off_closed) = (false, None);
+        }
+    }
     /// Looks at the open game once more, after the setting changed.
     pub(crate) fn act_again(&mut self) {
+        self.off = false;
         self.seen = None;
         self.due = None;
         wake();
@@ -397,7 +438,15 @@ mod tests {
         assert_eq!((h.seen, h.swap, &h.playing), (g.seen, true, &g.playing));
         assert!(h.want && h.was_on);
         h.wanted(false); // a stop by hand
-        assert!(!h.want && !h.was_on);
+        assert!(!h.want && !h.was_on && !h.off);
+        h.off_by_hand();
+        let mut other = Games::default();
+        other.adopt(&h.carry());
+        assert!(other.off, "the tray copy knows it was turned off by hand");
+        other.closed(true);
+        assert!(other.off, "a game that only swaps windows");
+        other.wanted(true);
+        assert!(!other.off);
         h.adopt(&json!({}));
         assert!(h.seen.is_none() && !h.want);
     }

@@ -527,12 +527,19 @@ impl App {
             .any(|r| r.source.is_none() && !r.hint.is_empty());
         let ready = self.studio.has_picture();
         if self.studio.texture.is_some() && (!lost || ready) {
+            // Black without a word looks broken: say why there is no picture.
+            if let Some(why) = self.studio.no_picture() {
+                let r = Rect::from_center_size(area.center(), vec2(460.0, 44.0)).intersect(area);
+                ui.painter().rect_filled(r, 8.0, Color32::from_black_alpha(200));
+                line(ui.painter(), r.center(), Align2::CENTER_CENTER, &why, body(15.0), TEXT, r.width() - 24.0);
+            }
             return;
         }
         let place = self.studio.game_name().is_some();
         let hidden = !rows.is_empty() && rows.iter().all(|r| !r.layer.visible);
         let waiting = self.preset_name().filter(|_| !ready && place && !hidden);
         let waiting = waiting.map(|n| format!("Waiting for {n} to open"));
+        let why = self.studio.why.clone();
         let (text, act) = if let Some(w) = &waiting {
             (w.as_str(), "")
         } else if hidden {
@@ -549,7 +556,10 @@ impl App {
             ("Preview is off. Recording still works", "Show preview")
         } else {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
-            ("Starting the preview", "")
+            match &why {
+                Some(w) => (w.as_str(), ""),
+                None => ("Starting the preview", ""),
+            }
         };
         let c = area.center();
         let mut u = child(ui, Rect::from_center_size(c, vec2(460.0, 90.0)), "message");
@@ -2657,7 +2667,7 @@ impl App {
 
     // ----------------------------------------------------------------- replay
     fn replay_dock(&mut self, ui: &mut Ui) {
-        let mut on = self.studio.replaying() || self.games.want;
+        let mut on = self.replay_on();
         head(ui, "Replay buffer", |ui| {
             if switch(ui, &mut on, "Replay buffer").changed() {
                 self.toggle_replay();
@@ -2685,7 +2695,7 @@ impl App {
                 .on_hover_text("Turn replay off to change the length");
         }
         let s = self.studio.status();
-        let on = self.studio.replaying();
+        let on = self.studio.replaying() && self.replay_on();
         let stats = s
             .as_ref()
             .filter(|_| on)
@@ -2702,7 +2712,9 @@ impl App {
         let mut full = bar;
         full.set_width(bar.width() * part);
         ui.painter().rect_filled(full, 2.0, ACCENT);
-        let text = if self.replay_waiting() {
+        let text = if busy && !on {
+            "Turning off".to_owned()
+        } else if self.replay_waiting() {
             match self.preset_name().filter(|_| self.studio.all_closed()) {
                 Some(g) => format!("Starts when {g} opens"),
                 None => "Starting".to_owned(),

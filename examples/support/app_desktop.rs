@@ -86,6 +86,10 @@ pub(crate) struct Desktop {
     /// Start again after closing, to install an update. True goes back to the tray.
     pub(crate) restart: Option<bool>,
     update_said: bool,
+    /// The version the update window asks about.
+    pub(crate) update_ask: Option<String>,
+    /// Update as soon as replay is off; the person said so.
+    update_wait: bool,
     update_looked: Option<Instant>,
     show: bool,
     pub(crate) place: Option<egui::Rect>,
@@ -241,10 +245,12 @@ impl App {
             && !self.games.want;
         quiet && self.extras.auto_update && updater::ready().is_some()
     }
-    /// Says once that an update waits. The window's own copy looks now and then.
-    fn mention_update(&mut self) {
+    /// Asks once each time the window opens. In the tray it says so once, and only when
+    /// replay keeps the update from installing itself.
+    fn mention_update(&mut self, visible: bool) {
         if self.desktop.update_said
-            || self.note.is_some()
+            || self.studio.recording()
+            || !visible && (!self.active() || SHARED.lock().unwrap().window.is_some())
             || (self.desktop.update_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(30))
         {
             return;
@@ -252,7 +258,41 @@ impl App {
         self.desktop.update_looked = Some(Instant::now());
         if let Some(v) = updater::ready() {
             self.desktop.update_said = true;
-            self.note = Some(format!("Version {v} is ready. Update now in Settings, or it installs itself later"));
+            if visible {
+                self.desktop.update_ask = Some(v);
+            } else {
+                let title = format!("Version {v} is ready");
+                self.desktop.tell(&title, "Open Replay Clip Studio to update. Your settings stay as they are.");
+            }
+        }
+    }
+    pub(crate) fn update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(v) = self.desktop.update_ask.take() else { return };
+        // Never on top of something the person is in the middle of.
+        if self.is_covered(ctx) || App::typing(ctx) || self.studio.recording() {
+            self.desktop.update_ask = Some(v);
+            return;
+        }
+        let on = self.active() || self.games.want;
+        let mut hit = None;
+        let close = dialog(ctx, "update", "Update ready", 400.0, |ui| {
+            let mut text = format!("Version {v} is downloaded. The app closes and opens again. Your scenes, sources and settings stay as they are.");
+            if on {
+                text += "\n\nThis turns replay off. Save your clip first if you want to keep the last moments.";
+            }
+            ui.add(egui::Label::new(egui::RichText::new(text).size(14.0).color(MUTED)).wrap());
+            hit = dialog_buttons(ui, &[("Later", false), ("Update now", true)]);
+            hit.is_some()
+        });
+        if hit == Some(1) {
+            if on {
+                self.stop_capture();
+                self.desktop.update_wait = true;
+            } else {
+                self.update_now();
+            }
+        } else if !close {
+            self.desktop.update_ask = Some(v);
         }
     }
     pub(crate) fn update_now(&mut self) {
@@ -336,8 +376,17 @@ impl App {
         if visible && self.desktop.library_stale && listed {
             self.load();
         }
-        if visible && updater::enabled() {
-            self.mention_update();
+        if updater::enabled() {
+            self.mention_update(visible);
+        }
+        if self.desktop.update_wait
+            && !self.active()
+            && !self.studio.stopping()
+            && self.saving.is_none()
+            && !self.dispatch.busy()
+        {
+            self.desktop.update_wait = false;
+            self.update_now();
         }
         self.sync_shortcuts();
         updater::BUSY.store(self.active(), std::sync::atomic::Ordering::Relaxed);
@@ -564,7 +613,7 @@ impl App {
         self.desktop.hidden.is_some_and(|t| t.elapsed() > Duration::from_secs(2))
     }
     pub(crate) fn stop_capture(&mut self) {
-        self.games.wanted(false);
+        self.games.off_by_hand();
         self.studio.stop_capture();
     }
     /// Ends capture and lets go of every source and device.
@@ -587,7 +636,7 @@ impl App {
             return;
         }
         match id {
-            "action:arm" if !self.studio.replaying() => self.arm_studio(),
+            "action:arm" if !self.replay_on() => self.arm_studio(),
             "action:stop" => self.stop_capture(),
             "action:record" => self.toggle_recording(),
             "action:bookmark" => self.bookmark(),
@@ -639,6 +688,10 @@ impl App {
         self.start_replay();
     }
     pub(crate) fn start_replay(&mut self) {
+        if self.studio.stopping() {
+            self.games.start_after_stop(); // as soon as the last capture is finished
+            return;
+        }
         let made = self.profile().and_then(|p| {
             self.studio.arm(
                 p,

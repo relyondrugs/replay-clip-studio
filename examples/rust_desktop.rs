@@ -396,7 +396,6 @@ struct App {
     cards_shown: usize,
     clip_deck: selected_clip_preview::Deck,
     extras: studio_extras::StudioExtras,
-    extras_error: Option<String>,
     binding: Binding,
     video_options: VideoOptions,
     prefs_path: Option<PathBuf>,
@@ -454,9 +453,8 @@ impl App {
         }
     }
     fn toggle_replay(&mut self) {
-        if self.studio.replaying() || self.games.want {
-            self.games.wanted(false);
-            self.studio.stop_replay();
+        if self.replay_on() {
+            self.replay_off();
         } else {
             self.arm_studio();
         }
@@ -743,7 +741,7 @@ impl App {
         drop_menu(&b, |ui| self.game_menu(ui));
 
         let status = self.studio.status();
-        let replaying = self.studio.replaying();
+        let replaying = self.studio.replaying() && self.replay_on();
         let secs = self.video_options.replay_ms / 1000;
         let text = if replaying {
             format!("Replay {secs} s")
@@ -1205,6 +1203,7 @@ impl eframe::App for App {
             });
         self.question(ctx);
         self.confirm_recycle(ctx);
+        self.update_dialog(ctx);
         self.show_toast(ctx);
         #[cfg(feature = "ui-script")]
         ui_script::check_layout(ctx);
@@ -1471,22 +1470,24 @@ fn main() -> eframe::Result {
     } else {
         None
     };
-    let (prefs, prefs_note) = match prefs_path.as_ref().map(|p| Preferences::read(p)) {
-        Some(Ok(p)) => (p, None),
-        Some(Err(e)) => (
-            Preferences::default(),
-            Some(format!("Preferences not loaded: {e}")),
-        ),
-        None => (Preferences::default(), None),
+    // The person's own files. One that cannot be read is put aside, never overwritten.
+    let scenes_path = prefs_path.as_ref().map(|p| p.with_file_name(".replay-studio-scenes-v1.json"));
+    let (prefs, mut prefs_note) = match &prefs_path {
+        Some(p) => updater::rescue(p, Preferences::read),
+        None => (None, None),
     };
-    let (extras, extras_error) = match prefs_path
-        .as_ref()
-        .map(|p| studio_extras::StudioExtras::load(&studio_extras::StudioExtras::sidecar_path(p)))
-    {
-        Some(Ok(ex)) => (ex, None),
-        Some(Err(e)) => (studio_extras::StudioExtras::default(), Some(e.to_string())),
-        None => (studio_extras::StudioExtras::default(), None),
+    let (extras, extras_note) = match &prefs_path {
+        Some(p) => {
+            let p = studio_extras::StudioExtras::sidecar_path(p);
+            updater::rescue(&p, studio_extras::StudioExtras::load)
+        }
+        None => (None, None),
     };
+    let (prefs, extras) = (prefs.unwrap_or_default(), extras.unwrap_or_default());
+    prefs_note = prefs_note.or(extras_note);
+    if let Some(p) = scenes_path.as_ref().filter(|_| !is_window) {
+        prefs_note = prefs_note.or(updater::rescue(p, live_studio::readable).1);
+    }
     let mut prefs = prefs;
     let mut extras = extras;
     if capture_mode {
@@ -1542,6 +1543,9 @@ fn main() -> eframe::Result {
             }
             Ok(i) => {
                 let mut claim = Some(i);
+                if updater::prove(updated, || drop(claim.take())) {
+                    return Ok(());
+                }
                 if updater::ready().is_some() {
                     if updater::install(|| drop(claim.take())) {
                         return Ok(());
@@ -1556,11 +1560,7 @@ fn main() -> eframe::Result {
         }
     }
     replay_clip_core::tools::prepare();
-    let mut studio = live_studio::Studio::new(
-        prefs_path
-            .as_ref()
-            .map(|p| p.with_file_name(".replay-studio-scenes-v1.json")),
-    );
+    let mut studio = live_studio::Studio::new(scenes_path);
     (studio.cursor, studio.border) = (extras.cursor, extras.border);
     studio.use_card(&extras.card);
     let mut app = App {
@@ -1583,7 +1583,6 @@ fn main() -> eframe::Result {
         cards_shown: 0,
         clip_deck: Default::default(),
         extras,
-        extras_error,
         binding: prefs.binding,
         video_options: prefs.video,
         prefs_path,
@@ -1674,6 +1673,7 @@ fn main() -> eframe::Result {
         while app.wait_in_tray() {
             app.run_window();
         }
+        updater::settled(); // closed in the normal way
         if let Some(tray) = app.desktop.restart
             && let Err(e) = updater::relaunch(tray)
         {

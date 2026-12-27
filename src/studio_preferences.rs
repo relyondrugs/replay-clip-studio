@@ -41,7 +41,7 @@ impl Preferences {
                 "key" => 1,
                 "fps" => 2,
                 "replay_ms" => 3,
-                _ => return Err(bad()),
+                _ => continue, // from a newer version; the rest still counts
             };
             if vals[i].is_some() {
                 return Err(bad());
@@ -124,6 +124,8 @@ mod tests {
         assert!(
             Preferences::decode("modifiers=6\nkey=120\nfps=60\nreplay_ms=15000\nkey=121").is_err()
         );
+        let newer = "modifiers=6\nkey=120\nlater=blue\nfps=30\nreplay_ms=15000";
+        assert_eq!(Preferences::decode(newer).unwrap().video.fps, 30);
     }
 
     #[test]

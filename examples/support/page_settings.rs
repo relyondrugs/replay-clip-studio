@@ -124,10 +124,6 @@ impl App {
                 Tab::Preview => self.preview_settings(ui),
                 Tab::Shortcuts => self.shortcuts(ui),
             }
-            if let Some(e) = &self.extras_error {
-                ui.add_space(12.0);
-                note(ui, &format!("Saved settings could not be read: {e}"));
-            }
             ui.add_space(40.0);
         });
     }
@@ -398,7 +394,7 @@ impl App {
             note(ui, "Turn replay and recording off to change quality.");
         }
         heading(ui, "Replay");
-        let mut on = self.studio.replaying() || self.games.want;
+        let mut on = self.replay_on();
         option(
             ui,
             "Replay buffer",
@@ -416,7 +412,7 @@ impl App {
             tracks,
         );
         let about = format!("Uses about {mb} MB of memory at this quality");
-        ui.add_enabled_ui(!on, |ui| {
+        ui.add_enabled_ui(!on && !self.studio.replaying(), |ui| {
             option(ui, "Length", &about, |ui| {
                 changed |= choice(
                     ui,

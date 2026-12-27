@@ -62,6 +62,8 @@ impl NativeUiRuntime {
     pub fn recording(&self)->RecordingPhase{self.recording}
     pub fn can_save(&self)->bool{!self.poisoned&&self.replay==ReplayPhase::Armed&&self.ready&&!self.saving}
     pub fn saving(&self)->bool{self.saving}
+    /// Something was asked to end and the recorder has not confirmed it yet.
+    pub fn stopping(&self)->bool{self.replay==ReplayPhase::Stopping||self.recording==RecordingPhase::Stopping}
     /// The clip writer reported a failure; capture itself is unaffected.
     pub fn save_failed(&mut self){self.saving=false;}
     pub fn preview_enabled(&self)->bool{self.preview}
@@ -126,7 +128,7 @@ impl NativeUiRuntime {
     pub fn set_scene(&mut self,port:&mut impl RecorderPort,mut layout:Scene)->R<()>{
         self.check()?;
         if !valid_key(&layout.id)||layout.id=="native-idle"||layout.layers.len()>16{return Err("Invalid layout".into())}
-        if self.replay==ReplayPhase::Stopping||self.recording==RecordingPhase::Stopping{return Err("Wait for Stop to finish".into())}
+        if self.stopping(){return Err("Wait for Stop to finish".into())}
         let mut seen=HashSet::new();
         let mut active=HashSet::new();
         for layer in &mut layout.layers{
@@ -209,6 +211,7 @@ impl NativeUiRuntime {
     /// loss is different and must use invalidate()/revoke_source().
     pub fn stop(&mut self,port:&mut impl RecorderPort)->R<()>{
         self.ready=false;
+        if self.recording==RecordingPhase::Stopping&&self.replay==ReplayPhase::Idle{return Ok(())}
         if self.replay==ReplayPhase::Idle&&self.recording==RecordingPhase::Idle{return Ok(())}
         // Only replay may be ending; a recording that still runs must end too.
         let runs=matches!(self.recording,RecordingPhase::Starting|RecordingPhase::Recording);
@@ -217,7 +220,10 @@ impl NativeUiRuntime {
         if let Err(e)=port.submit(&mut self.gate,EngineCommand::Stop){
             self.poisoned=true;self.replay=ReplayPhase::Failed;return Err(e)
         }
-        self.replay=ReplayPhase::Stopping;self.recording=RecordingPhase::Stopping;Ok(())
+        // What was off stays off: ending replay must not look like ending a recording.
+        if self.replay!=ReplayPhase::Idle{self.replay=ReplayPhase::Stopping}
+        if self.recording!=RecordingPhase::Idle{self.recording=RecordingPhase::Stopping}
+        Ok(())
     }
     /// Feed only events actually drained from the checked NativeEngine. A
     /// successful ABI command is dispatch, not evidence of a working recorder.

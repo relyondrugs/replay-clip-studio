@@ -272,6 +272,16 @@ public:
     }
 
     const LayerTex* poll_texture(GpuDevice& gpu) override {
+        try { return poll_latest(gpu); }
+        catch (const winrt::hresult_error&) {
+            // One capture that Windows ended must not end the others. It opens again soon.
+            end_session();
+            retry_at = qpc_100ns() + 5000000LL;
+            pause("Windows interrupted this capture. Trying again.");
+            return owned.srv ? &owned : nullptr;
+        }
+    }
+    const LayerTex* poll_latest(GpuDevice& gpu) {
         // A source that pauses keeps its last picture and comes back by itself. Only the
         // exact window or monitor that was chosen is ever opened again.
         const LayerTex* last = owned.srv ? &owned : nullptr;
@@ -538,12 +548,16 @@ public:
 };
 
 // ---------------- 4. Local Media Source (MP4/WebM/MOV via IMFSourceReader!) ----------------
-class MediaReaderSource : public SourceInstance {
+class MediaReaderSource : public SourceInstance, public std::enable_shared_from_this<MediaReaderSource> {
     std::string path;
     std::atomic<bool> loop{true};
     std::atomic<bool> playing{true};
     std::atomic<bool> running{false};
     std::thread worker;
+    std::mutex end_mu;
+    std::condition_variable end_cv;
+    bool ended = false;
+    ComPtr<IMFMediaSource> camera; // guarded by end_mu; shut down to wake a waiting read
     std::mutex frame_mu;
     std::vector<uint8_t> frame_buf;
     uint32_t fw = 0, fh = 0;
@@ -596,6 +610,7 @@ class MediaReaderSource : public SourceInstance {
                 if (!picked || (!exact_link.empty() && link_matches != 1)) throw std::runtime_error("Selected camera not found or its identity changed.");
                 ComPtr<IMFMediaSource> src;
                 hr_check(picked->ActivateObject(IID_PPV_ARGS(&src)), "Activate camera");
+                { std::lock_guard<std::mutex> lk(end_mu); camera = src; }
                 hr_check(MFCreateSourceReaderFromMediaSource(src.Get(), attr.Get(), &reader), "Camera reader");
             } else {
                 hr_check(MFCreateSourceReaderFromURL(utf8_to_wide(path).c_str(), attr.Get(), &reader), "Media reader");
@@ -654,7 +669,10 @@ class MediaReaderSource : public SourceInstance {
                     auto now = std::chrono::steady_clock::now();
                     if (target > now) {
                         auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
-                        if (wait_ms > 0 && wait_ms < 2000) std::this_thread::sleep_for(target - now);
+                        if (wait_ms > 0 && wait_ms < 2000) {
+                            while (running.load() && (now = std::chrono::steady_clock::now()) < target)
+                                std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(target - now, std::chrono::milliseconds(50)));
+                        }
                     }
                 }
                 ComPtr<IMFMediaBuffer> buf;
@@ -690,10 +708,19 @@ public:
         loop.store(l.loop);
         playing.store(l.playing);
         if (!is_camera && path.empty()) throw std::runtime_error("No media file selected.");
-        running.store(true);
-        worker = std::thread([this] { run_loop(); });
     }
-    ~MediaReaderSource() override { stop(); }
+    // The thread keeps this object alive, so it can be left behind if it never returns.
+    void begin() {
+        running.store(true);
+        worker = std::thread([self = shared_from_this()] {
+            self->run_loop();
+            std::lock_guard<std::mutex> lk(self->end_mu);
+            self->camera.Reset();
+            self->ended = true;
+            self->end_cv.notify_all();
+        });
+    }
+    ~MediaReaderSource() override { if (worker.joinable()) worker.detach(); }
     void update_plan(const LayerPlan& l) override {
         loop.store(l.loop);
         playing.store(l.playing);
@@ -708,10 +735,26 @@ public:
         }
         return tex.srv ? &tex : nullptr;
     }
+    // A camera that another program holds, or that was unplugged, can keep a read waiting
+    // forever. Turning replay off must not wait for it.
     void stop() override {
         running.store(false);
-        if (worker.joinable()) worker.join();
         tex = {};
+        if (!worker.joinable()) return;
+        auto over = [this](int ms) {
+            std::unique_lock<std::mutex> lk(end_mu);
+            return end_cv.wait_for(lk, std::chrono::milliseconds(ms), [this] { return ended; });
+        };
+        if (!over(300)) {
+            ComPtr<IMFMediaSource> src;
+            { std::lock_guard<std::mutex> lk(end_mu); src = camera; }
+            HMODULE self = nullptr; // this code stays loaded for the threads left behind
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&wanted_adapter), &self);
+            if (src) std::thread([src] { src->Shutdown(); }).detach();
+            if (!over(1200)) { worker.detach(); return; }
+        }
+        worker.join();
     }
 };
 
@@ -788,7 +831,7 @@ public:
     void set_profile(uint32_t fps, uint32_t ch) { target_fps = fps; canvas_h = ch; }
 
     // Reconcile visible layers: keep existing matching sources alive, stop hidden/removed ones!
-    // allow_camera = false unless explicitly Armed (keeps camera LED off during setup!)
+    // allow_camera = false while nobody previews, replays or records (keeps the camera light off)
     void sync(const std::vector<const LayerPlan*>& visible_layers, GpuDevice& gpu, bool allow_live_capture, bool allow_camera) {
         std::unordered_set<std::string> keep;
         for (const auto* lp : visible_layers) {
@@ -829,7 +872,11 @@ public:
                 if (is_wgc) inst = std::make_shared<WgcSource>(l, target_fps, gpu);
                 else if (l.kind == "image") inst = std::make_shared<ImageSource>(l);
                 else if (l.kind == "text") inst = std::make_shared<TextSource>(l, canvas_h);
-                else if (l.kind == "media" || is_cam) inst = std::make_shared<MediaReaderSource>(l);
+                else if (l.kind == "media" || is_cam) {
+                    auto media = std::make_shared<MediaReaderSource>(l);
+                    media->begin();
+                    inst = std::move(media);
+                }
                 else if (l.kind == "browser") inst = std::make_shared<BrowserFrameSource>(l);
                 if (inst) {
                     {
