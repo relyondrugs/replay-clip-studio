@@ -147,3 +147,10 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8p
   dl { grid-template-columns: 1fr; gap: 30px } .keys { gap: 24px 12px } .keys kbd { font-size: 15px; min-width: 34px; padding: 11px 6px 13px }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } *, *::before, *::after { transition: none !important; animation: none !important } }
+
+/* Privacy and code signing */
+.paper { max-width: 800px; padding: calc(var(--nav) + 56px) var(--edge) 72px; overflow-wrap: anywhere }
+.paper h1 { font-size: clamp(44px, 6vw, 76px); margin-bottom: 30px }
+.paper h2 { font-size: 30px; line-height: 1.1; letter-spacing: -.01em; margin: 42px 0 12px }
+.paper p, .paper li { color: #d6d4d0 }
+.paper ul { padding-left: 22px } .paper li + li { margin-top: 14px }

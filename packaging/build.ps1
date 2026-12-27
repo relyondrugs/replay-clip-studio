@@ -2,10 +2,14 @@
 # and its installer.
 #   .\packaging\build.ps1 -Tools <folder with ffmpeg.exe and ffprobe.exe>
 # -Tools is only needed the first time, or for a new ffmpeg.
-param([string]$Tools)
+#   .\packaging\build.ps1 -InstallerOnly
+# makes the installer again around the program in target\dist, after that was signed.
+param([string]$Tools, [switch]$InstallerOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
+$out = 'target\dist\Replay Clip Studio.exe'
+if (!$InstallerOnly) {
 if ($Tools) { python packaging\bundle.py $Tools; if ($LASTEXITCODE) { throw 'Packing failed' } }
 if (!(Test-Path target\bundle\tools.bin)) { throw 'Run once with -Tools <folder>' }
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
@@ -18,8 +22,8 @@ $ErrorActionPreference = 'Continue' # Cargo reports progress as error output
 if ($LASTEXITCODE) { throw 'Build failed' }
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force target\dist | Out-Null
-$out = 'target\dist\Replay Clip Studio.exe'
 Copy-Item target\package\release\examples\rust_desktop.exe $out -Force
+}
 # The installer, when NSIS is on this PC.
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $setup = 'target\dist\Replay Clip Studio Setup.exe'

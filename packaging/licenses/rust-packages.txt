@@ -3433,10 +3433,6 @@ epaint 0.33.3  (MIT OR Apache-2.0)
 https://github.com/emilk/egui/tree/main/crates/epaint
 
 ======================================================================
-epaint_default_fonts 0.33.3  ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0)
-https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts
-
-======================================================================
 error-code 3.4.0  (BSL-1.0)
 https://github.com/DoumanAsh/error-code
 

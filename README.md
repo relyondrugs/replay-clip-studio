@@ -42,6 +42,17 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 
 It has mostly been tested on one PC with an NVIDIA card. AMD and Intel encoding, cameras and more than one PC still need testing. If something goes wrong, open Settings, General and press Report a problem. It makes a short report to paste into a [new issue](https://github.com/relyondrugs/replay-clip-studio/issues/new). Nothing is sent by itself. Crashes are noted in `%LOCALAPPDATA%\Replay Clip Studio Native\problems.txt`, only on your PC.
 
+## Privacy
+
+No accounts, no ads and no tracking. The app only contacts GitHub, to look for updates, and websites that you add as a source. [PRIVACY.txt](PRIVACY.txt) lists everything and how to turn it off.
+
+## Code signing policy
+
+The app is not signed yet. We are preparing to use free code signing provided by [SignPath.io](https://signpath.io), with a certificate by [SignPath Foundation](https://signpath.org).
+
+- Authors, reviewers and approver: [relyondrugs](https://github.com/relyondrugs)
+- The [full policy](https://replayclipstudio.pages.dev/code-signing.html) and [privacy page](https://replayclipstudio.pages.dev/privacy.html)
+
 ## Remove it
 
 Installed: use Windows Settings, Apps. Your clips are kept.
@@ -58,4 +69,4 @@ Replay Clip Studio is free software under the [GNU General Public License, versi
 
 ## Other people's work inside
 
-The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License) and Rust packages. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.
+The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The clip-saved sound was made for this project with ElevenLabs and is shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.

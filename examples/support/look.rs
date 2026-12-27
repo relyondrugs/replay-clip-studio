@@ -39,8 +39,16 @@ pub(crate) fn num_bold(size: f32) -> FontId {
 }
 
 pub(crate) fn install(ctx: &egui::Context, animations: bool) {
-    let mut f = egui::FontDefinitions::default();
-    let spare = f.families[&FontFamily::Proportional].clone();
+    let mut f = egui::FontDefinitions::empty();
+    // Names in other alphabets use the fonts Windows has. None of them is in the app.
+    let fonts = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    let mut spare = vec![];
+    for name in ["segoeui.ttf", "seguisym.ttf"] {
+        if let Ok(bytes) = std::fs::read(fonts.join(name)) {
+            f.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            spare.push(name.to_owned());
+        }
+    }
     for (name, bytes) in [
         (
             "barlow",
@@ -58,7 +66,6 @@ pub(crate) fn install(ctx: &egui::Context, animations: bool) {
     ] {
         f.font_data
             .insert(name.into(), Arc::new(FontData::from_static(bytes)));
-        // Names in other alphabets fall back to the built-in fonts.
         let list: Vec<String> = std::iter::once(name.to_owned())
             .chain(spare.iter().cloned())
             .collect();
@@ -68,6 +75,8 @@ pub(crate) fn install(ctx: &egui::Context, animations: bool) {
         };
         f.families.insert(family, list);
     }
+    let same = f.families[&FontFamily::Proportional].clone();
+    f.families.insert(FontFamily::Monospace, same);
     ctx.set_fonts(f);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |s| {

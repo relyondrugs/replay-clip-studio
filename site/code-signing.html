@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code signing policy - Replay Clip Studio</title>
+<meta name="description" content="Who builds, reviews and approves Replay Clip Studio, and how it is signed.">
+<meta name="theme-color" content="#0a0a0b">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true"><symbol id="mark" viewBox="0 0 138 160"><path fill="#f4f2ee" d="M0 0h77a56 56 0 0 1 27.500 104.800L138 160H90L58.500 112H42v48H0z"/><path fill="#ff5a26" d="M36 57 87 28v58z"/></symbol></svg>
+<header class="nav">
+  <a class="brand" href="./" aria-label="Replay Clip Studio, home"><svg viewBox="0 0 138 160" aria-hidden="true"><use href="#mark"/></svg><span>Replay Clip Studio</span></a>
+</header>
+<main class="paper">
+<h1>Code signing policy</h1>
+<p>The app is not signed yet. We are preparing to use free code signing provided by <a href="https://signpath.io">SignPath.io</a>, with a certificate by <a href="https://signpath.org">SignPath Foundation</a>. This page will say so when the first signed version is out.</p>
+<h2>How a signed version is made</h2>
+<ul>
+<li>GitHub builds the app and its installer from the <a href="https://github.com/relyondrugs/replay-clip-studio">public source code</a>, with the <a href="https://github.com/relyondrugs/replay-clip-studio/blob/main/.github/workflows/build.yml">build steps anyone can read</a>. Nothing built on a personal PC is signed.</li>
+<li>Only files of this project are signed. FFmpeg, which is packed inside, is the unchanged build from gyan.dev and keeps its own identity.</li>
+<li>Every release has to be approved by hand before it is signed.</li>
+</ul>
+<h2>Who does what</h2>
+<ul>
+<li>Authors and reviewers: <a href="https://github.com/relyondrugs">relyondrugs</a>. Changes from anyone else are reviewed before they are added.</li>
+<li>Approver: <a href="https://github.com/relyondrugs">relyondrugs</a></li>
+</ul>
+<h2>Privacy</h2>
+<p>The app contacts GitHub to look for updates, which you can turn off. The <a href="privacy.html">privacy page</a> lists everything it sends.</p>
+<h2>Report a problem</h2>
+<p>If a signed file does something it should not, <a href="https://github.com/relyondrugs/replay-clip-studio/issues">open an issue on GitHub</a>.</p>
+</main>
+<footer>
+  <p><a href="./">Home</a></p>
+  <p><a href="privacy.html">Privacy</a></p>
+  <p><a href="code-signing.html">Code signing policy</a></p>
+  <p><a href="https://github.com/relyondrugs/replay-clip-studio">Source code</a></p>
+</footer>
+</body>
+</html>

@@ -41,6 +41,12 @@ VIAddVersionKey "LegalCopyright" "Replay Clip Studio contributors. GPL-3.0-or-la
 !define MUI_COMPONENTSPAGE_NODESC
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
+!define MUI_PAGE_HEADER_TEXT "Privacy"
+!define MUI_PAGE_HEADER_SUBTEXT "What the program sends, and how to turn it off."
+!define MUI_LICENSEPAGE_TEXT_TOP "Your clips stay on this PC."
+!define MUI_LICENSEPAGE_BUTTON "Next"
+!define MUI_LICENSEPAGE_TEXT_BOTTOM "Press Next to go on."
+!insertmacro MUI_PAGE_LICENSE "..\PRIVACY.txt"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH

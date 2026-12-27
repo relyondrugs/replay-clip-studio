@@ -136,6 +136,7 @@ pub mod packed {
             ("ffmpeg.txt", include_str!("../packaging/licenses/ffmpeg/README.txt")),
             ("ffmpeg license.txt", include_str!("../packaging/licenses/ffmpeg/LICENSE")),
             ("fonts.txt", include_str!("../packaging/licenses/fonts/OFL.txt")),
+            ("webview2 loader.txt", include_str!("../packaging/licenses/webview2-loader.txt")),
             ("rust packages.txt", include_str!("../packaging/licenses/rust-packages.txt")),
         ] {
             fs::write(dir.join(name), text)?;

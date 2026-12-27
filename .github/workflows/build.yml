@@ -1,0 +1,129 @@
+# Builds the program and its installer from this repository, and nothing else.
+# Every push is built and tested. A release is started by hand under Actions, with "sign":
+# SignPath then signs the program, the installer is made around it, and that is signed too.
+name: Build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['site/**', '**.md']
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign it with SignPath (asks the approver)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # The rustc and FFmpeg that go into the download. The hashes are of the published files.
+  RUST: '1.100.0'
+  FFMPEG: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.7z
+  FFMPEG_SHA256: 1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and NSIS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust was not installed' }
+          rustup default $env:RUST
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { throw 'NSIS was not installed' }
+      - name: Get FFmpeg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = "$env:RUNNER_TEMP\ffmpeg.7z"
+          curl.exe -fsSL --retry 3 -o $file $env:FFMPEG
+          if ($LASTEXITCODE) { throw 'FFmpeg was not downloaded' }
+          if ((Get-FileHash $file).Hash -ne $env:FFMPEG_SHA256) { throw 'This is another FFmpeg' }
+          7z e $file "-o$env:RUNNER_TEMP\tools" ffmpeg.exe ffprobe.exe -r -y | Out-Null
+          if ($LASTEXITCODE) { throw 'FFmpeg was not unpacked' }
+      - name: Build the recorder and the program details
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmd /c native\engine-src\build.bat
+          if ($LASTEXITCODE) { throw 'The recorder was not built' }
+          python native\engine-src\install.py
+          if ($LASTEXITCODE) { throw 'The recorder was not put in place' }
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Select-Object -Last 1
+          Push-Location packaging
+          & $rc -nologo -fo app.res app.rc
+          if ($LASTEXITCODE) { throw 'The program details were not made' }
+          Pop-Location
+      - name: Test
+        run: |
+          cargo test --locked --release --features desktop-ui --lib
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --locked --release --features desktop-ui --example rust_desktop
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Build the program and the installer
+        run: .\packaging\build.ps1 -Tools "$env:RUNNER_TEMP\tools"
+      - name: Keep the unsigned program
+        id: program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-program
+          path: target/dist/Replay Clip Studio.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Sign the program
+        if: inputs.sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: replay-clip-studio
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: program
+          github-artifact-id: ${{ steps.program.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: target/dist
+      - name: Make the installer around the signed program
+        if: inputs.sign
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-AuthenticodeSignature 'target\dist\Replay Clip Studio.exe').Status -ne 'Valid') { throw 'The program is not signed' }
+          .\packaging\build.ps1 -InstallerOnly
+      - name: Keep the installer
+        id: installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-installer
+          path: target/dist/Replay Clip Studio Setup.exe
+          retention-days: 7
+          if-no-files-found: error
+      - name: Sign the installer
+        if: inputs.sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: replay-clip-studio
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: target/dist
+      - name: Keep the signed release
+        if: inputs.sign
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-release
+          path: target/dist/*.exe
+          if-no-files-found: error

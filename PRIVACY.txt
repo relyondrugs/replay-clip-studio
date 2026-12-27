@@ -1,0 +1,18 @@
+Replay Clip Studio has no accounts, no ads and no tracking. The project never receives your clips, sound, settings or any other information about you.
+
+What goes over the internet
+
+- Updates. When it starts, when you open its window and about every half hour, the program asks GitHub whether there is a new version, and downloads it if there is. GitHub sees your internet address, as with any download, and handles it under its own privacy statement: https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement
+  To turn this off: Settings, General, Update automatically.
+
+- Web page sources. If you add a web page to a scene, that page is loaded from the address you typed, with Microsoft Edge WebView2. The website sees your internet address, and WebView2 follows Microsoft's privacy statement: https://privacy.microsoft.com/privacystatement
+  To avoid this: do not add web page sources.
+
+What stays on your PC
+
+- Clips and recordings, in Videos\Replay Clip Studio or the folder you choose.
+- Settings, scenes and a short list of problems, in %LOCALAPPDATA%\Replay Clip Studio Native.
+
+Nothing is captured until you add a source, turn on a preview, replay or recording, or tell the program to turn replay on with your game. "Report a problem" only writes a text for you to read. You decide whether to post it.
+
+The uninstaller can remove the settings too. Your clips are always kept.

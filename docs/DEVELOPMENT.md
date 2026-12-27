@@ -23,6 +23,23 @@ With [NSIS](https://nsis.sourceforge.io) installed it also makes `Replay Clip St
 4. Run `python packaging/publish.py`. It puts the files on the `downloads` branch and signs `latest.txt`, which every installed copy reads. This reaches everyone by itself, so try the build first.
 5. Change the version in `site/index.html` and publish the website.
 
+## Signed releases
+
+`.github/workflows/build.yml` builds everything from this repository on GitHub: the recorder, the program and the installer. FFmpeg is downloaded from its publisher and checked against a fixed hash. Every push is built and tested without signing.
+
+Set up once, after SignPath has accepted the project:
+
+1. In SignPath, make the project `replay-clip-studio` with the signing policy `release-signing`, and two artifact configurations, `program` and `installer`, from `packaging/signpath/`. Link the GitHub repository as its trusted build system.
+2. On GitHub, under Settings, Secrets and variables, Actions, add the secret `SIGNPATH_API_TOKEN` and the variable `SIGNPATH_ORGANIZATION_ID`.
+
+For each release, instead of running `build.ps1` in step 3 above:
+
+1. Under Actions, Build, press Run workflow and tick the sign box. Approve the two requests in SignPath, first the program, then the installer.
+2. Download `signed-release` and put both files in `target\dist`.
+3. Go on with step 4. `publish.py` signs the update information for the signed program, so it must be the last thing that touches the files.
+
+The uninstaller inside the installer is not signed. When the first signed version is out, change the first paragraph of `site/code-signing.html` and the two notes in `README.md`.
+
 ## Automatic updates
 
 `src/updater.rs` downloads with Windows' own curl, checks an ECDSA P-256 signature and SHA-256, swaps the program by renaming, and goes back to the old one if the new one does not start. It never restarts while replay, a recording or a save is on, or while replay waits for a game.
