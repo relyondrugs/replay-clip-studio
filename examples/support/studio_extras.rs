@@ -23,6 +23,8 @@ pub struct StudioExtras {
     pub start_minimized: bool,
     pub close_to_tray: bool,
     pub clip_sound: bool,
+    /// Which one, by its name in `desktop_shell::CLIP_SOUNDS`.
+    pub clip_tone: String,
     pub clip_folder: Option<PathBuf>,
     pub mixer_vertical: bool,
     /// Recorder's own id for the hardware encoder, or empty for automatic.
@@ -101,6 +103,7 @@ impl Default for StudioExtras {
             start_minimized: true,
             close_to_tray: true,
             clip_sound: true,
+            clip_tone: "original".into(),
             clip_folder: None,
             mixer_vertical: true,
             encoder: String::new(),
@@ -281,6 +284,11 @@ impl StudioExtras {
                 out.close_to_tray = v == "1";
             } else if let Some(v) = line.strip_prefix("clip_sound=") {
                 out.clip_sound = v == "1";
+            } else if let Some(v) = line.strip_prefix("clip_tone=") {
+                // A name from a newer version keeps the default.
+                if replay_clip_core::desktop_shell::CLIP_SOUNDS.iter().any(|s| s.0 == v) {
+                    out.clip_tone = v.to_owned();
+                }
             } else if let Some(v) = line.strip_prefix("clip_folder=") {
                 out.clip_folder = Some(PathBuf::from(v)).filter(|p| p.is_absolute());
             } else if let Some(v) = line.strip_prefix("encoder=") {
@@ -381,6 +389,7 @@ impl StudioExtras {
             if self.close_to_tray { 1 } else { 0 }
         )?;
         writeln!(w, "clip_sound={}", if self.clip_sound { 1 } else { 0 })?;
+        writeln!(w, "clip_tone={}", self.clip_tone)?;
         if let Some(p) = self.clip_folder.as_ref().and_then(|p| p.to_str()) {
             writeln!(w, "clip_folder={p}")?;
         }
@@ -486,6 +495,18 @@ mod tests {
                 .is_some()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn clip_sound_is_kept_and_an_unknown_one_plays_the_default() {
+        let old = StudioExtras::from_text(&format!("{MAGIC}clip_sound=0\n")).unwrap();
+        assert_eq!((old.clip_sound, old.clip_tone.as_str()), (false, "original"));
+        for (key, _) in replay_clip_core::desktop_shell::CLIP_SOUNDS {
+            let e = StudioExtras { clip_tone: key.into(), ..Default::default() };
+            let again = StudioExtras::from_text(&e.to_text().unwrap()).unwrap();
+            assert_eq!((again.clip_sound, again.clip_tone.as_str()), (true, key));
+        }
+        let odd = StudioExtras::from_text(&format!("{MAGIC}clip_tone=laser\n")).unwrap();
+        assert_eq!(odd.clip_tone, "original");
     }
     #[test]
     fn new_shortcuts_arrive_once_and_never_take_used_keys() {

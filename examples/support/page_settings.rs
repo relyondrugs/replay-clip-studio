@@ -199,10 +199,29 @@ impl App {
                 self.reveal(&self.folder.clone());
             }
         });
-        option(ui, "Sound when a clip saves", "", |ui| {
-            changed |= switch(ui, &mut self.extras.clip_sound, "Sound when a clip saves").changed();
-            if button(ui, "Test", Look::default()).clicked() {
-                desktop_shell::play_clip_sound();
+        option(ui, "Sound when you clip", "Plays as soon as the clip is saved", |ui| {
+            let all = desktop_shell::CLIP_SOUNDS;
+            let now = (all.iter())
+                .find(|s| self.extras.clip_sound && s.0 == self.extras.clip_tone)
+                .map_or("Off", |s| s.1);
+            let look = Look { after: "down", ..Default::default() };
+            let b = button(ui, now, look);
+            drop_menu(&b, |ui| {
+                if tick(ui, "Off", !self.extras.clip_sound) {
+                    self.extras.clip_sound = false;
+                    changed = true;
+                }
+                for (key, name) in all {
+                    if tick(ui, name, now == name) {
+                        self.extras.clip_sound = true;
+                        self.extras.clip_tone = key.into();
+                        desktop_shell::play_clip_sound(key);
+                        changed = true;
+                    }
+                }
+            });
+            if self.extras.clip_sound && button(ui, "Play", Look::default()).clicked() {
+                desktop_shell::play_clip_sound(&self.extras.clip_tone);
             }
         });
         let used: u64 = self.clips.iter().map(|c| c.bytes).sum();

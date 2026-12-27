@@ -419,7 +419,7 @@ impl App {
     fn saved(&mut self, clip: &std::path::Path) {
         self.desktop.library_stale = true;
         if self.extras.clip_sound && self.desktop.enabled {
-            desktop_shell::play_clip_sound();
+            desktop_shell::play_clip_sound(&self.extras.clip_tone);
         }
         self.keep_to_limit(clip);
     }

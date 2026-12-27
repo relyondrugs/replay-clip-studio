@@ -2,6 +2,10 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.5 (December 27, 2026)
+
+- Choose the sound you hear when you clip: Original, Chime, Shutter, Pop or Thump, or turn it off. It is in Settings, General. Picking one plays it.
+
 ## 0.4.4 (December 27, 2026)
 
 - The installer replaces the app you have. It finds an open copy or an older one on your desktop or in Downloads, closes it after asking, and moves it to the Recycle Bin. Before, an old copy that was still running came up instead of the new one and never updated.

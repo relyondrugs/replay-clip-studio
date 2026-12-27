@@ -34,7 +34,7 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - Scenes and sources: games, windows, screens, cameras, pictures, text and web pages
 - A separate sound track for each device, with meters and levels
 - Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added
-- A clip-saved sound, made with ElevenLabs
+- A sound when you clip: choose from five, or turn it off
 - A library with folders and favorites, and an editor with a trimmer per sound track
 - Runs in the tray with the window fully closed, to use less memory
 
@@ -69,4 +69,4 @@ Replay Clip Studio is free software under the [GNU General Public License, versi
 
 ## Other people's work inside
 
-The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The clip-saved sound was made for this project with ElevenLabs and is shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.
+The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The original clip sound was made for this project with ElevenLabs and the other four with [packaging/make_sounds.py](packaging/make_sounds.py). All are shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.

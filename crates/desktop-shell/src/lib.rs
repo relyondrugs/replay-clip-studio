@@ -36,14 +36,36 @@ fn other<E: std::fmt::Display>(e: E) -> io::Error {
 }
 
 // ---------------------------------------------------------------- clip sound
-pub fn play_clip_sound() {
+/// Every clip sound: the name in the settings file, the name people see, the sound.
+/// The first one is the default.
+pub const CLIP_SOUNDS: [(&str, &str); 5] = [
+    ("original", "Original"),
+    ("chime", "Chime"),
+    ("shutter", "Shutter"),
+    ("pop", "Pop"),
+    ("thump", "Thump"),
+];
+/// An unknown name plays the default.
+pub fn play_clip_sound(key: &str) {
     #[repr(align(4))]
-    struct Wave([u8; include_bytes!("../../../assets/clip-sound.wav").len()]);
-    static SOUND: Wave = Wave(*include_bytes!("../../../assets/clip-sound.wav"));
+    struct Wave<T: ?Sized>(T);
+    macro_rules! wave {
+        ($file:literal) => {{
+            static W: &Wave<[u8]> = &Wave(*include_bytes!($file));
+            &W.0
+        }};
+    }
+    let sound: &'static [u8] = match key {
+        "chime" => wave!("../../../assets/sounds/chime.wav"),
+        "shutter" => wave!("../../../assets/sounds/shutter.wav"),
+        "pop" => wave!("../../../assets/sounds/pop.wav"),
+        "thump" => wave!("../../../assets/sounds/thump.wav"),
+        _ => wave!("../../../assets/clip-sound.wav"),
+    };
     // SAFETY: static memory outlives asynchronous playback.
     unsafe {
         let _ = PlaySoundW(
-            PCWSTR(SOUND.0.as_ptr().cast()),
+            PCWSTR(sound.as_ptr().cast()),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
