@@ -22,6 +22,54 @@ pub fn licenses() -> std::io::Result<std::path::PathBuf> {
     #[cfg(not(feature = "package"))]
     Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/licenses"))
 }
+/// Whether Windows itself is shown in Chinese.
+#[cfg(windows)]
+pub fn chinese_windows() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetUserDefaultUILanguage() -> u16;
+    }
+    GetUserDefaultUILanguage() & 0x3ff == 4
+}
+/// A font of Windows, mapped for as long as the app runs. None if it is missing
+/// or not a font.
+#[cfg(windows)]
+pub fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: *mut c_void,
+            security: *const c_void,
+            protect: u32,
+            high: u32,
+            low: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(map: *mut c_void, access: u32, h: u32, l: u32, n: usize) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len < 12 {
+        return None;
+    }
+    // SAFETY: the file is open; a read-only view keeps itself alive without the
+    // handles, is never unmapped, and a mapped file cannot be cut short.
+    let bytes = unsafe {
+        let map = CreateFileMappingW(file.as_raw_handle(), ptr::null(), 2, 0, 0, ptr::null());
+        if map.is_null() {
+            return None;
+        }
+        let at = MapViewOfFile(map, 4, 0, 0, len);
+        CloseHandle(map);
+        if at.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(at.cast::<u8>(), len)
+    };
+    matches!(&bytes[..4], [0, 1, 0, 0] | b"OTTO" | b"ttcf").then_some(bytes)
+}
 /// Why the tools could not be unpacked, if so. Never waits.
 pub fn problem() -> Option<String> {
     #[cfg(feature = "package")]

@@ -5,7 +5,7 @@ Every update to Replay Clip Studio, newest first.
 ## Next version
 
 - The installer shows what the app sends over the internet and how to turn it off. The website has the same page.
-- Names in other alphabets now use the fonts of Windows.
+- Scenes, sources and clips with Japanese, Chinese, Korean or Thai names show their names instead of empty boxes.
 - Getting ready for signed downloads: GitHub can build the app and the installer from the source code.
 
 ## 0.4.2 (December 27, 2026)

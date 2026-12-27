@@ -41,11 +41,32 @@ pub(crate) fn num_bold(size: f32) -> FontId {
 pub(crate) fn install(ctx: &egui::Context, animations: bool) {
     let mut f = egui::FontDefinitions::empty();
     // Names in other alphabets use the fonts Windows has. None of them is in the app.
-    let fonts = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    // They are mapped, not read: only the letters that are shown take memory.
+    let fonts = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+    )
+    .join("Fonts");
     let mut spare = vec![];
-    for name in ["segoeui.ttf", "seguisym.ttf"] {
-        if let Ok(bytes) = std::fs::read(fonts.join(name)) {
-            f.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+    // Japanese and Chinese share many letters but draw them differently.
+    let (first, second) = if replay_clip_core::tools::chinese_windows() {
+        ("msyh.ttc", "YuGothM.ttc")
+    } else {
+        ("YuGothM.ttc", "msyh.ttc")
+    };
+    for name in [
+        "segoeui.ttf",
+        "seguisym.ttf",
+        first,
+        second,
+        "malgun.ttf",   // Korean
+        "LeelawUI.ttf", // Thai
+    ] {
+        if let Some(bytes) = replay_clip_core::tools::map_font(&fonts.join(name)) {
+            let mut font = FontData::from_static(bytes);
+            if name == "YuGothM.ttc" {
+                font.tweak.y_offset_factor = 0.27; // it sits higher than the others
+            }
+            f.font_data.insert(name.into(), Arc::new(font));
             spare.push(name.to_owned());
         }
     }
