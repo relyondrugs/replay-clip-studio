@@ -217,7 +217,7 @@ impl App {
                 Duration::from_millis(100)
             } else if busy {
                 Duration::from_secs(1)
-            } else if self.games.want {
+            } else if self.games.want || self.games.starting() {
                 Duration::from_secs(1)
             } else if self.games_wanted() && self.extras.game_auto {
                 Duration::from_secs(3)
@@ -363,6 +363,7 @@ impl App {
         }
         self.watch_games();
         self.keep_replay();
+        self.replay_with_pc();
         self.finish_saves();
         loop {
             let Some(e) = next_event() else {

@@ -432,6 +432,12 @@ impl App {
                 }
             },
         );
+        let about = "Like OBS: starts hidden with Windows and turns replay on, also each time you open the app. Uses your last sources and sound, which can include your microphone and camera";
+        if self.flag_row(ui, "Turn on when my PC starts", about, "replay_at_start") && self.extras.replay_at_start {
+            (self.extras.start_with_windows, self.extras.start_minimized) = (true, true);
+            self.apply_startup();
+            self.save_all_preferences();
+        }
         let tracks = self.audio_plan.enabled_selections().len();
         let mb = replay_mb(
             self.extras.bitrate_mbps,
@@ -463,9 +469,9 @@ impl App {
         let mut changed_ready = false;
         option(
             ui,
-            "Be ready when my PC starts",
+            "Wait for my game when my PC starts",
             "Starts hidden next to the clock and waits for your game",
-            |ui| changed_ready = switch(ui, &mut ready, "Be ready when my PC starts").changed(),
+            |ui| changed_ready = switch(ui, &mut ready, "Wait for my game when my PC starts").changed(),
         );
         if changed_ready {
             self.extras.start_with_windows = ready;

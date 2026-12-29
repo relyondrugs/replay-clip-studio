@@ -501,7 +501,7 @@ impl NativeAvRuntime {
                 }
                 let _clear = Clear(s.clone());
                 if let Some(save) = s.save.get() {
-                    save.hotkey()
+                    save.hotkey_now()
                 }
             });
         if let Err(e) = run {

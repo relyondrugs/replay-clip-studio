@@ -54,6 +54,8 @@ struct Watched {
     vk: u32,
     index: usize,
     down: bool,
+    /// Hold to talk also works while sprinting or crouching.
+    hold: bool,
 }
 thread_local! {
     static WATCHED: RefCell<Vec<Watched>> = const { RefCell::new(Vec::new()) };
@@ -74,7 +76,8 @@ unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
                 return; // auto-repeat
             }
             let held = |vk| unsafe { GetAsyncKeyState(vk) } < 0;
-            if press && [0x10, 0x11, 0x12, 0x5b, 0x5c].into_iter().any(held) {
+            let not_with: &[i32] = if k.hold { &[0x12, 0x5b, 0x5c] } else { &[0x10, 0x11, 0x12, 0x5b, 0x5c] };
+            if press && not_with.iter().any(|v| held(*v)) {
                 return; // Ctrl+K is not K
             }
             k.down = press;
@@ -120,6 +123,7 @@ impl HotkeySet {
                                 vk: b.vk,
                                 index,
                                 down: false,
+                                hold: *hold,
                             });
                         }
                     } else {

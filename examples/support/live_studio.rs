@@ -1242,6 +1242,11 @@ impl Studio {
             _ => None,
         }
     }
+    /// A screen in this scene went away, for example because the PC slept.
+    pub(crate) fn screen_lost(&self) -> bool {
+        let gone = |r: &Row| r.source.is_none() && !r.hint.is_empty();
+        self.scene().rows.iter().any(|r| r.layer.visible && r.layer.kind == Kind::Display && gone(r))
+    }
     /// Everything this scene films has closed.
     pub(crate) fn all_closed(&mut self) -> bool {
         let rows = &mut self.scenes[self.current].rows;

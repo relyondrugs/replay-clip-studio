@@ -21,6 +21,8 @@ pub struct StudioExtras {
     pub auto_update: bool,
     pub start_with_windows: bool,
     pub start_minimized: bool,
+    /// Replay turns on by itself when the app starts, with the last sources and sound.
+    pub replay_at_start: bool,
     pub close_to_tray: bool,
     pub clip_sound: bool,
     /// Which one, by its name in `desktop_shell::CLIP_SOUNDS`.
@@ -101,6 +103,7 @@ impl Default for StudioExtras {
             bitrate_mbps: 8,
             start_with_windows: false,
             start_minimized: true,
+            replay_at_start: false,
             close_to_tray: true,
             clip_sound: true,
             clip_tone: "original".into(),
@@ -136,7 +139,8 @@ impl Default for StudioExtras {
     }
 }
 
-const FLAGS: [&str; 17] = [
+const FLAGS: [&str; 18] = [
+    "replay_at_start",
     "auto_update",
     "safe",
     "cursor",
@@ -170,6 +174,7 @@ const NEW_BINDS: &[(u32, &str)] = &[
 impl StudioExtras {
     pub fn flag(&mut self, key: &str) -> Option<&mut bool> {
         Some(match key {
+            "replay_at_start" => &mut self.replay_at_start,
             "auto_update" => &mut self.auto_update,
             "safe" => &mut self.safe,
             "cursor" => &mut self.cursor,
@@ -488,6 +493,7 @@ mod tests {
         assert_eq!((loaded.card.as_str(), loaded.limit_gb), ("1002:164e", 50));
         assert_eq!((&loaded.games, &loaded.preset), (&ex.games, &ex.preset));
         assert!(!loaded.game_auto);
+        assert!(!loaded.replay_at_start);
         assert_eq!(loaded.bind("scene:Gameplay"), "Ctrl+Alt+1");
         assert!(
             loaded

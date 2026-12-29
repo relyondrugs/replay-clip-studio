@@ -1346,7 +1346,10 @@ impl App {
     fn install_save(&mut self, session: CaptureSave) {
         let handler = session.clone();
         self.save_session = Some(session);
-        self.note = match Shortcut::start_with_handler(self.binding, move || handler.hotkey()) {
+        self.shortcut = None; // two at once would switch each other off
+        let others = self.extras.keybinds.iter().filter(|(id, _)| Self::global(id));
+        let others = others.filter_map(|(_, t)| Binding::parse(t).ok()).collect();
+        self.note = match Shortcut::start_with_handler(self.binding, others, move || handler.hotkey()) {
             Ok(h) => {
                 self.shortcut = Some(h);
                 None
@@ -1649,7 +1652,7 @@ fn main() -> eframe::Result {
     if !fixture && !is_window {
         // With automatic replay, last time's sound (perhaps a microphone) comes back
         // only when that was switched on as well.
-        let own_choice = !app.extras.game_auto || app.extras.game_sound;
+        let own_choice = !app.extras.game_auto || app.extras.game_sound || app.extras.replay_at_start;
         if own_choice && !app.studio.last_audio().is_empty() {
             app.use_last_sound();
         }
@@ -1682,6 +1685,10 @@ fn main() -> eframe::Result {
         // This copy never opens a window itself, so no graphics driver or font
         // memory stays behind while a game is running.
         app.start_desktop();
+        // Not after an update that came by itself: replay was off then.
+        if app.extras.replay_at_start && !(updated && start_in_tray) {
+            app.games.start_with_pc();
+        }
         updater::arrived();
         updater::tidy();
         if updater::enabled() {

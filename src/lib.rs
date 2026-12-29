@@ -159,6 +159,8 @@ pub mod replay_export;
 pub mod window_targets;
 
 #[cfg(windows)]
+mod raw_key;
+#[cfg(windows)]
 pub mod shortcut;
 
 #[cfg(windows)]

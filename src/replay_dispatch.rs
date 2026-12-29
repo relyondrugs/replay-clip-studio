@@ -10,7 +10,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+/// Pressing twice this quickly means the same moment.
+const TWICE: Duration = Duration::from_millis(1500);
+/// Replay that has just started or restarted needs a moment.
+const PATIENCE: Duration = Duration::from_secs(5);
+const LONGEST: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct ReplayDispatch(Arc<Inner>);
 struct Inner {
@@ -21,6 +27,9 @@ struct Inner {
 #[derive(Default)]
 struct State {
     external: bool,
+    /// When the shortcut last started a clip, and whether another press waits its turn.
+    pressed: Option<Instant>,
+    waiting: bool,
     notices: VecDeque<Result<SaveReport, String>>,
 }
 #[derive(Debug)]
@@ -177,10 +186,53 @@ impl CaptureSave {
         }
         Ok(())
     }
+    /// The key was pressed. While another clip is still being written, or replay is just
+    /// getting ready, the press is kept and saved as soon as that is possible.
     pub fn hotkey(&self) {
+        if self.press().is_ok() {
+            return;
+        }
+        {
+            let busy = self.dispatch.busy();
+            let mut s = self.dispatch.0.state.lock().unwrap();
+            let twice = busy && s.pressed.is_some_and(|t| t.elapsed() < TWICE);
+            if twice || std::mem::replace(&mut s.waiting, true) {
+                return;
+            }
+        }
+        let me = self.clone();
+        let waiter = std::thread::Builder::new().name("clip-waiting".into()).spawn(move || {
+            let (start, mut idle) = (Instant::now(), Instant::now());
+            let result = loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let Err(e) = me.press() else { break Ok(()) };
+                if me.dispatch.busy() {
+                    idle = Instant::now();
+                }
+                if idle.elapsed() > PATIENCE || start.elapsed() > LONGEST {
+                    break Err(e);
+                }
+            };
+            me.dispatch.0.state.lock().unwrap().waiting = false;
+            if let Err(e) = result {
+                me.dispatch.notify(Err(e));
+            }
+        });
+        if let Err(e) = waiter {
+            self.dispatch.0.state.lock().unwrap().waiting = false;
+            self.dispatch.notify(Err(e.to_string()));
+        }
+    }
+    /// The same without waiting; for a source that ends its own session on failure.
+    pub fn hotkey_now(&self) {
         if let Err(e) = self.request() {
             self.dispatch.notify(Err(e));
         }
+    }
+    fn press(&self) -> Result<(), String> {
+        self.request()?;
+        self.dispatch.0.state.lock().unwrap().pressed = Some(Instant::now());
+        Ok(())
     }
 }
 
@@ -196,6 +248,33 @@ mod tests {
         drop(p);
         assert!(!d.busy());
         assert!(d.reserve_external().is_some());
+    }
+    #[test]
+    fn a_press_during_a_save_is_kept_and_a_double_press_is_one_clip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = ReplayDispatch::new(|| {});
+        let made = Arc::new(AtomicUsize::new(0));
+        let n = made.clone();
+        let s = d.begin_factory(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(SaveReport { path: "fixture.mp4".into(), warnings: vec![] })
+            }))
+        });
+        s.hotkey();
+        s.hotkey(); // twice by accident
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        // Another moment, while a slow clip is still being written.
+        s.hotkey();
+        d.0.state.lock().unwrap().pressed = Instant::now().checked_sub(TWICE);
+        s.hotkey();
+        s.hotkey();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(made.load(Ordering::SeqCst), 3);
+        let all = d.drain();
+        assert!(all.len() == 3 && all.iter().all(|r| r.is_ok()), "{all:?}");
     }
     #[test]
     fn panicking_factory_is_reported_and_next_hotkey_still_saves() {
@@ -225,7 +304,7 @@ mod tests {
                 })
             }))
         });
-        s.hotkey();
+        d.notify(Err(s.request().unwrap_err()));
         let notices = d.drain();
         assert_eq!(notices.len(), 1);
         assert_eq!(

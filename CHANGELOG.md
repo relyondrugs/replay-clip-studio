@@ -2,6 +2,14 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.7 (December 29, 2026)
+
+- Replay can turn on by itself when your PC starts, like in OBS. Switch it on in Settings, Recording, "Turn on when my PC starts". The app starts hidden and connects exactly the screen, window and sound you used last, which can include your microphone and camera. If something is not there yet, it waits for it.
+- The clip shortcut also works while you hold Shift or Ctrl to sprint or crouch. Before, Windows ignored those presses.
+- Pressing the shortcut while the last clip is still being saved, or just after replay started, no longer loses the clip. It is saved right after.
+- A shortcut without Ctrl, Alt or Shift no longer takes that key away from your game or chat. Hold to talk works while you sprint or crouch, too.
+- Replay comes back on when your screen was gone for a while, for example after sleep.
+
 ## 0.4.6 (December 27, 2026)
 
 - Replay and recording no longer stop with "unsupported or undiscovered capture profile". Some graphics cards, such as the GT 1030 and MX cards in laptops, cannot make video. The app now uses another card in the PC that can.

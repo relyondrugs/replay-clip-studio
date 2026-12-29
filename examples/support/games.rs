@@ -16,6 +16,16 @@ const CLOSED: Duration = Duration::from_secs(60);
 /// Launchers and lobbies come and go faster than this.
 const REOPENED: Duration = Duration::from_secs(30);
 const TRIES: u32 = 5;
+/// After Windows starts, screens, drivers and sound programs come up one by one.
+const SOUND_WAIT: Duration = Duration::from_secs(20);
+const START_WAIT: Duration = Duration::from_secs(120);
+
+/// Replay that turns itself on: with the PC, or once a lost screen is back.
+struct Start {
+    since: Instant,
+    next: Instant,
+    told: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct Games {
@@ -46,11 +56,13 @@ pub(crate) struct Games {
     was_on: bool,
     tries: u32,
     retry: Option<Instant>,
+    start: Option<Start>,
 }
 impl Games {
     pub(crate) fn carry(&self) -> Value {
         json!({"seen": self.seen, "swap": self.swap, "playing": self.playing,
-            "want": self.want, "was_on": self.was_on, "off": self.off})
+            "want": self.want, "was_on": self.was_on, "off": self.off,
+            "starting": self.start.is_some()})
     }
     pub(crate) fn adopt(&mut self, v: &Value) {
         self.seen = v["seen"].as_u64().map(|n| n as u32);
@@ -59,6 +71,10 @@ impl Games {
         self.want = v["want"] == true;
         self.was_on = v["was_on"] == true;
         self.off = v["off"] == true;
+        self.start = None;
+        if v["starting"] == true {
+            self.start_with_pc();
+        }
         (self.on_since, self.retry, self.gone) = (None, None, None);
     }
     pub(crate) fn start_after_stop(&mut self) {
@@ -67,7 +83,15 @@ impl Games {
     pub(crate) fn first_try(&mut self) {
         self.tries = 1;
     }
+    pub(crate) fn start_with_pc(&mut self) {
+        let now = Instant::now();
+        self.start = Some(Start { since: now, next: now, told: false });
+    }
+    pub(crate) fn starting(&self) -> bool {
+        self.start.is_some()
+    }
     pub(crate) fn off_by_hand(&mut self) {
+        self.start = None;
         self.wanted(false);
         self.off = true;
     }
@@ -124,7 +148,7 @@ impl App {
     }
     /// What the switch shows: on until the person turns it off, off right after.
     pub(crate) fn replay_on(&self) -> bool {
-        self.games.want || self.studio.replay_runs() && !self.games.off
+        self.games.want || self.games.starting() || self.studio.replay_runs() && !self.games.off
     }
     pub(crate) fn replay_off(&mut self) {
         self.games.off_by_hand();
@@ -132,7 +156,7 @@ impl App {
     }
     /// The chosen game is not open yet and replay starts with it.
     pub(crate) fn replay_waiting(&self) -> bool {
-        self.games.want && !self.studio.replaying()
+        (self.games.want || self.games.starting()) && !self.studio.replaying()
     }
     /// True while it is worth looking for the chosen game.
     pub(crate) fn games_wanted(&self) -> bool {
@@ -279,6 +303,9 @@ impl App {
         }
         self.games.gone = None;
         self.games.wanted(false);
+        if self.extras.preset.is_empty() && self.studio.screen_lost() {
+            self.games.start_with_pc(); // back on with exactly that screen
+        }
         self.note = Some(match self.studio.recording() {
             true => "What you were recording closed. The recording is saved".into(),
             false => "What you were capturing closed. Replay is off".into(),
@@ -319,6 +346,9 @@ impl App {
         // reason is on screen.
         if self.extras.preset.is_empty() && (!self.games.was_on || self.studio.all_closed()) {
             self.games.want = false;
+            if self.games.was_on && self.studio.screen_lost() {
+                self.games.start_with_pc();
+            }
             return;
         }
         if self.studio.all_closed() {
@@ -341,6 +371,62 @@ impl App {
         }
         (g.tries, g.retry) = (g.tries + 1, None);
         self.start_replay();
+    }
+    /// Turns replay on by itself with what was used last. Only exactly the same screens,
+    /// windows and devices are connected again; missing ones are waited for.
+    pub(crate) fn replay_with_pc(&mut self) {
+        let Some(s) = &mut self.games.start else { return };
+        if s.next > Instant::now() || self.desktop.exiting || self.studio.stopping() {
+            return;
+        }
+        let waited = s.since.elapsed();
+        let late = waited > START_WAIT;
+        s.next = Instant::now() + Duration::from_secs(if late { 10 } else { 3 });
+        let on = self.studio.status().is_some_and(|s| s.replay == rt::ReplayPhase::Armed);
+        let note = self.note.take();
+        let none = self.audio_plan.sources().is_empty() && !self.studio.last_audio().is_empty();
+        if none || self.studio.sound_absent() {
+            self.use_last_sound(); // also joins a replay that already runs
+        }
+        let quiet = self.studio.sound_absent();
+        self.note = note;
+        if on {
+            if !quiet || late {
+                self.games.start = None;
+            }
+            return;
+        }
+        if self.studio.replaying() {
+            return;
+        }
+        let game = self.preset_name().is_some();
+        if self.studio.all_closed() && !self.studio.films_nothing() {
+            self.studio.reconnect(self.qa_title.as_deref());
+            self.studio.note = None;
+        }
+        let missing = !game && self.studio.all_closed();
+        if late && !self.games.start.as_ref().is_some_and(|s| s.told) {
+            let why = match missing {
+                true => "The screen or window you used last is not there".to_owned(),
+                false => self.note.clone().unwrap_or("Open the app to see why".into()),
+            };
+            trouble::note(&format!("Replay did not start by itself: {why}"));
+            self.desktop.tell("Replay is not on", &why);
+            if let Some(s) = &mut self.games.start {
+                s.told = true;
+            }
+            if !missing {
+                self.games.start = None;
+                return;
+            }
+        }
+        if missing || quiet && waited < SOUND_WAIT {
+            return;
+        }
+        self.arm_studio();
+        if game && self.studio.all_closed() {
+            self.games.start = None; // starts with the game
+        }
     }
     fn note_playing(&mut self, capturing: bool) {
         if !capturing {
