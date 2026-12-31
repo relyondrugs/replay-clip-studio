@@ -448,9 +448,7 @@ impl App {
             self.note = Some("Replay is off. Turn it on first.".into());
             return;
         };
-        if let Err(e) = session.request() {
-            self.note = Some(format!("Clip not saved: {e}"));
-        }
+        session.hotkey(); // waits its turn behind a clip that is still being saved
     }
     fn toggle_replay(&mut self) {
         if self.replay_on() {
@@ -1735,7 +1733,8 @@ fn main() -> eframe::Result {
     }
     let home = std::rc::Rc::new(std::cell::RefCell::new(None));
     let back = home.clone();
-    eframe::run_native(
+    let opened = Instant::now();
+    let ended = eframe::run_native(
         "Replay Clip Studio",
         eframe::NativeOptions {
             viewport,
@@ -1748,11 +1747,28 @@ fn main() -> eframe::Result {
                 home: back,
             }))
         }),
-    )?;
-    if let Some(mut app) = home.borrow_mut().take() {
-        app.hand_back();
+    );
+    #[cfg(feature = "ui-script")]
+    let ended = match std::env::var_os("REPLAY_STUDIO_WINDOW_FAILS") {
+        Some(_) => Err(eframe::Error::AppCreation("test".into())),
+        None => ended,
+    };
+    let app = home.borrow_mut().take();
+    if let Err(e) = &ended {
+        trouble::note(&format!("The window ended after a graphics problem: {e}"));
     }
-    Ok(())
+    if let Some(mut app) = app {
+        if ended.is_err() {
+            // Replay goes on in the tray copy, which opens a new window, but not over and over.
+            let long = Duration::from_secs(if cfg!(feature = "ui-script") { 5 } else { 60 });
+            app.desktop.to_tray = true;
+            app.desktop.set_show(opened.elapsed() > long);
+            app.note = Some("The window had a graphics problem and was opened again".into());
+        }
+        app.hand_back();
+        return Ok(());
+    }
+    Ok(ended?)
 }
 
 #[cfg(test)]

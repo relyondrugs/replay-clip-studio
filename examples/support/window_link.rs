@@ -486,7 +486,10 @@ impl App {
                     return;
                 }
                 // It crashed or was ended. Capture never noticed.
-                trouble::note("The window ended by itself");
+                let code = host.child.try_wait().ok().flatten().and_then(|s| s.code());
+                let code = code.map_or(String::new(), |c| format!(" (code {c:#x})"));
+                trouble::note(&format!("The window ended by itself{code}"));
+                self.desktop.tell("The window closed by itself", "Replay keeps running. Click the icon to open it again");
                 closing = Some(json!({"state": state.take()}));
             }
         }

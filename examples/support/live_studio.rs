@@ -511,7 +511,10 @@ impl Studio {
             any |= r.ready() && r.layer.visible;
         }
         if !any && !self.capturing() {
-            return Err(io::Error::other("Add a source to this scene first"));
+            return Err(io::Error::other(match self.unconnected() {
+                true => "What this scene shows is not open or not connected",
+                false => "Add a source to this scene first",
+            }));
         }
         let inputs = self.inputs(plan);
         if !self.capturing() {

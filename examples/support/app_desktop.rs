@@ -248,7 +248,8 @@ impl App {
             && !self.dispatch.busy()
             && self.saving.is_none()
             && self.desktop.moving == 0
-            && !self.games.want;
+            && !self.games.want
+            && !self.games.starting(); // an update would forget that replay is wanted
         quiet && self.extras.auto_update && updater::ready().is_some()
     }
     /// Asks once each time the window opens. In the tray it says so once, and only when
@@ -698,8 +699,16 @@ impl App {
                 return;
             }
         }
+        self.connect_saved();
         self.games.first_try();
         self.start_replay();
+    }
+    /// Turning capture on by hand also connects what this scene had last time, but only
+    /// exactly the same screen, window or camera.
+    fn connect_saved(&mut self) {
+        if self.extras.preset.is_empty() && self.studio.all_closed() && !self.studio.films_nothing() {
+            self.studio.reconnect(self.qa_title.as_deref());
+        }
     }
     pub(crate) fn start_replay(&mut self) {
         if self.studio.stopping() {
@@ -731,6 +740,7 @@ impl App {
             self.studio.stop_recording();
             return;
         }
+        self.connect_saved();
         let made = self.profile().and_then(|p| {
             self.studio
                 .record(p, &self.audio_plan, &self.folder, &self.provenance_store)

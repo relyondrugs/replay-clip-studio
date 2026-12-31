@@ -2,6 +2,13 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.4.8 (December 31, 2026)
+
+- Turning on replay or recording connects the screen, window or camera your scene used last time. Before, it said "Add a source to this scene first" although the source was there.
+- If the window closes because of a graphics problem, it opens again and replay keeps running. If it closes for another reason, the app tells you and notes why.
+- The Save clip button and the tray menu also wait for the last clip to finish instead of losing the new one.
+- An update no longer installs itself while replay is waiting for your screen, which left replay off.
+
 ## 0.4.7 (December 29, 2026)
 
 - Replay can turn on by itself when your PC starts, like in OBS. Switch it on in Settings, Recording, "Turn on when my PC starts". The app starts hidden and connects exactly the screen, window and sound you used last, which can include your microphone and camera. If something is not there yet, it waits for it.
