@@ -13,6 +13,15 @@ const MAGIC: &str = "Replay Clip Studio extras 1\n";
 const MAX_BYTES: u64 = 128 * 1024;
 const MAX_BINDS: usize = 128;
 
+/// Quality and length of one game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Own {
+    pub resolution: OutputResolution,
+    pub bitrate_mbps: u32,
+    pub fps: u32,
+    pub replay_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StudioExtras {
     pub resolution: OutputResolution,
@@ -66,6 +75,23 @@ pub struct StudioExtras {
     pub games: Vec<PathBuf>,
     /// Oldest clips go to the Recycle Bin above this many GB; 0 is off.
     pub limit_gb: u32,
+    /// The replay waits in a temporary file, which takes very little memory.
+    pub drive: bool,
+    /// A recording also has what the replay already held.
+    pub lead: bool,
+    /// A clip never repeats what an earlier one already has.
+    pub fresh: bool,
+    /// Seconds after the press that still belong to the clip.
+    pub after_s: u32,
+    /// Replay turns on by itself with every recognised game, except these.
+    pub any_game: bool,
+    pub skip: Vec<String>,
+    /// Button combination on a controller that saves a clip; empty is off.
+    pub pad: String,
+    /// Games with their own quality and length. "" keeps what all others use while
+    /// the settings of `own_now` are the ones in use.
+    pub own: BTreeMap<String, Own>,
+    pub own_now: String,
     pub keybinds: BTreeMap<String, String>,
 }
 
@@ -134,12 +160,25 @@ impl Default for StudioExtras {
             game_sound: false,
             games: vec![],
             limit_gb: 0,
+            drive: true,
+            lead: false,
+            fresh: false,
+            after_s: 0,
+            any_game: false,
+            skip: vec![],
+            pad: String::new(),
+            own: BTreeMap::new(),
+            own_now: String::new(),
             keybinds,
         }
     }
 }
 
-const FLAGS: [&str; 18] = [
+const FLAGS: [&str; 22] = [
+    "drive",
+    "lead",
+    "fresh",
+    "any_game",
     "replay_at_start",
     "auto_update",
     "safe",
@@ -171,9 +210,50 @@ const NEW_BINDS: &[(u32, &str)] = &[
     (3, "app:redo"),
 ];
 
+fn own_from(line: &str) -> Option<(String, Own)> {
+    let f: Vec<_> = line.split('\t').collect();
+    let [name, size, mbps, fps, ms] = f[..] else { return None };
+    let o = Own {
+        resolution: OutputResolution::parse_key(size)?,
+        bitrate_mbps: mbps.parse::<u32>().ok()?.clamp(2, 80),
+        fps: fps.parse().ok().filter(|n| matches!(n, 30 | 60))?,
+        replay_ms: ms.parse().ok().filter(|n| (5_000..=1_800_000).contains(n))?,
+    };
+    Some((name.to_owned(), o))
+}
+
 impl StudioExtras {
+    /// Goes over to a game's own settings, or back to the common ones. `now` is what
+    /// is in use; the answer is what to use instead.
+    pub fn change_own(&mut self, game: &str, now: Own) -> Option<Own> {
+        let to = if self.own.contains_key(game) { game } else { "" };
+        if to == self.own_now || self.own.is_empty() {
+            return None;
+        }
+        let next = *self.own.get(to)?;
+        self.own.insert(std::mem::replace(&mut self.own_now, to.into()), now);
+        Some(next)
+    }
+    /// Gives a game its own settings, which start as what is in use, or takes them away.
+    pub fn set_own(&mut self, game: &str, on: bool, now: Own) -> Option<Own> {
+        if on {
+            self.own.entry(String::new()).or_insert(now);
+            self.own.insert(game.into(), now);
+            return self.change_own(game, now);
+        }
+        let back = (self.own_now == game).then(|| self.change_own("", now)).flatten();
+        self.own.remove(game);
+        if self.own.len() < 2 {
+            (self.own, self.own_now) = Default::default();
+        }
+        back
+    }
     pub fn flag(&mut self, key: &str) -> Option<&mut bool> {
         Some(match key {
+            "drive" => &mut self.drive,
+            "lead" => &mut self.lead,
+            "fresh" => &mut self.fresh,
+            "any_game" => &mut self.any_game,
             "replay_at_start" => &mut self.replay_at_start,
             "auto_update" => &mut self.auto_update,
             "safe" => &mut self.safe,
@@ -270,6 +350,8 @@ impl StudioExtras {
         let body = text.strip_prefix(MAGIC).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "Invalid extras settings file.")
         })?;
+        // Made before this choice existed: replay stays in memory as it was.
+        out.drive = false;
         let mut custom_binds = BTreeMap::new();
         let mut known = 1;
         for line in body.lines() {
@@ -317,6 +399,22 @@ impl StudioExtras {
                 if p.is_absolute() && out.games.len() < 64 && !out.games.contains(&p) {
                     out.games.push(p);
                 }
+            } else if let Some(v) = line.strip_prefix("after_s=") {
+                out.after_s = v.parse().unwrap_or(0).min(30);
+            } else if let Some(v) = line.strip_prefix("pad=") {
+                if replay_clip_core::pad::COMBOS.iter().any(|c| c.0 == v) {
+                    out.pad = v.to_owned();
+                }
+            } else if let Some(v) = line.strip_prefix("skip=") {
+                if !v.is_empty() && out.skip.len() < 200 {
+                    out.skip.push(v.to_owned());
+                }
+            } else if let Some(v) = line.strip_prefix("own_now=") {
+                out.own_now = v.to_owned();
+            } else if let Some(v) = line.strip_prefix("own=") {
+                if let Some((name, o)) = own_from(v).filter(|_| out.own.len() < 200) {
+                    out.own.insert(name, o);
+                }
             } else if let Some(v) = line.strip_prefix("preset=") {
                 out.preset = v.to_owned();
             } else if let Some(v) = line.strip_prefix("snap_px=") {
@@ -340,6 +438,9 @@ impl StudioExtras {
                     }
                 }
             }
+        }
+        if !out.own.contains_key("") {
+            (out.own, out.own_now) = Default::default();
         }
         // These became real global shortcuts; the old defaults would have taken
         // common keys such as Save As away from every other program.
@@ -413,6 +514,18 @@ impl StudioExtras {
             writeln!(w, "preset={}", self.preset)?;
         }
         writeln!(w, "snap_px={}", self.snap_px)?;
+        writeln!(w, "after_s={}", self.after_s)?;
+        writeln!(w, "pad={}", self.pad)?;
+        for g in self.skip.iter().filter(|g| !g.contains(['\n', '\r'])) {
+            writeln!(w, "skip={g}")?;
+        }
+        if !self.own.is_empty() {
+            writeln!(w, "own_now={}", self.own_now)?;
+        }
+        for (g, o) in self.own.iter().filter(|(g, _)| !g.contains(['\n', '\r', '\t'])) {
+            let (r, b) = (o.resolution.key(), o.bitrate_mbps);
+            writeln!(w, "own={g}\t{r}\t{b}\t{}\t{}", o.fps, o.replay_ms)?;
+        }
         let mut all = self.clone();
         for k in FLAGS {
             let on = all.flag(k).is_some_and(|v| *v);
@@ -501,6 +614,28 @@ mod tests {
                 .is_some()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn new_choices_are_kept_and_an_update_changes_nothing() {
+        let old = StudioExtras::from_text(&format!("{MAGIC}limit_gb=5\n")).unwrap();
+        assert!(!old.drive && !old.lead && !old.fresh && !old.any_game);
+        assert!(old.pad.is_empty() && old.after_s == 0 && old.own.is_empty());
+        assert!(StudioExtras::default().drive);
+        let all = Own { resolution: OutputResolution::P1080, bitrate_mbps: 16, fps: 60, replay_ms: 30_000 };
+        let mut e = StudioExtras { pad: "sticks".into(), after_s: 5, any_game: true, skip: vec!["Puck".into()], ..Default::default() };
+        assert_eq!(e.set_own("Fortnite", true, all), Some(all));
+        let long = Own { replay_ms: 600_000, ..all };
+        assert_eq!(e.change_own("Roblox", long), Some(all));
+        let mut e = StudioExtras::from_text(&e.to_text().unwrap()).unwrap();
+        assert!(e.drive && e.any_game);
+        assert_eq!((e.pad.as_str(), e.after_s, e.skip.len()), ("sticks", 5, 1));
+        assert_eq!(e.change_own("Roblox", all), None);
+        assert_eq!(e.change_own("Fortnite", all), Some(long));
+        assert_eq!(e.set_own("Fortnite", false, long), Some(all));
+        assert!(e.own.is_empty() && e.own_now.is_empty());
+        let odd = format!("{MAGIC}drive=1\nown=A\tnope\t8\t60\t30000\nown=B\t1080p\t8\t61\t30000\npad=laser\n");
+        let odd = StudioExtras::from_text(&odd).unwrap();
+        assert!(odd.own.is_empty() && odd.pad.is_empty() && odd.drive);
     }
     #[test]
     fn clip_sound_is_kept_and_an_unknown_one_plays_the_default() {

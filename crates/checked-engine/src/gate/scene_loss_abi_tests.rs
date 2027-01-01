@@ -55,7 +55,7 @@ fn owner(trace:&mut Calls)->NativeEngine {
         if fail_stop{assert!(r.is_err())}else{assert_eq!(r.unwrap(),SourceLoss::OwnerClosed);}
         assert_eq!(trace.log,["stop","preview-off","destroy"]);
         assert!(!e.preview_presentable(ticket));assert!(e.preview_ticket().is_none());assert!(e.ack_preview_ticket(ticket).is_err());
-        assert!(e.try_event().is_err());assert!(e.command(&mut g,EngineCommand::Save).is_err());assert!(g.source_watch("old").is_none());
+        assert!(e.try_event().is_err());assert!(e.command(&mut g,EngineCommand::Save(Default::default())).is_err());assert!(g.source_watch("old").is_none());
         drop(e);assert_eq!(trace.log.len(),3);
     }
 }

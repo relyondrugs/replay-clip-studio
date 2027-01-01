@@ -2,7 +2,7 @@
 
 # Replay Clip Studio
 
-A free, open source clipping app for Windows. It keeps the last seconds of your game in memory, and saves them as a clip when you press a shortcut.
+A free, open source clipping app for Windows. It holds on to the last moments of your game, and saves them as a clip when you press a shortcut.
 
 Website: https://replayclipstudio.pages.dev
 
@@ -30,12 +30,16 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 
 ## What it does
 
-- Instant replay (15, 30 or 60 seconds) and long recordings, up to 60 fps
+- Instant replay from 15 seconds to 30 minutes, and long recordings, up to 60 fps
+- Keeps the replay in a temporary file on your drive to use very little memory, or in memory if you prefer
+- Starts with any game, or only the ones you choose, each with its own quality and length
+- Clips that also get the next seconds, shortcuts for short and long clips, and saving with a controller
 - Scenes and sources: games, windows, screens, cameras, pictures, text and web pages
-- A separate sound track for each device, with meters and levels
+- A separate sound track for each device or program, with meters, levels and a noise filter for your microphone
 - Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added
 - A sound when you clip: choose from five, or turn it off
-- A library with folders and favorites, and an editor with a trimmer per sound track
+- A library with folders and favorites that also takes videos from other folders, joins clips and lets you drag them into a chat
+- An editor with a trimmer per sound track, speed for each part, looks, and vertical or square clips with blurred sides
 - Runs in the tray with the window fully closed, to use less memory
 
 ## Beta

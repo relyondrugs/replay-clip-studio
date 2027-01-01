@@ -183,7 +183,8 @@ fn layer_from_json(v: &Value) -> Option<Layer> {
 }
 fn profile_to_json(p: &Profile) -> Value {
     json!({"native": p.native_size, "w": p.width, "h": p.height, "fps": p.fps,
-        "mbps": p.bitrate_mbps, "ms": p.replay_ms, "encoder": p.encoder_id})
+        "mbps": p.bitrate_mbps, "ms": p.replay_ms, "encoder": p.encoder_id,
+        "drive": p.on_drive, "lead": p.with_replay})
 }
 fn profile_from_json(v: &Value) -> Option<Profile> {
     Some(Profile {
@@ -194,6 +195,8 @@ fn profile_from_json(v: &Value) -> Option<Profile> {
         bitrate_mbps: num(&v["mbps"])?,
         replay_ms: num(&v["ms"])?,
         encoder_id: text(&v["encoder"])?,
+        on_drive: v["drive"] == true,
+        with_replay: v["lead"] == true,
     })
 }
 fn command_to_json(c: &Command) -> Value {
@@ -215,7 +218,7 @@ fn command_to_json(c: &Command) -> Value {
                 .iter()
                 .map(|a| {
                     json!({"of": selection_to_json(&a.selection), "db": a.gain_db,
-                        "muted": a.muted})
+                        "muted": a.muted, "filter": a.filter})
                 })
                 .collect();
             json!({"do": "audio", "inputs": a})
@@ -226,7 +229,9 @@ fn command_to_json(c: &Command) -> Value {
         Command::Arm(p) => json!({"do": "arm", "profile": profile_to_json(p)}),
         Command::Record(p) => json!({"do": "record", "profile": profile_to_json(p)}),
         Command::RecordStop => json!({"do": "record_stop"}),
-        Command::Save(_) => json!({"do": "save"}),
+        Command::Save(_, p) => {
+            json!({"do": "save", "last": p.last_ms, "after": p.after_ms, "fresh": p.fresh})
+        }
         Command::Screenshot { name, layer } => {
             json!({"do": "screenshot", "name": name, "layer": layer})
         }
@@ -371,7 +376,7 @@ impl Session {
                         starts += 1;
                         v["n"] = json!(starts);
                     }
-                    Command::Save(reply) => {
+                    Command::Save(reply, _) => {
                         serial += 1;
                         saves.lock().unwrap().insert(serial, reply);
                         v["save"] = json!(serial);
@@ -426,6 +431,7 @@ impl Session {
                             selection: selection_from_json(&a["of"])?,
                             gain_db: real(&a["db"])?,
                             muted: a["muted"].as_bool()?,
+                            filter: num(&a["filter"]).unwrap_or(0).min(2) as u8,
                         });
                     }
                     self.audio(inputs);
@@ -440,7 +446,12 @@ impl Session {
                 "save" => {
                     let id = v["save"].as_u64()?;
                     let (reply, done) = mpsc::channel();
-                    self.send(Command::Save(reply));
+                    let part = Part {
+                        last_ms: num(&v["last"]).unwrap_or(0),
+                        after_ms: num(&v["after"]).unwrap_or(0),
+                        fresh: v["fresh"] == true,
+                    };
+                    self.send(Command::Save(reply, part));
                     let (shared, store) = (self.shared.clone(), self.store.clone());
                     std::thread::spawn(move || {
                         let r = finish_save(&done, &shared, &store).map(|r| {

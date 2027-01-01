@@ -162,6 +162,8 @@ pub mod window_targets;
 mod raw_key;
 #[cfg(windows)]
 pub mod shortcut;
+#[cfg(windows)]
+pub mod pad;
 
 #[cfg(windows)]
 pub mod buffer_preview;
@@ -184,6 +186,7 @@ pub mod wasapi_capture;
 pub mod audio_mux;
 
 pub mod clip_edit;
+pub mod clip_style;
 
 #[cfg(windows)]
 pub mod studio_preferences;

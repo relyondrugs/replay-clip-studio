@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "noise.hpp"
 
 namespace rc {
 
@@ -141,11 +142,65 @@ public:
     }
 };
 
+// The process whose window is being captured; what "app:@game" listens to.
+inline std::atomic<uint32_t>& game_process() { static std::atomic<uint32_t> pid{0}; return pid; }
+
+// One program's sound, without the rest of the PC. "app:discord.exe" is whichever Discord is
+// open, "app:@game" the game being captured. Nothing else is opened when it is not running.
+inline constexpr const char* kApp = "app:";
+inline bool is_app(const std::string& id) { return id.rfind(kApp, 0) == 0; }
+inline uint32_t app_process(const std::string& id) {
+    const std::string want = id.substr(4);
+    if (want == "@game") return game_process().load();
+    const std::wstring name = utf8_to_wide(want);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    std::unordered_map<uint32_t, uint32_t> same; // process and its parent
+    PROCESSENTRY32W e{}; e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+        if (CompareStringOrdinal(e.szExeFile, -1, name.c_str(), -1, TRUE) == CSTR_EQUAL) same.emplace(e.th32ProcessID, e.th32ParentProcessID);
+    CloseHandle(snap);
+    // The one that started the others; its whole family is heard.
+    uint32_t best = 0; size_t most = 0;
+    for (const auto& [pid, parent] : same) {
+        if (same.count(parent)) continue;
+        size_t kids = 1;
+        for (const auto& [p, q] : same) kids += q == pid;
+        if (kids > most) { most = kids; best = pid; }
+    }
+    return best;
+}
+class AppSound : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                     Microsoft::WRL::FtmBase, IActivateAudioInterfaceCompletionHandler> {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+public:
+    ~AppSound() { CloseHandle(done); }
+    STDMETHOD(ActivateCompleted)(IActivateAudioInterfaceAsyncOperation*) override { SetEvent(done); return S_OK; }
+    static ComPtr<IAudioClient> open(uint32_t pid) {
+        AUDIOCLIENT_ACTIVATION_PARAMS params{};
+        params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+        params.ProcessLoopbackParams.TargetProcessId = pid;
+        params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+        PROPVARIANT v{}; v.vt = VT_BLOB;
+        v.blob.cbSize = sizeof params; v.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+        auto handler = Microsoft::WRL::Make<AppSound>();
+        ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+        hr_check(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &v, handler.Get(), &op), "Listen to one program");
+        if (WaitForSingleObject(handler->done, 5000) != WAIT_OBJECT_0) throw std::runtime_error("Windows did not open that program's sound.");
+        HRESULT hr = E_FAIL; ComPtr<IUnknown> got; ComPtr<IAudioClient> client;
+        hr_check(op->GetActivateResult(&hr, &got), "Program sound result");
+        hr_check(hr, "Program sound");
+        hr_check(got.As(&client), "Program sound client");
+        return client;
+    }
+};
+
 // Single WASAPI endpoint reader (render loopback OR capture mic), never falls back!
 class WasapiEndpoint {
     AudioChannelPlan plan;
     std::atomic<float> gain_lin{1.0f};
     std::atomic<bool> muted{false};
+    std::atomic<int> filter{0};
     std::atomic<bool> running{false};
     std::atomic<bool> lost{false};
     std::atomic<bool> feed_encoder{false};
@@ -244,18 +299,29 @@ private:
         TimedThread timed(L"Audio");
         HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        struct Program { HANDLE h = nullptr; ~Program() { if (h) CloseHandle(h); } } program;
         try {
-            ComPtr<IMMDeviceEnumerator> en;
-            hr_check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)), "MMDeviceEnumerator");
-            std::wstring wid = utf8_to_wide(plan.endpoint_id);
-            ComPtr<IMMDevice> dev;
-            hr_check(en->GetDevice(wid.c_str(), &dev), "GetDevice");
-
             ComPtr<IAudioClient> client;
-            hr_check(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())), "Activate IAudioClient");
-
             WAVEFORMATEX* wfx = nullptr;
-            hr_check(client->GetMixFormat(&wfx), "GetMixFormat");
+            const bool app = is_app(plan.endpoint_id);
+            const bool game = app && plan.endpoint_id == "app:@game";
+            const uint32_t pid = app ? app_process(plan.endpoint_id) : 0;
+            if (app) {
+                if (!pid) throw std::runtime_error("Not open");
+                program.h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+                if (program.h && WaitForSingleObject(program.h, 0) == WAIT_OBJECT_0) throw std::runtime_error("Not open");
+                client = AppSound::open(pid);
+                wfx = static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(sizeof(WAVEFORMATEX)));
+                if (!wfx) throw std::bad_alloc();
+                *wfx = WAVEFORMATEX{ WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+            } else {
+                ComPtr<IMMDeviceEnumerator> en;
+                hr_check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)), "MMDeviceEnumerator");
+                ComPtr<IMMDevice> dev;
+                hr_check(en->GetDevice(utf8_to_wide(plan.endpoint_id).c_str(), &dev), "GetDevice");
+                hr_check(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())), "Activate IAudioClient");
+                hr_check(client->GetMixFormat(&wfx), "GetMixFormat");
+            }
             struct WfxFree { WAVEFORMATEX* p; ~WfxFree() { if (p) CoTaskMemFree(p); } } wfree{wfx};
 
             bool is_float = (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
@@ -297,10 +363,20 @@ private:
             std::vector<float> tmp;
             AudioClockWatchdog clock_watch;
             uint64_t clock_epoch=0;
+            std::unique_ptr<NoiseFilter> quieter;
+            int program_look = 0;
 
             while (running.load()) {
                 DWORD wait_res = WaitForSingleObject(ev, 20);
                 if (!running.load()) break;
+                if (app && ++program_look >= 25) {
+                    program_look = 0;
+                    if (program.h && WaitForSingleObject(program.h, 0) == WAIT_OBJECT_0) throw std::runtime_error("Not open");
+                    if (game && game_process().load() != pid) break; // another game was chosen
+                }
+                const int filter_now = filter.load();
+                if (!filter_now) quieter.reset();
+                else if (!quieter || quieter->strength() != filter_now) quieter = std::make_unique<NoiseFilter>(filter_now);
                 UINT32 pkt_frames = 0;
                 HRESULT hr = cap->GetNextPacketSize(&pkt_frames);
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED) throw std::runtime_error("Audio device disconnected.");
@@ -325,7 +401,8 @@ private:
                     tmp.clear();
                     tmp.reserve(size_t(frames) * 2 + 16);
 
-                    const float g = muted.load() ? 0.0f : gain_lin.load();
+                    const float volume = muted.load() ? 0.0f : gain_lin.load();
+                    const float g = quieter ? 1.0f : volume; // the filter has to hear the room as it is
                     for (UINT32 f = 0; f < frames; ++f) {
                         float l = 0.0f, r = 0.0f;
                         if (!silent && data) {
@@ -377,6 +454,10 @@ private:
                     }
                     hr_check(cap->ReleaseBuffer(frames), "IAudioCaptureClient::ReleaseBuffer");
 
+                    if (quieter && !tmp.empty()) {
+                        quieter->run(tmp.data(), tmp.size() / 2);
+                        for (float& x : tmp) x *= volume;
+                    }
                     if (!tmp.empty()) {
                         update_meters_from_block(tmp.data(), tmp.size());
                         if (feed_encoder.load()) {
@@ -421,6 +502,7 @@ public:
     explicit WasapiEndpoint(const AudioChannelPlan& p, bool encode_on) : plan(p) {
         gain_lin.store(db_to_lin(p.gain_db));
         muted.store(p.muted);
+        filter.store(p.filter);
         feed_encoder.store(encode_on);
         running.store(true);
         worker = std::thread([this] { run_loop(); });
@@ -431,6 +513,7 @@ public:
         plan.id = p.id;
         std::lock_guard<std::mutex> lk(pcm_mu);
         gain_lin.store(db_to_lin(p.gain_db));
+        filter.store(p.filter);
         if (muted.load()!=p.muted || feed_encoder.load()!=encode_on) {
             pcm_ring.clear();
             feed_epoch.fetch_add(1);

@@ -261,11 +261,8 @@ fn decode_at(
     cancel: &AtomicBool,
 ) -> io::Result<Thumbnail> {
     let deadline = Instant::now() + limit;
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-    {
-        return Err(invalid("select an MP4 clip"));
+    if crate::gallery::container(path).is_none() {
+        return Err(invalid("select a local video"));
     }
     check_job(cancel, deadline)?;
     let path = std::path::absolute(path)?;
@@ -328,9 +325,7 @@ fn frame_attempt(
         "-protocol_whitelist",
         "file",
         "-f",
-        "mov",
-        "-enable_drefs",
-        "0",
+        crate::gallery::container(path).unwrap_or("mov"),
     ]);
     let mut filter = String::new();
     if let Some(ms) = at_ms {

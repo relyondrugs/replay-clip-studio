@@ -287,6 +287,8 @@ pub(crate) struct Studio {
     pub(crate) window: Option<[f32; 4]>,
     pub(crate) order: u8,
     pub(crate) gains: BTreeMap<String, f32>,
+    /// Noise filter of each input: 1 light, 2 strong. Not there means off.
+    pub(crate) filters: BTreeMap<String, u8>,
     session: Option<Session>,
     retiring: Option<Session>,
     /// On whenever the window opens; only the person turns it off.
@@ -351,6 +353,7 @@ impl Studio {
             window: None,
             order: 0,
             gains: BTreeMap::new(),
+            filters: BTreeMap::new(),
             session: None,
             retiring: None,
             preview: true,
@@ -501,6 +504,7 @@ impl Studio {
                     .copied()
                     .unwrap_or(0.0),
                 muted: s.muted,
+                filter: self.filters.get(&s.selection.device.id).copied().unwrap_or(0),
             })
             .collect()
     }
@@ -756,7 +760,7 @@ impl Studio {
             let now = self.inputs(plan);
             let same = now.len() == self.sent_audio.len()
                 && now.iter().zip(&self.sent_audio).all(|(a, b)| {
-                    a.selection == b.selection && a.gain_db == b.gain_db && a.muted == b.muted
+                    a.selection == b.selection && a.gain_db == b.gain_db && a.muted == b.muted && a.filter == b.filter
                 });
             if !same {
                 self.session.as_ref().unwrap().audio(now.clone());
@@ -1534,7 +1538,7 @@ impl Studio {
             })
             .collect();
         json!({"version": 1, "recorder": self.chosen, "current": self.scenes[self.current].key,
-            "next": self.next, "scenes": scenes, "gains": self.gains,
+            "next": self.next, "scenes": scenes, "gains": self.gains, "filters": self.filters,
             "lastSound": self.last_audio, "lastMuted": self.last_muted,
             "window": self.window, "order": self.order})
     }
@@ -1663,6 +1667,9 @@ impl Studio {
                 }
             }
         }
+        self.filters = (v["filters"].as_object().into_iter().flatten().take(64))
+            .filter_map(|(k, n)| Some((k.clone(), n.as_u64().filter(|n| *n > 0)?.min(2) as u8)))
+            .collect();
         let at = |i: usize| v["window"][i].as_f64().map(|n| n as f32);
         self.window = match (at(0), at(1), at(2), at(3)) {
             (Some(x), Some(y), Some(w), Some(h)) => Some([
@@ -1717,6 +1724,11 @@ fn count_frame() {
     }
 }
 pub(crate) fn list_windows(qa: Option<&str>) -> Vec<WindowTarget> {
+    // A test copy must never see a real game.
+    #[cfg(feature = "ui-script")]
+    let only = std::env::var("REPLAY_STUDIO_ONLY").ok();
+    #[cfg(feature = "ui-script")]
+    let qa = qa.or(only.as_deref());
     window_targets::list()
         .into_iter()
         .filter(|w| qa.is_none_or(|q| w.title == q))

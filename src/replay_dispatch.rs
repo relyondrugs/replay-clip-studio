@@ -16,7 +16,17 @@ use std::{
 const TWICE: Duration = Duration::from_millis(1500);
 /// Replay that has just started or restarted needs a moment.
 const PATIENCE: Duration = Duration::from_secs(5);
-const LONGEST: Duration = Duration::from_secs(60);
+const LONGEST: Duration = Duration::from_secs(240);
+/// What one save takes from the replay. The default is everything that is kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Part {
+    /// Only the last moments; 0 is all.
+    pub last_ms: u32,
+    /// Keeps going this long after the press.
+    pub after_ms: u32,
+    /// Nothing that an earlier clip already has.
+    pub fresh: bool,
+}
 #[derive(Clone)]
 pub struct ReplayDispatch(Arc<Inner>);
 struct Inner {
@@ -38,7 +48,7 @@ pub struct SaveReport {
     pub warnings: Vec<String>,
 }
 pub type SaveJob = Box<dyn FnOnce() -> io::Result<SaveReport> + Send + 'static>;
-type SaveFactory = dyn Fn() -> Result<SaveJob, String> + Send + Sync + 'static;
+type SaveFactory = dyn Fn(Part) -> Result<SaveJob, String> + Send + Sync + 'static;
 impl ReplayDispatch {
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
         let notify = Arc::new(notify);
@@ -76,6 +86,14 @@ impl ReplayDispatch {
         &self,
         admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         factory: impl Fn() -> Result<SaveJob, String> + Send + Sync + 'static,
+    ) -> CaptureSave {
+        self.begin_parts(admission, move |_| factory())
+    }
+    /// For a source that can also save only a part of what it keeps.
+    pub fn begin_parts(
+        &self,
+        admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        factory: impl Fn(Part) -> Result<SaveJob, String> + Send + Sync + 'static,
     ) -> CaptureSave {
         let token = self.0.coordinator.begin_session();
         CaptureSave {
@@ -133,6 +151,9 @@ impl CaptureSave {
         self.dispatch.0.coordinator.end_session(self.token);
     }
     pub fn request(&self) -> Result<(), String> {
+        self.request_part(Part::default())
+    }
+    pub fn request_part(&self, part: Part) -> Result<(), String> {
         // Lock ordering is always dispatcher state -> coordinator gate. The
         // export closure publishes after acquisition, not while holding it.
         let state = self.dispatch.0.state.lock().unwrap();
@@ -155,7 +176,7 @@ impl CaptureSave {
                     // exports still see it busy; do not block the UI or hold the
                     // dispatch mutex across native/plug-in snapshot code.
                     drop(state);
-                    match catch_unwind(AssertUnwindSafe(|| (self.factory)())) {
+                    match catch_unwind(AssertUnwindSafe(|| (self.factory)(part))) {
                         Ok(Ok(job)) => Some(job),
                         Ok(Err(e)) => {
                             reason = Some(e);
@@ -189,7 +210,10 @@ impl CaptureSave {
     /// The key was pressed. While another clip is still being written, or replay is just
     /// getting ready, the press is kept and saved as soon as that is possible.
     pub fn hotkey(&self) {
-        if self.press().is_ok() {
+        self.hotkey_part(Part::default());
+    }
+    pub fn hotkey_part(&self, part: Part) {
+        if self.press(part).is_ok() {
             return;
         }
         {
@@ -205,7 +229,7 @@ impl CaptureSave {
             let (start, mut idle) = (Instant::now(), Instant::now());
             let result = loop {
                 std::thread::sleep(Duration::from_millis(50));
-                let Err(e) = me.press() else { break Ok(()) };
+                let Err(e) = me.press(part) else { break Ok(()) };
                 if me.dispatch.busy() {
                     idle = Instant::now();
                 }
@@ -229,8 +253,8 @@ impl CaptureSave {
             self.dispatch.notify(Err(e));
         }
     }
-    fn press(&self) -> Result<(), String> {
-        self.request()?;
+    fn press(&self, part: Part) -> Result<(), String> {
+        self.request_part(part)?;
         self.dispatch.0.state.lock().unwrap().pressed = Some(Instant::now());
         Ok(())
     }
@@ -342,7 +366,6 @@ mod tests {
         use crate::{Segment, ts_segments::TsSegments};
         use std::{
             io::Cursor,
-            process::Command,
             time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
         let media=crate::tools::command("ffmpeg").env_remove("FFREPORT").args([

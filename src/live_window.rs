@@ -183,7 +183,7 @@ impl Default for VideoOptions {
 }
 impl VideoOptions {
     pub fn validate(self) -> io::Result<()> {
-        if !matches!(self.fps, 30 | 60) || !matches!(self.replay_ms, 15_000 | 30_000 | 60_000) {
+        if !matches!(self.fps, 30 | 60) || !(5_000..=1_800_000).contains(&self.replay_ms) {
             return Err(error("Unsupported frame rate or replay length."));
         }
         Ok(())

@@ -19,7 +19,9 @@ use std::{
  time::{Duration,Instant},
 };
 type R<T>=Result<T,String>;
-const EVENT_LIMIT:usize=128;
+const EVENT_LIMIT:usize=1024;
+/// Level and time reports nobody has read yet. Older ones are out of date, never an error.
+const REPORTS_KEPT:usize=4;
 const MIN_BUFFER:usize=1280*720*4;
 const MAX_BUFFER:usize=1920*1080*4;
 type EventCallback=unsafe extern "C" fn(*const c_char,*mut c_void);
@@ -40,31 +42,35 @@ pub enum NativeEvent { Json(Value), Preview{w:u32,h:u32,seq:u64,qpc:i64} }
 struct CallbackContext{
  events:Mutex<VecDeque<NativeEvent>>,changed:Condvar,failed:AtomicBool,
  preview_cap:AtomicUsize,pending_seq:AtomicU64,
+ why:std::sync::OnceLock<&'static str>,
  wake:std::sync::OnceLock<Box<dyn Fn()+std::marker::Send+Sync>>,
 }
 impl CallbackContext{
- fn fail(&self){self.failed.store(true,Ordering::Release);self.ring();}
+ fn fail(&self,why:&'static str){let _=self.why.set(why);self.failed.store(true,Ordering::Release);self.ring();}
+ fn reason(&self)->String{format!("The recorder stopped: {}",self.why.get().unwrap_or(&"unknown reason"))}
  fn ring(&self){self.changed.notify_all();if let Some(w)=self.wake.get(){w()}}
  fn push(&self,event:NativeEvent){
-  let Ok(mut q)=self.events.lock() else{self.fail();return};
-  if q.len()>=EVENT_LIMIT{drop(q);self.fail();return}
+  let Ok(mut q)=self.events.lock() else{self.fail("its reports could not be read");return};
+  let report=|e:&NativeEvent|matches!(e,NativeEvent::Json(v) if v["event"]=="status");
+  if report(&event)&&q.iter().filter(|e|report(e)).count()>=REPORTS_KEPT&&let Some(i)=q.iter().position(report){q.remove(i);}
+  if q.len()>=EVENT_LIMIT{drop(q);self.fail("too many reports were waiting");return}
   q.push_back(event);drop(q);self.ring();
  }
  fn pop(&self)->R<Option<NativeEvent>>{
-  if self.failed.load(Ordering::Acquire){return Err("native callback queue failed; stop/destroy capture".into())}
+  if self.failed.load(Ordering::Acquire){return Err(self.reason())}
   Ok(self.events.lock().map_err(|_|"event queue poisoned")?.pop_front())
  }
  fn preview(&self,w:u32,h:u32,seq:u64,qpc:i64){
   let n=(w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(4));
   if w==0||w>1920||h==0||h>1080||seq==0||qpc<=0||n.is_none_or(|n|n>self.preview_cap.load(Ordering::Acquire))||
     self.pending_seq.compare_exchange(0,seq,Ordering::AcqRel,Ordering::Acquire).is_err(){
-    self.fail();return;
+    self.fail("a preview picture came at the wrong time");return;
   }
   self.push(NativeEvent::Preview{w,h,seq,qpc});
  }
  fn release_pending(&self,seq:u64)->R<()>{
   if seq==0||self.pending_seq.compare_exchange(seq,0,Ordering::AcqRel,Ordering::Acquire).is_err(){
-   self.fail();return Err("stale or duplicate native preview ACK".into())
+   self.fail("a preview picture was returned twice");return Err("stale or duplicate native preview ACK".into())
   }
   Ok(())
  }
@@ -74,15 +80,15 @@ unsafe extern "C" fn native_event(raw:*const c_char,user:*mut c_void){
  // SAFETY: checked owner retains context through native destroy.
  let ctx=unsafe{&*user.cast::<CallbackContext>()};
  if catch_unwind(AssertUnwindSafe(||{
-  if raw.is_null(){ctx.fail();return}
+  if raw.is_null(){ctx.fail("it sent an empty report");return}
   let bytes=unsafe{CStr::from_ptr(raw)}.to_bytes();
-  match serde_json::from_slice::<Value>(bytes){Ok(v) if v.is_object()=>ctx.push(NativeEvent::Json(v)),_=>ctx.fail()}
- })).is_err(){ctx.fail()}
+  match serde_json::from_slice::<Value>(bytes){Ok(v) if v.is_object()=>ctx.push(NativeEvent::Json(v)),_=>ctx.fail("it sent a report that could not be read")}
+ })).is_err(){ctx.fail("reading its report failed")}
 }
 unsafe extern "C" fn native_preview(w:u32,h:u32,seq:u64,qpc:i64,user:*mut c_void){
  if user.is_null(){return}
  let ctx=unsafe{&*user.cast::<CallbackContext>()};
- if catch_unwind(AssertUnwindSafe(||ctx.preview(w,h,seq,qpc))).is_err(){ctx.fail()}
+ if catch_unwind(AssertUnwindSafe(||ctx.preview(w,h,seq,qpc))).is_err(){ctx.fail("taking a preview picture failed")}
 }
 #[derive(Clone,Copy)]
 struct Api{
@@ -171,7 +177,7 @@ pub struct NativeEngine{
  _thread_affine:PhantomData<Rc<()>>,
 }
 /// Same encoder settings; only the replay length may differ.
-fn joins(running:&gate::Profile,wanted:&gate::Profile)->bool{gate::Profile{replay_ms:running.replay_ms,..wanted.clone()}==*running}
+fn joins(running:&gate::Profile,wanted:&gate::Profile)->bool{gate::Profile{replay_ms:running.replay_ms,on_drive:running.on_drive,with_replay:running.with_replay,..wanted.clone()}==*running}
 impl NativeEngine{
  pub fn open_port_shim()->R<Self>{Self::open_on("")}
  /// `adapter` is an id from the engine's own `ready` event; empty is automatic.
@@ -223,7 +229,7 @@ impl NativeEngine{
   self.preview=Some(lease);
   self.context()?.preview_cap.store(cap,Ordering::Release);
   let code=unsafe{(self.api.set_preview)(self.native,ptr,cap as u32)};
-  if code!=0{self.context()?.fail();}
+  if code!=0{self.context()?.fail("the preview could not be connected");}
   self.api.checked(code)
  }
  /// Safely detach the external preview buffer while preview is stopped (even if
@@ -235,7 +241,7 @@ impl NativeEngine{
   let _=self.command(gate,EngineCommand::Preview{enabled:false,max_w:1280,max_h:720,fps:30});
   if self.context()?.pending_seq.load(Ordering::Acquire)!=0{return Err("preview frame still pending".into())}
   let code=unsafe{(self.api.set_preview)(self.native,std::ptr::null_mut(),0)};
-  if code!=0{self.context()?.fail();return self.api.checked(code)}
+  if code!=0{self.context()?.fail("the preview could not be connected");return self.api.checked(code)}
   self.context()?.preview_cap.store(0,Ordering::Release);
   self.preview=None;
   Ok(())
@@ -250,7 +256,7 @@ impl NativeEngine{
   let ptr=lease.address().as_ptr();
   self.context()?.preview_cap.store(cap,Ordering::Release);
   let code=unsafe{(self.api.set_preview)(self.native,ptr,cap as u32)};
-  if code!=0{self.context()?.fail();return self.api.checked(code)}
+  if code!=0{self.context()?.fail("the preview could not be connected");return self.api.checked(code)}
   self.preview=Some(lease);
   Ok(())
  }
@@ -273,7 +279,7 @@ impl NativeEngine{
  fn release_native_frame(&mut self,seq:u64)->R<()>{
   self.context()?.release_pending(seq)?;
   let code=unsafe{(self.api.ack)(self.native)};
-  if code!=0{self.context()?.fail();}
+  if code!=0{self.context()?.fail("the preview could not be connected");}
   self.api.checked(code)
  }
  fn dispatch_checked_value(&self,value:&Value)->R<()>{
@@ -286,7 +292,7 @@ impl NativeEngine{
  pub fn command(&mut self,gate:&mut CaptureGate,command:EngineCommand)->R<()>{
   if self.native.is_null(){return Err("engine closed".into())}
   if (!self.healthy()||self.fatal_seen)&&!matches!(command,EngineCommand::Stop|EngineCommand::Preview{enabled:false,..}){
-   return Err("native callbacks failed: stop/destroy required".into())
+   return Err(self.context()?.reason())
   }
   match &command{
    // Replay may join a running recording, never a capture that is ending.
@@ -296,7 +302,7 @@ impl NativeEngine{
       return Err("Replay must use the quality of the running recording. Stop recording to change it.".into()),
    EngineCommand::RecordStart(_) if self.record_requested||self.record_stopping||self.stopping||
       (self.capture_busy&&!self.replay_requested)=>return Err("recording already starting or stopping".into()),
-   EngineCommand::RecordStart(p) if self.replay_requested&&self.session_profile.as_ref()!=Some(p)=>
+   EngineCommand::RecordStart(p) if self.replay_requested&&!self.session_profile.as_ref().is_some_and(|s|joins(s,p))=>
       return Err("recording must use the already armed encoder profile".into()),
    EngineCommand::Preview{enabled:true,..} if self.preview.is_none()=>return Err("attach trusted preview storage first".into()),
    EngineCommand::Preview{enabled:true,..}=>self.delivery.can_enable()?,
@@ -355,7 +361,7 @@ impl NativeEngine{
      // Never exposed to the UI, so the native buffer can be recycled now.
      self.release_native_frame(seq)?;
     },
-    Err(e)=>{self.context()?.fail();return Err(e);}
+    Err(e)=>{self.context()?.fail("the preview lost its place");return Err(e);}
    }
   }
   Ok(None)

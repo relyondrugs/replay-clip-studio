@@ -56,53 +56,183 @@ struct VideoPacket {
     std::vector<uint8_t> data;
 };
 
-// Replay video, packed one packet after another into 1 MiB blocks taken directly from
-// Windows. Thousands of packets of different sizes on the normal heap leave gaps that
-// are never handed back, so memory crept up for as long as replay ran. A block goes
-// back to Windows with its last packet; a clip being saved keeps its own blocks.
+// Replay video and sound on the drive instead of in memory: one file of 1 MiB places that
+// only this program can open and that Windows deletes with its last handle, also after a
+// crash. A place is used again as soon as nothing in the buffer or a clip being saved needs it.
+class ReplayFile {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    std::mutex mu;
+    std::vector<uint32_t> spare;
+    uint32_t next = 0;
+    std::atomic<bool> bad{false};
+public:
+    static constexpr size_t kBlock = 1ull << 20;
+    ReplayFile() {
+        wchar_t dir[MAX_PATH + 2]{};
+        if (!GetTempPathW(MAX_PATH + 1, dir)) { bad = true; return; }
+        static std::atomic<uint32_t> serial{0};
+        const auto path = std::wstring(dir) + L"ReplayClipStudio-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++serial) + L".replay";
+        h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) bad = true;
+    }
+    ~ReplayFile() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    ReplayFile(const ReplayFile&) = delete;
+    ReplayFile& operator=(const ReplayFile&) = delete;
+    bool broken() const { return bad.load(); }
+    static uint64_t room() {
+        wchar_t dir[MAX_PATH + 2]{};
+        ULARGE_INTEGER n{};
+        return GetTempPathW(MAX_PATH + 1, dir) && GetDiskFreeSpaceExW(dir, &n, nullptr, nullptr) ? n.QuadPart : 0;
+    }
+    uint32_t take() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (spare.empty()) return next++;
+        const uint32_t at = spare.back(); spare.pop_back(); return at;
+    }
+    void give_back(uint32_t at) { std::lock_guard<std::mutex> lk(mu); spare.push_back(at); }
+    bool write(uint32_t at, const uint8_t* p, size_t n) {
+        OVERLAPPED o{}; const uint64_t pos = uint64_t(at) * kBlock;
+        o.Offset = DWORD(pos); o.OffsetHigh = DWORD(pos >> 32);
+        DWORD done = 0;
+        if (WriteFile(h, p, DWORD(n), &done, &o) && done == n) return true;
+        bad = true; return false;
+    }
+    bool read(uint32_t at, size_t from, uint8_t* p, size_t n) const {
+        OVERLAPPED o{}; const uint64_t pos = uint64_t(at) * kBlock + from;
+        o.Offset = DWORD(pos); o.OffsetHigh = DWORD(pos >> 32);
+        DWORD done = 0;
+        return ReadFile(h, p, DWORD(n), &done, &o) && done == n;
+    }
+};
+
+// One stretch of packets, taken directly from Windows. Thousands of packets of different
+// sizes on the normal heap leave gaps that are never handed back, so memory crept up for as
+// long as replay ran. A block goes back with its last packet; a clip being saved keeps its own.
+class ReplayBlock {
+    mutable std::mutex mu;
+    uint8_t* mem = nullptr;
+    std::shared_ptr<ReplayFile> file;
+    uint32_t place = 0;
+public:
+    explicit ReplayBlock(size_t size) {
+        mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!mem) throw std::bad_alloc();
+    }
+    ~ReplayBlock() { if (mem) VirtualFree(mem, 0, MEM_RELEASE); if (file) file->give_back(place); }
+    ReplayBlock(const ReplayBlock&) = delete;
+    ReplayBlock& operator=(const ReplayBlock&) = delete;
+    // Only while it is being filled, which is under the ring's lock and before moving out.
+    void put(size_t at, const uint8_t* p, size_t n) { std::memcpy(mem + at, p, n); }
+    void copy(size_t at, uint8_t* to, size_t n) const {
+        std::lock_guard<std::mutex> lk(mu);
+        if (mem) std::memcpy(to, mem + at, n);
+        else if (!file || !file->read(place, at, to, n)) throw std::runtime_error("The replay could not be read back from the drive.");
+    }
+    // Writing happens without the lock: nothing changes a full block any more.
+    void move_out(const std::shared_ptr<ReplayFile>& f, size_t used) {
+        const uint32_t at = f->take();
+        if (!f->write(at, mem, used)) { f->give_back(at); return; }
+        std::lock_guard<std::mutex> lk(mu);
+        file = f; place = at;
+        VirtualFree(mem, 0, MEM_RELEASE); mem = nullptr;
+    }
+};
 class PacketBytes {
-    std::shared_ptr<const uint8_t> bytes;
-    size_t count = 0;
+    std::shared_ptr<const ReplayBlock> block;
+    uint32_t at = 0, count = 0;
     friend class PacketStore;
 public:
-    const uint8_t* data() const { return bytes.get(); }
     size_t size() const { return count; }
     bool empty() const { return count == 0; }
+    void copy(uint8_t* to) const { block->copy(at, to, count); }
+};
+inline void copy_bytes(const PacketBytes& b, uint8_t* to) { b.copy(to); }
+inline void copy_bytes(const std::vector<uint8_t>& b, uint8_t* to) { std::memcpy(to, b.data(), b.size()); }
+
+// Hands full blocks to the drive on its own thread, so a slow drive never holds up capture.
+class BlockWriter {
+    std::mutex mu;
+    std::condition_variable wake;
+    std::deque<std::pair<std::weak_ptr<ReplayBlock>, size_t>> todo;
+    std::shared_ptr<ReplayFile> file = std::make_shared<ReplayFile>();
+    bool done = false;
+    std::thread worker;
+    void run() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::unique_lock<std::mutex> lk(mu);
+        while (true) {
+            wake.wait(lk, [&] { return done || !todo.empty(); });
+            if (done) return;
+            auto [weak, used] = std::move(todo.front());
+            todo.pop_front();
+            lk.unlock();
+            if (auto b = weak.lock(); b && !file->broken()) b->move_out(file, used);
+            lk.lock();
+        }
+    }
+public:
+    BlockWriter() : worker([this] { run(); }) {}
+    ~BlockWriter() {
+        { std::lock_guard<std::mutex> lk(mu); done = true; }
+        wake.notify_all();
+        worker.join();
+    }
+    bool broken() const { return file->broken(); }
+    // Blocks still in memory because the drive is behind.
+    size_t waiting() { std::lock_guard<std::mutex> lk(mu); return todo.size(); }
+    void add(const std::shared_ptr<ReplayBlock>& b, size_t used) {
+        { std::lock_guard<std::mutex> lk(mu); todo.emplace_back(b, used); }
+        wake.notify_one();
+    }
 };
 class PacketStore {
-    static constexpr size_t kBlock = 1ull << 20;
-    std::shared_ptr<uint8_t> block;
+    static constexpr size_t kBlock = ReplayFile::kBlock;
+    std::shared_ptr<ReplayBlock> block;
     size_t used = 0, room = 0;
+    std::unique_ptr<BlockWriter> writer; // only when the replay is kept on the drive
 public:
     PacketBytes put(const std::vector<uint8_t>& v) {
         if (!block || v.size() > room - used) {
+            if (block && writer && room == kBlock) writer->add(block, used);
             const size_t size = std::max(kBlock, (v.size() + 0xFFFF) & ~size_t(0xFFFF));
-            auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-            if (!p) throw std::bad_alloc();
-            block = std::shared_ptr<uint8_t>(p, [](uint8_t* q) { VirtualFree(q, 0, MEM_RELEASE); });
+            block = std::make_shared<ReplayBlock>(size);
             used = 0; room = size;
         }
-        std::memcpy(block.get() + used, v.data(), v.size());
+        block->put(used, v.data(), v.size());
         PacketBytes out;
-        out.bytes = std::shared_ptr<const uint8_t>(block, block.get() + used);
-        out.count = v.size();
+        out.block = block;
+        out.at = uint32_t(used);
+        out.count = uint32_t(v.size());
         used += v.size();
         return out;
     }
     void clear() { block.reset(); used = room = 0; }
+    void keep_on_drive(bool on) { clear(); writer.reset(); if (on) writer = std::make_unique<BlockWriter>(); }
+    bool on_drive() const { return writer && !writer->broken(); }
+    size_t behind() const { return writer ? writer->waiting() * kBlock : 0; }
 };
 struct StoredVideo {
     int64_t qpc_100ns = 0;
-    int64_t duration_100ns = 0;
+    int32_t duration_100ns = 0;
     bool is_idr = false;
+    PacketBytes data;
+};
+// Half an hour of several tracks is hundreds of thousands of these, so they are kept small.
+struct StoredAudio {
+    int64_t qpc_100ns = 0;
+    int32_t duration_100ns = 0;
+    uint8_t track = 0;
+    bool solo = false;
     PacketBytes data;
 };
 
 struct RingSnapshot {
     // Packet payloads are immutable after admission; snapshots retain ownership
     // without copying compressed video or audio bytes under the ring mutex.
-    std::vector<std::shared_ptr<const StoredVideo>> video;
-    std::vector<std::shared_ptr<const AudioPacket>> audio;
+    std::vector<StoredVideo> video;
+    std::vector<StoredAudio> audio;
     ComPtr<IMFMediaType> video_type;
     ComPtr<IMFMediaType> audio_type;
     int64_t start_qpc = 0;
@@ -167,7 +297,8 @@ inline ComPtr<IMFSinkWriter> open_passthrough_writer(
     IMFMediaType* audio_type,
     DWORD& out_v_stream,
     DWORD& out_a_stream,
-    bool& out_has_audio)
+    bool& out_has_audio,
+    bool wait = false) // for a finished clip: never holds more in memory than is being written
 {
     out_v_stream = 0;
     out_a_stream = DWORD(-1);
@@ -175,7 +306,7 @@ inline ComPtr<IMFSinkWriter> open_passthrough_writer(
 
     ComPtr<IMFAttributes> attr;
     hr_check(MFCreateAttributes(&attr, 2), "writer attr");
-    attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, wait ? FALSE : TRUE);
     // Explicitly specify MP4 container so temp filenames always mux cleanly!
     attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
 
@@ -223,7 +354,7 @@ template<class Bytes> void write_compressed_sample(
     hr_check(MFCreateMemoryBuffer(DWORD(data.size()), &buf), "MFCreateMemoryBuffer");
     BYTE* dst = nullptr;
     hr_check(buf->Lock(&dst, nullptr, nullptr), "buf lock");
-    std::memcpy(dst, data.data(), data.size());
+    copy_bytes(data, dst);
     buf->Unlock();
     buf->SetCurrentLength(DWORD(data.size()));
 
@@ -253,21 +384,18 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
             tmp_path,
             snap.video_type.Get(),
             snap.audio.empty() ? nullptr : snap.audio_type.Get(),
-            v_idx, a_idx, has_audio);
+            v_idx, a_idx, has_audio, true);
 
         const int64_t base_qpc = snap.start_qpc;
         int64_t last_v_pts = -1;
-        for (const auto& packet : snap.video) {
-            const auto& vp = *packet;
-            int64_t pts = std::max<int64_t>(0, vp.qpc_100ns - base_qpc);
-            if (pts <= last_v_pts) pts = last_v_pts + 1;
-            last_v_pts = pts;
-            write_compressed_sample(writer.Get(), v_idx, vp.data, pts, vp.duration_100ns, vp.is_idr);
-        }
-        if (has_audio && a_idx != DWORD(-1)) {
-            std::array<int64_t,9> last_a_pts;last_a_pts.fill(-1);
-            for (const auto& packet : snap.audio) {
-                const auto& ap = *packet;
+        std::array<int64_t,9> last_a_pts; last_a_pts.fill(-1);
+        size_t next_audio = 0;
+        // Sound goes in beside its picture. One after the other, the writer would have to
+        // hold a whole long clip in memory.
+        const auto sound_until = [&](int64_t until) {
+            if (!has_audio || a_idx == DWORD(-1)) return;
+            for (; next_audio < snap.audio.size() && snap.audio[next_audio].qpc_100ns <= until; ++next_audio) {
+                const auto& ap = snap.audio[next_audio];
                 if (ap.track >= last_a_pts.size()) throw std::runtime_error("Invalid audio track index.");
                 if (ap.qpc_100ns < base_qpc || ap.qpc_100ns > snap.end_qpc + 1000000) continue;
                 int64_t pts = std::max<int64_t>(0, ap.qpc_100ns - base_qpc);
@@ -275,7 +403,15 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
                 last_a_pts[ap.track] = pts;
                 write_compressed_sample(writer.Get(), a_idx+ap.track, ap.data, pts, ap.duration_100ns, true);
             }
+        };
+        for (const auto& vp : snap.video) {
+            sound_until(vp.qpc_100ns);
+            int64_t pts = std::max<int64_t>(0, vp.qpc_100ns - base_qpc);
+            if (pts <= last_v_pts) pts = last_v_pts + 1;
+            last_v_pts = pts;
+            write_compressed_sample(writer.Get(), v_idx, vp.data, pts, vp.duration_100ns, vp.is_idr);
         }
+        sound_until(INT64_MAX);
         hr_check(writer->Finalize(), "Finalize");
         writer.Reset();
 
@@ -302,9 +438,11 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
 // ---------------- Dynamic Compressed Replay Ring ----------------
 class ReplayRing {
     std::mutex mu;
-    std::deque<std::shared_ptr<const StoredVideo>> video;
+    std::deque<StoredVideo> video;
     PacketStore store;
-    std::deque<std::shared_ptr<const AudioPacket>> audio;
+    std::deque<StoredAudio> audio;
+    bool drive = false;
+    int64_t saved_until = 0;
     size_t video_bytes = 0;
     size_t audio_bytes = 0;
     uint64_t target_ms = 30000;
@@ -314,23 +452,25 @@ class ReplayRing {
     std::vector<uint8_t> silence; // one packet, for tracks that began later
 
     void trim_audio_locked(int64_t cutoff) {
-        while (!audio.empty() && audio.front()->qpc_100ns < cutoff) {
-            audio_bytes -= audio.front()->data.size();
+        while (!audio.empty() && audio.front().qpc_100ns < cutoff) {
+            audio_bytes -= audio.front().data.size();
             audio.pop_front();
         }
     }
 
     void trim_locked() {
         const int64_t keep_ticks = int64_t(target_ms) * 10000LL;
-        if (!video.empty()) trim_audio_locked(video.front()->qpc_100ns - 5000000LL);
+        // A full or failing drive leaves the rest in memory; then memory sets the limit again.
+        const size_t limit = drive && (!store.on_drive() || store.behind() > kMemory) ? std::min(cap_bytes, kMemory) : cap_bytes;
+        if (!video.empty()) trim_audio_locked(video.front().qpc_100ns - 5000000LL);
         while (!video.empty()) {
-            int64_t newest = video.back()->qpc_100ns + video.back()->duration_100ns;
-            bool over_time = (newest - video.front()->qpc_100ns) > keep_ticks + 12000000LL;
-            bool over_mem = (video_bytes + audio_bytes) > cap_bytes;
+            int64_t newest = video.back().qpc_100ns + video.back().duration_100ns;
+            bool over_time = (newest - video.front().qpc_100ns) > keep_ticks + 12000000LL;
+            bool over_mem = (video_bytes + audio_bytes) > limit;
             if (!over_time && !over_mem) break;
             // Drop up to next IDR so buffer ALWAYS starts on a decodable keyframe!
             size_t drop_end = 1;
-            while (drop_end < video.size() && !video[drop_end]->is_idr) ++drop_end;
+            while (drop_end < video.size() && !video[drop_end].is_idr) ++drop_end;
             if (drop_end >= video.size()) {
                 // A broken encoder may stop producing clean points. Never retain an
                 // unbounded GOP: drop it and reject predictive input until the next IDR.
@@ -342,22 +482,22 @@ class ReplayRing {
                 break;
             }
             for (size_t i = 0; i < drop_end; ++i) {
-                video_bytes -= video.front()->data.size();
+                video_bytes -= video.front().data.size();
                 video.pop_front();
             }
         }
-        if (!video.empty()) trim_audio_locked(video.front()->qpc_100ns - 5000000LL);
+        if (!video.empty()) trim_audio_locked(video.front().qpc_100ns - 5000000LL);
         // While waiting for a keyframe, retain only a bounded recent audio tail.
-        if (!audio.empty() && video.empty()) trim_audio_locked(audio.back()->qpc_100ns - 5000000LL);
-        const size_t audio_limit = std::min<size_t>(64ull << 20, cap_bytes);
-        while (!audio.empty() && (audio_bytes > audio_limit || audio_bytes + video_bytes > cap_bytes)) {
-            audio_bytes -= audio.front()->data.size();
+        if (!audio.empty() && video.empty()) trim_audio_locked(audio.back().qpc_100ns - 5000000LL);
+        const size_t audio_limit = drive ? limit : std::min<size_t>(64ull << 20, cap_bytes);
+        while (!audio.empty() && (audio_bytes > audio_limit || audio_bytes + video_bytes > limit)) {
+            audio_bytes -= audio.front().data.size();
             audio.pop_front();
         }
     }
 
 public:
-    void configure(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio) {
+    void configure(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio, bool on_drive) {
         std::lock_guard<std::mutex> lk(mu);
         video.clear();
         audio.clear();
@@ -366,26 +506,34 @@ public:
         audio_bytes = 0;
         video_type.Reset();
         audio_type.Reset();
-        size_locked(replay_ms, bitrate_mbps, with_audio);
+        size_locked(replay_ms, bitrate_mbps, with_audio, on_drive);
     }
     // Empties the buffer for a new length; the running encoder's types stay valid.
-    void restart(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio) {
+    void restart(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio, bool on_drive) {
         std::lock_guard<std::mutex> lk(mu);
         video.clear();
         audio.clear();
         store.clear();
         video_bytes = 0;
         audio_bytes = 0;
-        size_locked(replay_ms, bitrate_mbps, with_audio);
+        size_locked(replay_ms, bitrate_mbps, with_audio, on_drive);
     }
 
 private:
-    void size_locked(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio) {
+    static constexpr size_t kMemory = 512ull << 20;
+    void size_locked(uint32_t replay_ms, uint32_t bitrate_mbps, bool with_audio, bool on_drive) {
         target_ms = replay_ms;
+        drive = on_drive;
+        store.keep_on_drive(on_drive);
         // Dynamic sizing with 1.4x headroom for VBR peaks & GOP boundaries, capped at 512 MiB
-        double bytes_per_sec = (double(bitrate_mbps) * 1000000.0 + (with_audio ? 256000.0 : 0.0)) / 8.0;
+        const double sound = !with_audio ? 0.0 : on_drive ? 9 * 192000.0 : 256000.0;
+        double bytes_per_sec = (double(bitrate_mbps) * 1000000.0 + sound) / 8.0;
         size_t need = static_cast<size_t>(bytes_per_sec * (double(replay_ms) / 1000.0) * 1.4) + (16ull << 20);
-        cap_bytes = std::clamp<size_t>(need, 64ull << 20, 512ull << 20);
+        cap_bytes = std::clamp<size_t>(need, 64ull << 20, kMemory);
+        if (on_drive) { // never the last 2 GB of the drive
+            const uint64_t room = ReplayFile::room(), spare = 2ull << 30;
+            cap_bytes = size_t(std::clamp<uint64_t>(need, 64ull << 20, std::max<uint64_t>(64ull << 20, room > spare ? room - spare : 0)));
+        }
     }
 
 public:
@@ -405,8 +553,8 @@ public:
             return;
         }
         if (video.empty() && !p.is_idr) return; // first packet must decode independently
-        auto packet = std::make_shared<const StoredVideo>(StoredVideo{ p.qpc_100ns, p.duration_100ns, p.is_idr, store.put(p.data) });
-        video_bytes += packet->data.size();
+        StoredVideo packet{ p.qpc_100ns, int32_t(p.duration_100ns), p.is_idr, store.put(p.data) };
+        video_bytes += packet.data.size();
         video.push_back(std::move(packet));
         trim_locked();
     }
@@ -414,8 +562,8 @@ public:
     void push_audio(AudioPacket&& p) {
         std::lock_guard<std::mutex> lk(mu);
         if (p.data.empty() || p.data.size() > std::min<size_t>(64ull << 20, cap_bytes)) return;
-        auto packet = std::make_shared<const AudioPacket>(std::move(p));
-        audio_bytes += packet->data.size();
+        StoredAudio packet{ p.qpc_100ns, int32_t(p.duration_100ns), uint8_t(p.track), p.solo, store.put(p.data) };
+        audio_bytes += packet.data.size();
         audio.push_back(std::move(packet));
         trim_locked();
     }
@@ -426,7 +574,7 @@ public:
         used_bytes = video_bytes + audio_bytes;
         out_cap_bytes = cap_bytes;
         if (video.size() < 2) { held_ms = 0; actual_mbps = 0.0; return; }
-        int64_t span = (video.back()->qpc_100ns + video.back()->duration_100ns) - video.front()->qpc_100ns;
+        int64_t span = (video.back().qpc_100ns + video.back().duration_100ns) - video.front().qpc_100ns;
         held_ms = uint64_t(std::max<int64_t>(0, span / 10000));
         double secs = double(held_ms) / 1000.0;
         actual_mbps = secs > 0.1 ? (double(video_bytes) * 8.0 / secs / 1000000.0) : 0.0;
@@ -434,26 +582,31 @@ public:
 
     bool ready() {
         std::lock_guard<std::mutex> lk(mu);
-        return video.size() >= 2 && video.front()->is_idr && bool(video_type);
+        return video.size() >= 2 && video.front().is_idr && bool(video_type);
     }
 
-    RingSnapshot snapshot() {
+    // The last last_ms, or everything that is kept when that is 0.
+    // open_end keeps sound that is newer than the last picture, for a recording that goes on.
+    RingSnapshot snapshot(uint32_t last_ms = 0, bool fresh = false, bool open_end = false) {
         std::lock_guard<std::mutex> lk(mu);
         RingSnapshot s;
         if (video.empty()) return s;
+        const int64_t keep = last_ms ? std::min<int64_t>(last_ms, int64_t(target_ms)) : int64_t(target_ms);
         // Find first IDR at or after (end - target_ms)
-        int64_t end_qpc = video.back()->qpc_100ns + video.back()->duration_100ns;
-        int64_t want_start = end_qpc - int64_t(target_ms) * 10000LL;
+        int64_t end_qpc = video.back().qpc_100ns + video.back().duration_100ns;
+        int64_t want_start = end_qpc - keep * 10000LL;
+        if (fresh) want_start = std::max(want_start, saved_until); // nothing twice in two clips
+        saved_until = end_qpc;
         size_t start_idx = 0;
         for (size_t i = 0; i < video.size(); ++i) {
-            if (video[i]->is_idr && video[i]->qpc_100ns <= want_start) start_idx = i;
+            if (video[i].is_idr && video[i].qpc_100ns <= want_start) start_idx = i;
         }
         // Make sure start_idx is an IDR
-        while (start_idx < video.size() && !video[start_idx]->is_idr) ++start_idx;
+        while (start_idx < video.size() && !video[start_idx].is_idr) ++start_idx;
         if (start_idx >= video.size()) return s;
         s.video.assign(video.begin() + start_idx, video.end());
-        s.start_qpc = s.video.front()->qpc_100ns;
-        s.end_qpc = s.video.back()->qpc_100ns + s.video.back()->duration_100ns;
+        s.start_qpc = s.video.front().qpc_100ns;
+        s.end_qpc = s.video.back().qpc_100ns + s.video.back().duration_100ns;
         s.video_type = video_type;
         s.audio_type = audio_type;
         UINT32 tracks = 1;
@@ -461,9 +614,9 @@ public:
         std::array<int64_t, 9> head;
         head.fill(INT64_MAX);
         for (const auto& ap : audio) {
-            if (ap->qpc_100ns >= s.start_qpc && ap->qpc_100ns <= s.end_qpc && ap->track < std::min<UINT32>(tracks, 9)) {
+            if (ap.qpc_100ns >= s.start_qpc && (open_end || ap.qpc_100ns <= s.end_qpc) && ap.track < std::min<UINT32>(tracks, 9)) {
                 s.audio.push_back(ap);
-                head[ap->track] = std::min(head[ap->track], ap->qpc_100ns);
+                head[ap.track] = std::min(head[ap.track], ap.qpc_100ns);
             }
         }
         if (audio_type) fill_heads(s, std::min<UINT32>(tracks, 9), head);
@@ -479,29 +632,31 @@ private:
         if (tracks > 1) {
             const int64_t joined = head[1];
             for (size_t i = 0; i < before; ++i) {
-                const auto& ap = *s.audio[i];
+                const auto ap = s.audio[i];
                 if (ap.track || !ap.solo || (joined != INT64_MAX && ap.qpc_100ns + ap.duration_100ns / 2 > joined)) continue;
-                auto copy = std::make_shared<AudioPacket>(ap);
-                copy->track = 1;
+                auto copy = ap;
+                copy.track = 1;
                 head[1] = std::min(head[1], ap.qpc_100ns);
                 s.audio.push_back(std::move(copy));
             }
         }
+        PacketStore own;
+        const PacketBytes none = silence.empty() ? PacketBytes{} : own.put(silence);
         if (!silence.empty()) for (UINT32 t = 0; t < tracks; ++t) {
             const int64_t end = head[t] == INT64_MAX ? s.end_qpc : head[t];
             for (int64_t k = 1;; ++k) {
                 const int64_t at = end - k * 640000 / 3; // 1024 samples at 48 kHz
                 if (at < s.start_qpc) break;
-                auto quiet = std::make_shared<AudioPacket>();
-                quiet->track = t;
-                quiet->qpc_100ns = at;
-                quiet->duration_100ns = 213333;
-                quiet->data = silence;
+                StoredAudio quiet;
+                quiet.track = t;
+                quiet.qpc_100ns = at;
+                quiet.duration_100ns = 213333;
+                quiet.data = none;
                 s.audio.push_back(std::move(quiet));
             }
         }
         if (s.audio.size() != before)
-            std::stable_sort(s.audio.begin(), s.audio.end(), [](const auto& a, const auto& b) { return a->qpc_100ns < b->qpc_100ns; });
+            std::stable_sort(s.audio.begin(), s.audio.end(), [](const auto& a, const auto& b) { return a.qpc_100ns < b.qpc_100ns; });
     }
 
 public:
@@ -529,8 +684,73 @@ class DirectRecorder {
     uint64_t v_frames = 0;
     std::string last_err;
     std::atomic<uint64_t> rec_ms{0};
+    // A recording can begin with the replay. That part is written beside the capture,
+    // while the packets of right now wait here in their order.
+    std::thread lead;
+    bool leading = false;
+    std::deque<std::variant<VideoPacket, AudioPacket>> held;
+
+    void video_locked(const VideoPacket& vp) {
+        int64_t pts = std::max<int64_t>(0, vp.qpc_100ns - base_qpc);
+        if (pts <= last_v_pts) pts = last_v_pts + 1;
+        last_v_pts = pts;
+        try {
+            write_compressed_sample(writer.Get(), v_stream, vp.data, pts, vp.duration_100ns, vp.is_idr);
+            ++v_frames;
+            rec_ms.store(uint64_t((pts + vp.duration_100ns) / 10000));
+        } catch (const std::exception& e) {
+            if (last_err.empty()) last_err = e.what();
+        }
+    }
+    void audio_locked(const AudioPacket& ap) {
+        if (ap.qpc_100ns < base_qpc) return;
+        if (ap.track >= a_tracks) return;
+        if (ap.track >= last_a_pts.size()) { last_err = "Invalid audio track index."; return; }
+        int64_t pts = std::max<int64_t>(0, ap.qpc_100ns - base_qpc);
+        if (pts <= last_a_pts[ap.track]) pts = last_a_pts[ap.track] + 1;
+        last_a_pts[ap.track] = pts;
+        try {
+            write_compressed_sample(writer.Get(), a_stream+ap.track, ap.data, pts, ap.duration_100ns, true);
+        } catch (const std::exception& e) { if (last_err.empty()) last_err = e.what(); }
+    }
+    void write_lead(RingSnapshot snap) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        std::string why;
+        try {
+            size_t next = 0;
+            const auto sound_until = [&](int64_t until) {
+                for (; has_audio && next < snap.audio.size() && snap.audio[next].qpc_100ns <= until; ++next) {
+                    const auto& ap = snap.audio[next];
+                    if (ap.track >= a_tracks || ap.track >= last_a_pts.size()) continue;
+                    int64_t pts = std::max<int64_t>(0, ap.qpc_100ns - base_qpc);
+                    if (pts <= last_a_pts[ap.track]) pts = last_a_pts[ap.track] + 1;
+                    last_a_pts[ap.track] = pts;
+                    write_compressed_sample(writer.Get(), a_stream+ap.track, ap.data, pts, ap.duration_100ns, true);
+                }
+            };
+            for (const auto& vp : snap.video) {
+                sound_until(vp.qpc_100ns);
+                last_v_pts = std::max(last_v_pts + 1, vp.qpc_100ns - base_qpc);
+                write_compressed_sample(writer.Get(), v_stream, vp.data, last_v_pts, vp.duration_100ns, vp.is_idr);
+                ++v_frames;
+            }
+            sound_until(INT64_MAX);
+        } catch (const std::exception& e) { why = e.what(); }
+        snap = {};
+        std::lock_guard<std::mutex> lk(mu);
+        if (!why.empty() && last_err.empty()) last_err = why;
+        for (const auto& p : held) {
+            if (const auto* v = std::get_if<VideoPacket>(&p)) video_locked(*v);
+            else audio_locked(std::get<AudioPacket>(p));
+        }
+        held.clear();
+        leading = false;
+        CoUninitialize();
+    }
+    void finish_lead() { if (lead.joinable()) lead.join(); }
 
 public:
+    ~DirectRecorder() { finish_lead(); }
     bool is_recording() const { return active; }
     uint64_t duration_ms() const { return rec_ms.load(); }
     std::string failure() { std::lock_guard<std::mutex> lk(mu); return last_err; }
@@ -554,7 +774,8 @@ public:
         return active || pending_start;
     }
 
-    void push_video_deferred(const VideoPacket& vp, IMFMediaType* vtype, IMFMediaType* atype) {
+    // before() gives what the recording should begin with, or nothing.
+    void push_video_deferred(const VideoPacket& vp, IMFMediaType* vtype, IMFMediaType* atype, const std::function<RingSnapshot()>& before = {}) {
         std::lock_guard<std::mutex> lk(mu);
         if (pending_start && !active) {
             if (!vp.is_idr || !vtype) return;
@@ -562,14 +783,23 @@ public:
                 final_path = unique_mp4_path(pending_dir, "Recording");
                 tmp_path = final_path + ".recording.mp4";
                 metadata=track_manifest(atype);
-                writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio);
+                RingSnapshot first;
+                if (before) first = before();
+                const bool led = !first.video.empty();
+                writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio, led);
                 a_tracks = 1;
                 if (atype) atype->GetUINT32(StemCount, &a_tracks);
-                base_qpc = vp.qpc_100ns;
+                base_qpc = led ? first.start_qpc : vp.qpc_100ns;
                 last_v_pts = -1;
                 last_a_pts.fill(-1);
                 v_frames = 0;
                 rec_ms.store(0);
+                if (led) {
+                    finish_lead();
+                    held.clear();
+                    leading = true;
+                    lead = std::thread([this, s = std::move(first)]() mutable { write_lead(std::move(s)); });
+                }
                 pending_start = false;
                 active = true;
             } catch (const std::exception& e) {
@@ -579,72 +809,21 @@ public:
             }
         }
         if (!active || !writer) return;
-        int64_t pts = std::max<int64_t>(0, vp.qpc_100ns - base_qpc);
-        if (pts <= last_v_pts) pts = last_v_pts + 1;
-        last_v_pts = pts;
-        try {
-            write_compressed_sample(writer.Get(), v_stream, vp.data, pts, vp.duration_100ns, vp.is_idr);
-            ++v_frames;
-            rec_ms.store(uint64_t((pts + vp.duration_100ns) / 10000));
-        } catch (const std::exception& e) {
-            if (last_err.empty()) last_err = e.what();
-        }
-    }
-
-    void start(const std::string& out_dir, IMFMediaType* vtype, IMFMediaType* atype) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (active) return;
-        final_path = unique_mp4_path(out_dir, "Recording");
-        tmp_path = final_path + ".recording.mp4";
-        metadata=track_manifest(atype);
-        writer = open_passthrough_writer(tmp_path, vtype, atype, v_stream, a_stream, has_audio);
-        a_tracks = 1;
-        if (atype) atype->GetUINT32(StemCount, &a_tracks);
-        base_qpc = 0;
-        last_v_pts = -1;
-        last_a_pts.fill(-1);
-        v_frames = 0;
-        rec_ms.store(0);
-        active = true;
-        last_err.clear();
-    }
-
-    void push_video(const VideoPacket& vp) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!active || !writer) return;
-        if (base_qpc == 0) {
-            if (!vp.is_idr) return; // ALWAYS start continuous recording on an IDR keyframe!
-            base_qpc = vp.qpc_100ns;
-        }
-        int64_t pts = std::max<int64_t>(0, vp.qpc_100ns - base_qpc);
-        if (pts <= last_v_pts) pts = last_v_pts + 1;
-        last_v_pts = pts;
-        try {
-            write_compressed_sample(writer.Get(), v_stream, vp.data, pts, vp.duration_100ns, vp.is_idr);
-            ++v_frames;
-            rec_ms.store(uint64_t((pts + vp.duration_100ns) / 10000));
-        } catch (const std::exception& e) {
-            if (last_err.empty()) last_err = e.what();
-        }
+        if (leading) held.emplace_back(vp);
+        else video_locked(vp);
     }
 
     void push_audio(const AudioPacket& ap) {
         std::lock_guard<std::mutex> lk(mu);
         if (!active || !writer || !has_audio || base_qpc == 0) return;
-        if (ap.qpc_100ns < base_qpc) return;
-        if (ap.track >= a_tracks) return;
-        if (ap.track >= last_a_pts.size()) { last_err = "Invalid audio track index."; return; }
-        int64_t pts = std::max<int64_t>(0, ap.qpc_100ns - base_qpc);
-        if (pts <= last_a_pts[ap.track]) pts = last_a_pts[ap.track] + 1;
-        last_a_pts[ap.track] = pts;
-        try {
-            write_compressed_sample(writer.Get(), a_stream+ap.track, ap.data, pts, ap.duration_100ns, true);
-        } catch (const std::exception& e) { if (last_err.empty()) last_err = e.what(); }
+        if (leading) held.emplace_back(ap);
+        else audio_locked(ap);
     }
 
     // Do not publish a silently incomplete recording. Preserve a private temporary
     // file for recovery, if possible, while releasing the sink and file handles.
     void abort() {
+        finish_lead();
         std::lock_guard<std::mutex> lk(mu);
         active = false; pending_start = false;
         if (writer) { try { writer->Finalize(); } catch (...) {} writer.Reset(); }
@@ -653,6 +832,7 @@ public:
 
     SaveResult stop() {
         SaveResult res;
+        finish_lead();
         std::lock_guard<std::mutex> lk(mu);
         if (!active && !pending_start) { res.error = "Not recording."; return res; }
         if (pending_start && !active) { pending_start = false; res.error = "Recording stopped before first keyframe."; return res; }

@@ -537,10 +537,30 @@ pub fn pick_file(
     filter: Option<(&str, &str)>,
     done: impl FnOnce(io::Result<Option<PathBuf>>) + Send + 'static,
 ) {
+    ask_files(owner, title, filter, false, |r| {
+        done(r.map(|mut all| all.pop()))
+    });
+}
+/// The same for several files at once; an empty list means cancelled.
+pub fn pick_files(
+    owner: Option<usize>,
+    title: &str,
+    filter: (&str, &str),
+    done: impl FnOnce(io::Result<Vec<PathBuf>>) + Send + 'static,
+) {
+    ask_files(owner, title, Some(filter), true, done);
+}
+fn ask_files(
+    owner: Option<usize>,
+    title: &str,
+    filter: Option<(&str, &str)>,
+    several: bool,
+    done: impl FnOnce(io::Result<Vec<PathBuf>>) + Send + 'static,
+) {
     let title = wide(title);
     let filter = filter.map(|(a, b)| (wide(a), wide(b)));
     std::thread::spawn(move || {
-        let ask = || -> io::Result<Option<PathBuf>> {
+        let ask = || -> io::Result<Vec<PathBuf>> {
             let _com = Com::enter()?;
             unsafe {
                 let d: IFileOpenDialog =
@@ -561,21 +581,87 @@ pub fn pick_file(
                     }
                     None => flags |= FOS_PICKFOLDERS,
                 }
+                if several {
+                    flags |= FOS_ALLOWMULTISELECT;
+                }
                 d.SetOptions(flags).map_err(other)?;
                 d.SetTitle(PCWSTR(title.as_ptr())).map_err(other)?;
                 match d.Show(owner.map(|h| HWND(h as _))) {
                     Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
-                        return Ok(None);
+                        return Ok(vec![]);
                     }
                     r => r.map_err(other)?,
                 }
-                item_path(&d.GetResult().map_err(other)?)
-                    .map(Some)
+                let list = d.GetResults().map_err(other)?;
+                let n = list.GetCount().map_err(other)?;
+                (0..n)
+                    .map(|i| item_path(&list.GetItemAt(i)?))
+                    .collect::<W<Vec<_>>>()
                     .map_err(other)
             }
         };
         done(ask());
     });
+}
+
+// ------------------------------------------------------------ dragging files out
+struct Ole;
+impl Ole {
+    fn enter() -> io::Result<Self> {
+        unsafe { windows::Win32::System::Ole::OleInitialize(None) }.map_err(other)?;
+        Ok(Self)
+    }
+}
+impl Drop for Ole {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::System::Ole::OleUninitialize() }
+    }
+}
+/// The files as Explorer itself would hand them over. OLE must be running here.
+unsafe fn files_object(paths: &[PathBuf]) -> W<IDataObject> {
+    struct Ids(Vec<*const Common::ITEMIDLIST>);
+    impl Drop for Ids {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                unsafe { ILFree(Some(*p)) }
+            }
+        }
+    }
+    let mut ids = Ids(vec![]);
+    for p in paths {
+        let name = wide(&p.to_string_lossy().replace('/', "\\"));
+        let id = unsafe { ILCreateFromPathW(PCWSTR(name.as_ptr())) };
+        if id.is_null() {
+            return Err(windows::core::Error::from_hresult(E_ABORT));
+        }
+        ids.0.push(id);
+    }
+    unsafe { SHCreateShellItemArrayFromIDLists(&ids.0)?.BindToHandler(None, &BHID_DataObject) }
+}
+/// Lets the person drop these files into another program. Returns when the mouse
+/// button is released; call it from the window's own thread while it is down.
+pub fn drag_files(hwnd: usize, paths: &[PathBuf]) -> io::Result<()> {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, IDropSource};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetSystemMetrics(n: i32) -> i32;
+    }
+    // SAFETY: plain queries. With the buttons swapped, the main one is the right one.
+    let held = unsafe { GetAsyncKeyState(if GetSystemMetrics(23) != 0 { 2 } else { 1 }) < 0 };
+    if !held || paths.is_empty() {
+        return Ok(()); // already released; dropping now could land anywhere
+    }
+    let _ole = Ole::enter()?;
+    let window = HWND(hwnd as _);
+    unsafe {
+        let data = files_object(paths).map_err(other)?;
+        // Copy only: no program may move the clip out of the Library.
+        let done = SHDoDragDrop(Some(window), &data, None::<&IDropSource>, DROPEFFECT_COPY);
+        // The release went to the drag, so the window still thinks the button is down.
+        let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), LPARAM(-1));
+        done.map(|_| ()).map_err(other)
+    }
 }
 
 // --------------------------------------------------------------- recycle bin
@@ -881,6 +967,40 @@ mod tests {
         let d = std::env::temp_dir().join(format!("replay-shell-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+    #[test]
+    fn dragged_files_are_handed_over_as_a_plain_list() {
+        let d = std::env::temp_dir().join(format!("replay-drag-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let all = [d.join("one é.mp4"), d.join("two.mkv")];
+        for p in &all {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let _ole = Ole::enter().unwrap();
+        let want = FORMATETC {
+            cfFormat: 15, // CF_HDROP, what chats and folders ask for
+            ptd: std::ptr::null_mut(),
+            dwAspect: 1,
+            lindex: -1,
+            tymed: 1,
+        };
+        unsafe {
+            let data = files_object(&all).unwrap();
+            let got = data.GetData(&want).unwrap();
+            let drop = HDROP(got.u.hGlobal.0);
+            assert_eq!(DragQueryFileW(drop, u32::MAX, None), 2);
+            for (i, p) in all.iter().enumerate() {
+                let mut b = [0u16; 400];
+                let n = DragQueryFileW(drop, i as u32, Some(&mut b)) as usize;
+                let name = PathBuf::from(String::from_utf16_lossy(&b[..n]));
+                assert_eq!(name.file_name(), p.file_name());
+                assert!(name.is_file());
+            }
+            assert!(files_object(&[d.join("missing.mp4")]).is_err());
+        }
+        // Nobody is holding the mouse button, so nothing may be dropped anywhere.
+        drag_files(0, &all).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn a_changed_file_is_never_recycled() {

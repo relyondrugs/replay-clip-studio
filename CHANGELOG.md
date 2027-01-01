@@ -2,6 +2,44 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.5.0 (January 1, 2027)
+
+The biggest update so far. Everything new starts switched off if you already use the app, so nothing changes until you choose it.
+
+Less memory, longer replays
+
+- Keep the replay on your drive. The app then waited next to the clock with about 35 MB in our test, instead of about 90 MB (30 seconds, 1080p 60, 8 Mbps, no sound). Turn it on in Settings, Recording. New installs start with it on. The temporary file is deleted by itself.
+- Replay can be up to 30 minutes long.
+
+Saving clips
+
+- Keep going after I press save: the clip also gets the next 3 to 20 seconds.
+- Shortcuts that save only the last 15 or 30 seconds, or 1, 2 or 5 minutes, while replay keeps more.
+- Don't repeat moments: two clips soon after each other share nothing.
+- Start recordings with the replay, so a recording also has what happened before you pressed Record.
+- A shortcut that deletes the clip you just saved. It goes to the Recycle Bin.
+- Save with a button combination on an Xbox or PlayStation controller.
+
+Games and sound
+
+- Turn replay on with any game from Steam, Epic, Riot, Xbox and others, and leave out the ones you don't want.
+- Each game can keep its own quality and replay length.
+- Record only the sound of your game, or of one program, without an extra app.
+- A noise filter for your microphone, light or strong.
+
+Editor
+
+- Speed from 0.25x to 4x, for the whole clip or for each part after a split. Voices keep their pitch.
+- Eight looks, such as Vivid, Warm, Old film and Black and white, with a strength slider.
+- Wide, vertical or square. Drag the picture to choose what stays, zoom in, or show the whole picture with blurred sides. You see it while you edit.
+- Save under 10, 25, 50 or 100 MB.
+
+Library
+
+- Join 2 to 8 clips into one.
+- Add videos from other folders: MP4, MOV, MKV, WebM and M4V. They stay where they are.
+- Drag a clip straight into a chat or folder, or copy a small version that fits.
+
 ## 0.4.8 (December 31, 2026)
 
 - Turning on replay or recording connects the screen, window or camera your scene used last time. Before, it said "Add a source to this scene first" although the source was there.

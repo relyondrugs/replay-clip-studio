@@ -2,7 +2,10 @@
 //! Parts cut from the picture are gone from the result; parts cut from a sound
 //! track are silent. Exports use a software H.264 encode, like every other trim.
 use super::*;
-use crate::clip_provenance::{self, Stem};
+use crate::{
+    clip_provenance::{self, Stem},
+    clip_style::{Frame, Look, Tone},
+};
 use std::{ffi::OsString, sync::atomic::AtomicBool};
 
 /// Each part is one more open copy of the clip while exporting.
@@ -21,16 +24,28 @@ pub struct Lane {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Cut {
     pub video: Vec<[u64; 2]>,
+    /// Percent for each part of the picture; 200 is twice as fast. Empty is all 100.
+    pub speed: Vec<u16>,
     pub lanes: Vec<Lane>,
     /// Keep every track on its own after the mix, so it can be edited again.
     pub separate: bool,
-    /// The middle of the picture as an upright 9:16 video.
-    pub vertical: bool,
+    pub frame: Frame,
+    pub look: Look,
+    /// 0.0 to 1.0
+    pub strength: f32,
     pub max_bytes: Option<u64>,
 }
 impl Cut {
     pub fn length_ms(&self) -> u64 {
-        self.video.iter().map(|[a, b]| b.saturating_sub(*a)).sum()
+        (0..self.video.len()).map(|i| self.part_ms(i)).sum()
+    }
+    fn pace(&self, i: usize) -> u64 {
+        u64::from(self.speed.get(i).copied().unwrap_or(100).max(1))
+    }
+    /// How long one part lasts in the result.
+    fn part_ms(&self, i: usize) -> u64 {
+        let [a, b] = self.video[i];
+        b.saturating_sub(a) * 100 / self.pace(i)
     }
     pub fn validate(&self, duration_ms: u64) -> io::Result<()> {
         let ordered = |parts: &[[u64; 2]]| {
@@ -44,6 +59,13 @@ impl Cut {
         }
         if self.video.len() > MAX_PARTS {
             return Err(invalid("A clip can be cut into up to 20 parts at once."));
+        }
+        if !(self.speed.is_empty() || self.speed.len() == self.video.len())
+            || self.speed.iter().any(|s| !(25..=400).contains(s))
+            || !self.frame.valid()
+            || !(0.0..=1.0).contains(&self.strength)
+        {
+            return Err(invalid("The speed, shape or look could not be used."));
         }
         if self.lanes.len() > 16
             || self.lanes.iter().enumerate().any(|(i, l)| {
@@ -60,13 +82,21 @@ impl Cut {
     pub fn from(&self, at_ms: u64) -> Cut {
         let mut cut = self.clone();
         let mut skip = at_ms;
-        cut.video.retain_mut(|[a, b]| {
-            let len = *b - *a;
+        (cut.video, cut.speed) = (vec![], vec![]);
+        for (i, [a, b]) in self.video.iter().copied().enumerate() {
+            let len = self.part_ms(i);
             let drop = skip.min(len);
             skip -= drop;
-            *a += drop;
-            *a < *b
-        });
+            let a = if drop == len {
+                b
+            } else {
+                a + drop * self.pace(i) / 100
+            };
+            if a < b {
+                cut.video.push([a, b]);
+                cut.speed.push(self.pace(i) as u16);
+            }
+        }
         cut
     }
 }
@@ -108,10 +138,11 @@ fn lane_graph(cut: &Cut) -> Vec<String> {
                 format!(",aeval=exprs='val(ch)*min(1,{})':c=same", on.join("+"))
             };
             out.push(format!(
-                "[{i}:{}]aresample=48000:first_pts=0,{SILENT},volume={:.4}{gate},apad,atrim=end={}[t{k}p{i}]",
+                "[{i}:{}]aresample=48000:first_pts=0,{SILENT},volume={:.4}{gate}{},apad,atrim=end={}[t{k}p{i}]",
                 l.stream,
                 l.gain,
-                secs(b - a)
+                tempo(cut.pace(i)),
+                secs(cut.part_ms(i))
             ));
         }
         let parts: String = (0..cut.video.len())
@@ -123,6 +154,14 @@ fn lane_graph(cut: &Cut) -> Vec<String> {
         });
     }
     out
+}
+/// Faster or slower without changing how high voices sound.
+fn tempo(pace: u64) -> String {
+    match pace {
+        100 => String::new(),
+        p if p < 50 => format!(",atempo=0.5,atempo={:.4}", p as f64 / 50.0),
+        p => format!(",atempo={:.4}", p as f64 / 100.0),
+    }
 }
 fn mix_graph(names: &[String]) -> String {
     const GUARD: &str = "alimiter=limit=0.95:level=0:latency=1[mix]";
@@ -139,10 +178,14 @@ fn video_graph(cut: &Cut, stream: &str, fps: &str, after: &str) -> Vec<String> {
         .video
         .iter()
         .enumerate()
-        .map(|(i, [a, b])| {
+        .map(|(i, _)| {
+            let pace = match cut.pace(i) {
+                100 => String::new(),
+                p => format!("*100/{p}"),
+            };
             format!(
-                "[{i}:{stream}]setpts='PTS-mod(STARTPTS*TB,1/{fps})/TB',fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end={},setsar=1,format=yuv420p[v{i}]",
-                secs(b - a)
+                "[{i}:{stream}]setpts='(PTS-mod(STARTPTS*TB,1/{fps})/TB){pace}',fps={fps}:start_time=0,tpad=stop_mode=clone:stop_duration=1,trim=end={},setsar=1,format=yuv420p[v{i}]",
+                secs(cut.part_ms(i))
             )
         })
         .collect();
@@ -169,8 +212,10 @@ pub fn play_args(clip: &Path, cut: &Cut, picture: Option<(usize, usize, u64)>) -
     }
     inputs(&mut cmd, clip, cut);
     if let Some((w, h, fps)) = picture {
+        // The shape is drawn by the window itself, so it can be moved while playing.
+        let look = Tone::new(cut.look, cut.strength).map_or(String::new(), |t| t.graph());
         let fit = format!(
-            ",scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=rgba"
+            ",scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=rgba{look}"
         );
         let graph = video_graph(cut, "v:0", &fps.to_string(), &fit).join(";");
         cmd.args(["-filter_complex", &graph, "-map", "[vout]", "-an"]);
@@ -356,13 +401,7 @@ pub(super) fn render(
     cut: &Cut,
 ) -> io::Result<Vec<Stem>> {
     cut.validate(input.info.duration_ms)?;
-    if !matches!(input.pix.as_str(), "yuv420p" | "yuvj420p")
-        || matches!(input.transfer.as_str(), "smpte2084" | "arib-std-b67")
-    {
-        return Err(invalid(
-            "This export supports normal 8-bit video only. The clip is unchanged.",
-        ));
-    }
+    usable(input)?;
     let tracks = &input.info.audio;
     if let Some(l) = cut
         .lanes
@@ -371,14 +410,7 @@ pub(super) fn render(
     {
         return Err(invalid(&format!("Track {} is not in this clip.", l.stream)));
     }
-    let steady =
-        input.fps >= 20.0 && input.fps <= 120.01 && (input.nominal_fps - input.fps).abs() <= 0.001;
-    let fps = match input.fps {
-        f if steady => format!("{f:.6}"),
-        f if f > 60.01 => "120".into(),
-        f if f > 30.01 => "60".into(),
-        _ => "30".into(),
-    };
+    let fps = rate(input);
     let frame_ms = 1000.0 / fps.parse::<f64>().unwrap_or(30.0);
     let mut squeeze = 1.0;
     for attempt in 0..3 {
@@ -387,11 +419,18 @@ pub(super) fn render(
             Some(max) => Some(fit_size(cut, (max as f64 * squeeze) as u64, 1080)?),
         };
         let mut after = String::new();
-        if cut.vertical {
-            after += ",crop='trunc(min(iw,ih*9/16)/2)*2:ih'";
+        if let Some(t) = Tone::new(cut.look, cut.strength) {
+            after += &format!(
+                ",format=gbrp{},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                t.graph()
+            );
         }
-        if let Some((tall, _)) = size {
-            after += &format!(",scale=-2:'trunc(min(ih,{tall})/2)*2'");
+        after += &cut.frame.graph(input.size);
+        if let Some((short, _)) = size {
+            // The short side, so an upright video keeps its sharpness too.
+            after += &format!(
+                ",scale='if(lt(iw,ih),trunc(min(iw,{short})/2)*2,-2)':'if(lt(iw,ih),-2,trunc(min(ih,{short})/2)*2)'"
+            );
         }
         let mut graph = video_graph(cut, &input.video_index.to_string(), &fps, &after);
         graph.extend(lane_graph(cut));
@@ -433,6 +472,9 @@ pub(super) fn render(
         }
         cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
         cmd.args(["-c:v", "libx264", "-threads:v", "4", "-pix_fmt", "yuv420p"]);
+        if Tone::new(cut.look, cut.strength).is_some() {
+            cmd.args(["-colorspace", "bt709", "-color_range", "tv"]);
+        }
         match size {
             None => cmd.args(["-preset", "veryfast", "-crf", "17"]),
             Some((_, kbps)) => cmd.args([
@@ -463,7 +505,7 @@ pub(super) fn render(
                 if n == 0 { "default" } else { "0" },
             ]);
         }
-        run(cmd.arg(part), Duration::from_secs(1800))?;
+        run(cmd.arg(part), patience(cut.length_ms()))?;
         let bytes = fs::metadata(part)?.len();
         match cut.max_bytes {
             Some(max) if bytes > max => {
@@ -504,6 +546,41 @@ pub(super) fn render(
         vec![]
     })
 }
+/// Generous, so that a half-hour recording on a slow computer still gets done.
+fn patience(length_ms: u64) -> Duration {
+    Duration::from_secs(1800.max(length_ms / 1000 * 6))
+}
+fn usable(input: &Details) -> io::Result<()> {
+    const KNOWN: [&str; 8] = [
+        "yuv420p",
+        "yuvj420p",
+        "nv12",
+        "yuv422p",
+        "yuvj422p",
+        "yuv444p",
+        "yuvj444p",
+        "yuv420p10le",
+    ];
+    if !KNOWN.contains(&input.pix.as_str())
+        || matches!(input.transfer.as_str(), "smpte2084" | "arib-std-b67")
+    {
+        return Err(invalid(
+            "HDR video can not be edited yet. The clip is unchanged.",
+        ));
+    }
+    Ok(())
+}
+/// Pictures a second of the result.
+fn rate(input: &Details) -> String {
+    let steady =
+        input.fps >= 20.0 && input.fps <= 120.01 && (input.nominal_fps - input.fps).abs() <= 0.001;
+    match input.fps {
+        f if steady => format!("{f:.6}"),
+        f if f > 60.01 => "120".into(),
+        f if f > 30.01 => "60".into(),
+        _ => "30".into(),
+    }
+}
 fn label(tracks: &[AudioTrack], stream: u32) -> &str {
     let t = tracks.iter().find(|t| t.index == stream);
     t.map_or("Sound", |t| &t.label)
@@ -520,9 +597,8 @@ pub(super) fn record(store: &Path, clip: &Path, stems: &[Stem]) -> io::Result<()
     }
 }
 
-/// Saves the edit as a new clip. The source is only read.
-pub fn export_cut(source: &Path, dest: &Path, store: &Path, cut: &Cut) -> io::Result<()> {
-    let source = source.canonicalize()?;
+/// Folder and full name of a file that does not exist yet.
+fn new_file(dest: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let parent = dest
         .parent()
         .ok_or_else(|| invalid("clip folder missing"))?
@@ -536,12 +612,114 @@ pub fn export_cut(source: &Path, dest: &Path, store: &Path, cut: &Cut) -> io::Re
     if fs::symlink_metadata(&dest).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
-    // Nobody can change or replace the clip while it is being read.
+    Ok((parent, dest))
+}
+/// Nobody can change or replace the clip while this is open.
+fn hold(source: &Path) -> io::Result<fs::File> {
     let mut pin = fs::OpenOptions::new();
     pin.read(true);
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut pin, 1);
-    let _pin = pin.open(&source)?;
+    pin.open(source)
+}
+/// The whole clip with its first sound track, the mix, as a file under `max` bytes.
+pub fn small_copy(source: &Path, dest: &Path, max: u64) -> io::Result<()> {
+    let info = describe(&source.canonicalize()?)?.info;
+    let all = [0, info.duration_ms];
+    let mix = info.audio.first().map(|a| Lane {
+        stream: a.index,
+        keep: vec![all],
+        gain: 1.0,
+    });
+    let cut = Cut {
+        video: vec![all],
+        lanes: mix.into_iter().collect(),
+        max_bytes: Some(max),
+        ..Default::default()
+    };
+    // One track has no separate sounds to remember, so nothing goes in the store.
+    export_cut(source, dest, Path::new(""), &cut)
+}
+pub const MAX_JOIN: usize = 8;
+/// Puts clips one after another in a new clip. They are only read. Each one is fitted
+/// into the shape of the first; its first sound track, the mix, comes along.
+pub fn join(sources: &[PathBuf], dest: &Path) -> io::Result<()> {
+    if !(2..=MAX_JOIN).contains(&sources.len()) {
+        return Err(invalid("Choose 2 to 8 clips to join."));
+    }
+    let (parent, dest) = new_file(dest)?;
+    let (mut pins, mut all) = (vec![], vec![]);
+    for s in sources {
+        let s = s.canonicalize()?;
+        pins.push(hold(&s)?);
+        let d = describe(&s)?;
+        usable(&d)?;
+        all.push((s, d));
+    }
+    let [w, h] = Frame::default().canvas(all[0].1.size);
+    let speed = |d: &Details| rate(d).parse::<f64>().unwrap_or(30.0);
+    let fps = all.iter().map(|(_, d)| speed(d)).fold(0.0, f64::max);
+    let sound = all.iter().any(|(_, d)| !d.info.audio.is_empty());
+    let mut cmd = crate::tools::command("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-xerror", "-loglevel", "error"]);
+    cmd.args(["-y", "-protocol_whitelist", "file"]);
+    cmd.args(["-format_whitelist", "mov,matroska"]);
+    let (mut graph, mut taps, mut total) = (vec![], String::new(), 0);
+    for (i, (path, d)) in all.iter().enumerate() {
+        cmd.arg("-i").arg(path);
+        let len = d.info.duration_ms;
+        total += len;
+        let end = secs(len);
+        graph.push(format!(
+            "[{i}:{}]fps={fps:.6}:start_time=0,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=5,trim=end={end}[v{i}]",
+            d.video_index
+        ));
+        taps += &format!("[v{i}]");
+        if sound {
+            graph.push(match d.info.audio.first() {
+                Some(a) => format!(
+                    "[{i}:{}]aresample=48000:first_pts=0,{SILENT},apad,atrim=end={end}[a{i}]",
+                    a.index
+                ),
+                None => format!("anullsrc=r=48000:cl=stereo,{SILENT},atrim=end={end}[a{i}]"),
+            });
+            taps += &format!("[a{i}]");
+        }
+    }
+    let n = all.len();
+    graph.push(match sound {
+        true => format!("{taps}concat=n={n}:v=1:a=1[v][a]"),
+        false => format!("{taps}concat=n={n}:v=1:a=0[v]"),
+    });
+    cmd.args(["-filter_complex", &graph.join(";"), "-map", "[v]"]);
+    if sound {
+        cmd.args(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]);
+        cmd.args(["-metadata:s:a:0", "handler_name=Stereo mix"]);
+    }
+    cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
+    cmd.args(["-c:v", "libx264", "-threads:v", "4", "-pix_fmt", "yuv420p"]);
+    cmd.args(["-preset", "veryfast", "-crf", "17"]);
+    cmd.args(["-movflags", "+faststart"]);
+    let stage = Stage::create(&parent)?;
+    let part = stage.0.join("candidate.mp4");
+    run(cmd.arg(&part), patience(total))?;
+    let got = describe(&part)?;
+    if got.info.audio.len() != usize::from(sound)
+        || got.info.duration_ms.abs_diff(total) > 100 * n as u64
+    {
+        return Err(io::Error::other(
+            "The joined clip did not match. Nothing was saved.",
+        ));
+    }
+    fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
+    publish_new(&part, &dest)
+}
+
+/// Saves the edit as a new clip. The source is only read.
+pub fn export_cut(source: &Path, dest: &Path, store: &Path, cut: &Cut) -> io::Result<()> {
+    let source = source.canonicalize()?;
+    let (parent, dest) = new_file(dest)?;
+    let _pin = hold(&source)?;
     let input = describe(&source)?;
     let stems = clip_provenance::read_verified(store, &source).unwrap_or_default();
     let stage = Stage::create(&parent)?;
@@ -586,6 +764,109 @@ mod tests {
         bad = cut.clone();
         bad.lanes.push(bad.lanes[0].clone());
         assert!(bad.validate(9000).is_err());
+    }
+    #[test]
+    fn parts_can_run_at_their_own_speed() {
+        let cut = Cut {
+            video: vec![[0, 1000], [1000, 3000], [4000, 5000]],
+            speed: vec![100, 50, 200],
+            ..Default::default()
+        };
+        assert!(cut.validate(5000).is_ok());
+        assert_eq!(cut.length_ms(), 1000 + 4000 + 500);
+        let late = cut.from(3000); // half way through the slow part
+        assert_eq!(late.video, [[2000, 3000], [4000, 5000]]);
+        assert_eq!(late.speed, [50, 200]);
+        assert!(cut.from(5500).video.is_empty());
+        assert_eq!(tempo(25), ",atempo=0.5,atempo=0.5000");
+        let mut bad = cut.clone();
+        bad.speed.pop();
+        assert!(bad.validate(5000).is_err());
+        bad.speed = vec![100, 10, 100];
+        assert!(bad.validate(5000).is_err());
+    }
+    fn colour(clip: &Path, at: &str) -> [u8; 3] {
+        let mut c = crate::tools::command("ffmpeg");
+        c.args(["-nostdin", "-v", "error", "-ss", at, "-i"])
+            .arg(clip)
+            .args(["-frames:v", "1", "-vf", "scale=1:1:flags=area", "-pix_fmt"])
+            .args(["rgb24", "-f", "rawvideo", "-"]);
+        let px = run(&mut c, Duration::from_secs(20)).unwrap();
+        [px[0], px[1], px[2]]
+    }
+    #[test]
+    #[ignore = "synthetic FFmpeg integration; run with --ignored"]
+    fn speed_look_shape_and_joining_reach_the_saved_file() -> io::Result<()> {
+        use crate::clip_style::Shape;
+        let stage = Stage::create(&std::env::temp_dir())?;
+        let store = stage.0.join("store");
+        let make = |name: &str, color: &str, size: &str, rate: u32, secs: u32, hz: u32| {
+            let to = stage.0.join(name);
+            let mut f = crate::tools::command("ffmpeg");
+            f.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("color=c={color}:size={size}:rate={rate}:duration={secs},format=rgb24,scale=out_color_matrix=bt709,format=yuv420p"));
+            if hz > 0 {
+                f.args(["-f", "lavfi", "-i"])
+                    .arg(format!("sine=f={hz}:sample_rate=48000:duration={secs}"));
+            }
+            if name.ends_with("webm") {
+                f.args(["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"]);
+            } else {
+                f.args(["-c:v", "libx264", "-c:a", "aac"]);
+            }
+            f.args(["-colorspace", "bt709"]).arg(&to);
+            run(&mut f, Duration::from_secs(40)).map(|_| to)
+        };
+        let a = make("a.mp4", "0xA04060", "640x360", 60, 4, 400)?;
+        // 1 s normal, 1 s at half speed, 1 s twice as fast = 3.5 s.
+        let mut cut = Cut {
+            video: vec![[0, 1000], [1000, 2000], [3000, 4000]],
+            speed: vec![100, 50, 200],
+            lanes: vec![lane(1, &[[0, 4000]], 1.0)],
+            look: Look::Warm,
+            strength: 1.0,
+            ..Default::default()
+        };
+        cut.frame.shape = Shape::Tall;
+        cut.frame.blur = true;
+        let out = stage.0.join("out.mp4");
+        export_cut(&a, &out, &store, &cut)?;
+        assert!(inspect(&out)?.duration_ms.abs_diff(3500) < 80);
+        let v = crate::clip_inspect::inspect_clip(&out)?.video.unwrap();
+        assert_eq!((v.width, v.height), (360, 640));
+        // The slowed sound has the same pitch.
+        assert!(level(&out, 1, 400, "1.3", "1.2") > -40.0);
+        assert!(level(&out, 1, 200, "1.3", "1.2") < level(&out, 1, 400, "1.3", "1.2") - 10.0);
+        // The saved colour is the one the Editor shows.
+        cut.frame = Default::default();
+        let flat = stage.0.join("flat.mp4");
+        export_cut(&a, &flat, &store, &cut)?;
+        let mut want = [0xA0, 0x40, 0x60, 255];
+        Tone::new(Look::Warm, 1.0).unwrap().paint(&mut want);
+        let got = colour(&flat, "0.5");
+        let play = crate::tools::command("ffmpeg")
+            .args(play_args(&a, &cut, Some((64, 36, 60))))
+            .output()?;
+        assert_eq!(play.stdout.len() / (64 * 36 * 4), 210);
+        for i in 0..3 {
+            assert!(got[i].abs_diff(want[i]) < 6, "{got:?} {want:?}");
+            assert!(play.stdout[i].abs_diff(want[i]) < 6, "{want:?}");
+        }
+        // Different kinds of files become one.
+        let b = make("b.webm", "0x204080", "360x640", 30, 2, 900)?;
+        let c = make("c.mkv", "0x208040", "1280x720", 60, 1, 0)?;
+        let all = stage.0.join("all.mp4");
+        join(&[a.clone(), b, c], &all)?;
+        let info = crate::clip_inspect::inspect_clip(&all)?;
+        assert!(info.duration_ms.unwrap().abs_diff(7000) < 200);
+        assert_eq!(info.audio.len(), 1);
+        let v = info.video.unwrap();
+        assert_eq!((v.width, v.height), (640, 360));
+        assert!(level(&all, 1, 900, "4.5", "1") > level(&all, 1, 400, "4.5", "1") + 15.0);
+        assert!(level(&all, 1, 900, "6.2", "0.6") < -60.0);
+        assert!(join(&[a.clone(), a.clone()], &all).is_err()); // never replaces
+        assert!(join(&[a], &stage.0.join("one.mp4")).is_err());
+        fs::remove_dir_all(&stage.0)
     }
     #[test]
     #[ignore = "synthetic FFmpeg integration; run with --ignored"]
@@ -696,7 +977,8 @@ mod tests {
         assert!(export_cut(&clip, &out, &store, &cut).is_err()); // never replaces
 
         // Upright and small, one mixed track.
-        (cut.separate, cut.vertical, cut.max_bytes) = (false, true, Some(400_000));
+        (cut.separate, cut.max_bytes) = (false, Some(400_000));
+        cut.frame.shape = crate::clip_style::Shape::Tall;
         let small = stage.0.join("small.mp4");
         export_cut(&clip, &small, &store, &cut)?;
         assert!(fs::metadata(&small)?.len() <= 400_000);
@@ -705,7 +987,8 @@ mod tests {
         assert!(shape.width * 16 <= shape.height * 9 + 32, "{shape:?}");
 
         // In place: the original stays next to it, byte for byte.
-        (cut.separate, cut.vertical, cut.max_bytes) = (true, false, None);
+        (cut.separate, cut.max_bytes) = (true, None);
+        cut.frame = Default::default();
         let old = rewrite_clip(&clip, &store, &Rewrite::Tracks(cut.clone()))?;
         assert_eq!(fs::read(&old)?, before);
         assert!(inspect(&clip)?.duration_ms.abs_diff(3000) < 60);

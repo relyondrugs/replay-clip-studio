@@ -1,6 +1,6 @@
 //! Lightweight labels for a single Library. No media bytes are read or changed.
 //! A star is display metadata, never proof of source/track identity.
-use super::Clip;
+use super::{Clip, key_in, valid_key};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -29,17 +29,6 @@ fn ordinary(m: &fs::Metadata) -> bool {
         }
     }
     !m.file_type().is_symlink()
-}
-fn valid_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 1020
-        && s.encode_utf16().count() <= 255
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c, ':' | '/' | '\\'))
-        && Path::new(s)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
 }
 fn stamp(c: &Clip) -> Option<Stamp> {
     Some((
@@ -91,7 +80,7 @@ fn load_rows(root: &Path) -> io::Result<Rows> {
             .and_then(|x| x.parse::<u64>().ok())
             .filter(|x| *x > 0);
         let ns = parts.next().and_then(|x| x.parse::<u128>().ok());
-        let name = parts.next().filter(|s| valid_name(s));
+        let name = parts.next().filter(|s| valid_key(s));
         let (Some(bytes), Some(ns), Some(name)) = (bytes, ns, name) else {
             return Err(bad("Invalid favorite entry."));
         };
@@ -163,14 +152,11 @@ impl Favorites {
         })
     }
     pub fn contains(&self, clip: &Clip) -> bool {
-        if clip.path.parent() != Some(self.folder.as_path()) {
-            return false;
-        }
-        let Some(name) = clip.path.file_name().and_then(|x| x.to_str()) else {
+        let Some(name) = key_in(&self.folder, &clip.path) else {
             return false;
         };
         self.rows
-            .get(name)
+            .get(&name)
             .copied()
             .zip(stamp(clip))
             .is_some_and(|(a, b)| a == b)
@@ -179,18 +165,15 @@ impl Favorites {
     /// two app windows do not discard each other's updates. Lock releases on
     /// process exit; keeping its empty file avoids lock-file deletion races.
     pub fn set(&mut self, clip: &Clip, starred: bool) -> io::Result<()> {
-        let name = clip
-            .path
-            .file_name()
-            .and_then(|x| x.to_str())
-            .filter(|s| valid_name(s))
+        let name = key_in(&self.folder, &clip.path);
+        let name = name
+            .as_deref()
+            .filter(|s| valid_key(s))
             .ok_or_else(|| bad("This filename cannot be starred."))?;
         let key = stamp(clip)
             .filter(|k| k.0 > 0)
             .ok_or_else(|| bad("Missing clip identity."))?;
-        if clip.path.parent() != Some(self.folder.as_path())
-            || self.folder.canonicalize()? != self.root
-        {
+        if self.folder.canonicalize()? != self.root {
             return Err(bad("Clip is not in this Library."));
         }
         let rootmeta = fs::symlink_metadata(&self.root)?;
@@ -239,6 +222,8 @@ impl Favorites {
                         kept.insert(n.to_owned(), (len, ns));
                     }
                 }
+                let added = |n: &String| Path::new(n).is_absolute() && Path::new(n).is_file();
+                kept.extend(rows.into_iter().filter(|(n, _)| added(n)));
                 rows = kept;
                 if rows.len() >= MAX_STARS {
                     return Err(bad("Unstar a clip before adding more favorites."));
@@ -338,7 +323,10 @@ mod tests {
         let theirs = other.clip("one.mp4", b"not ours");
         let mut stars = Favorites::load(&dir.0)?;
         assert!(!stars.contains(&theirs));
-        assert!(stars.set(&theirs, true).is_err());
+        // A video added from elsewhere has its own star, never that of a namesake.
+        stars.set(&theirs, true)?;
+        assert!(stars.contains(&theirs) && !stars.contains(&ours));
+        stars.set(&theirs, false)?;
         let store = dir.0.join(STORE);
         for text in [
             String::from("other app metadata"),

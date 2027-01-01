@@ -49,6 +49,7 @@ class CompositorEngine {
     std::atomic<bool> quit{false};
     std::atomic<bool> armed{false};          // replay buffer active
     std::atomic<bool> arm_pending{false};    // replay asked for while a recording runs
+    bool pending_on_drive = false;           // guarded by state_mu
     uint32_t pending_replay_ms = 30000;      // guarded by state_mu
     std::atomic<bool> recording_flag{false}; // continuous MP4 recording active
     std::atomic<bool> preview_enabled{false};
@@ -159,7 +160,8 @@ class CompositorEngine {
         };
         auto on_video_packet = [&](VideoPacket&& pkt) {
             if (recording_flag.load()) {
-                recorder.push_video_deferred(pkt, encoder->output_type(), audio.has_audio() ? audio.output_type().Get() : nullptr);
+                recorder.push_video_deferred(pkt, encoder->output_type(), audio.has_audio() ? audio.output_type().Get() : nullptr,
+                    [&] { return record_with_replay.load() && armed.load() ? ring.snapshot(0, false, true) : RingSnapshot{}; });
                 if (recorder.is_recording() && !record_started_notified) {
                     record_started_notified = true;
                     emit(R"({"event":"recording_started"})");
@@ -170,6 +172,7 @@ class CompositorEngine {
 
         try {
         while (!quit.load()) {
+            finish_later_save(!want_encoder.load());
             publish_replay_readiness();
             const int64_t now = qpc_100ns();
             if (want_encoder_options.exchange(false)) {
@@ -248,7 +251,7 @@ class CompositorEngine {
                     if(!audio_chosen){chs.resize(2);chs[0].label="Game";chs[1].label="Chat";}
 #endif
                     bool any_audio = std::any_of(chs.begin(), chs.end(), [](const auto& c) { return c.enabled; });
-                    ring.configure(prof.replay_ms, prof.bitrate_mbps, any_audio);
+                    ring.configure(prof.replay_ms, prof.bitrate_mbps, any_audio, prof.on_drive);
                     encode_audio_requested.store(any_audio);
 
                     if (any_audio) {
@@ -305,6 +308,7 @@ class CompositorEngine {
                     audio.stop_encoding();
                     encode_audio_requested.store(false);
                     recorder.abort();
+                    finish_later_save(true);
                     ring.clear();
                     encoder.reset();
                     record_pending_since = 0; record_started_notified = false;
@@ -325,6 +329,7 @@ class CompositorEngine {
                 encoder_ready.store(false);
                 audio.stop_encoding();
                 encode_audio_requested.store(false);
+                finish_later_save(true);
                 ring.clear();
                 actual_fps.store(0.0);
                 record_pending_since = 0; record_started_notified = false;
@@ -369,6 +374,7 @@ class CompositorEngine {
                 want_encoder.store(false);
                 recording_flag.store(false);
                 if (recorder.is_pending_or_recording()) emit_save_event("recorded", recorder.stop());
+                finish_later_save(true);
                 ring.clear();
                 emit("{\"event\":\"error\",\"message\":" + json_escape("Audio capture failed: " + audio.failure()) + "}");
                 continue; // normal encoder shutdown on the following iteration
@@ -378,7 +384,7 @@ class CompositorEngine {
             if (encoder && encoder_ready.load() && arm_pending.load()) {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if (arm_pending.load() && want_encoder.load()) {
-                    ring.restart(pending_replay_ms, active_profile.bitrate_mbps, encode_audio_requested.load());
+                    ring.restart(pending_replay_ms, active_profile.bitrate_mbps, encode_audio_requested.load(), pending_on_drive);
                     last_replay_ready = false;
                     armed.store(true);
                     arm_pending.store(false);
@@ -581,6 +587,7 @@ class CompositorEngine {
         try { encoder.reset(); } catch (...) {}
         try { audio.stop(); } catch (...) {}
         try { sources.stop_all(); } catch (...) {}
+        finish_later_save(true);
         ring.clear();
         if (!broken.empty()) {
             engine_faulted.store(true);
@@ -617,6 +624,47 @@ class CompositorEngine {
             } catch (const std::exception& e) { shot_done(s, e.what()); }
         }
         (void)scene;
+    }
+
+    struct SaveAsk { std::string dir; uint32_t last_ms = 0; bool fresh = false; int64_t due = 0; };
+    std::mutex ask_mu;
+    std::optional<SaveAsk> later_save; // guarded by ask_mu
+    std::atomic<bool> record_with_replay{false};
+    // A clip that still waited for what comes next is written now, before the buffer goes.
+    void finish_later_save(bool now) {
+        std::optional<SaveAsk> ask;
+        {
+            std::lock_guard<std::mutex> lk(ask_mu);
+            if (!later_save || (!now && qpc_100ns() < later_save->due)) return;
+            ask.swap(later_save);
+        }
+        start_save(*ask);
+    }
+    // Only for the holder of the saving flag.
+    void start_save(const SaveAsk& ask) {
+        try {
+            if (save_thread.joinable()) save_thread.join(); // previous worker has completed
+            RingSnapshot snap = ring.snapshot(ask.last_ms, ask.fresh); // shares the packets, copies none
+            save_thread = std::thread([this, snap = std::move(snap), dir = ask.dir]() mutable {
+                HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                SaveResult r;
+                try {
+                    r = save_snapshot_mp4(snap, dir);
+                } catch (const std::exception& e) {
+                    r.error = e.what();
+                } catch (...) {
+                    r.error = "Unexpected replay save failure.";
+                }
+                snap = {};
+                if (SUCCEEDED(hr_co)) CoUninitialize();
+                emit_save_event("saved", r);
+                saving.store(false);
+            });
+        } catch (const std::exception& e) {
+            saving.store(false);
+            SaveResult r; r.error = e.what();
+            emit_save_event("saved", r);
+        }
     }
 
     void emit_save_event(const char* evt, const SaveResult& r) {
@@ -747,6 +795,9 @@ public:
             auto* plan_j = j.get("plan");
             if (!plan_j || !plan_j->is_obj()) return;
             ScenePlan next = parse_scene_plan(*plan_j, ++scene_version);
+            // "The game's own sound" follows the window that is shown.
+            for (const auto& l : next.layers)
+                if (l.visible && l.pid && (l.kind == "game" || l.kind == "window")) { game_process().store(l.pid); break; }
             std::lock_guard<std::mutex> lk(state_mu);
             if (plan_j->get("previewGeneration"))
                 requested_preview_generation = uint64_t(std::max<int64_t>(0, plan_j->i64("previewGeneration", 0)));
@@ -794,12 +845,14 @@ public:
             p.height = even_dim(uint32_t(j.i64("height", 1080)));
             p.fps = (j.i64("fps", 60) == 30) ? 30u : 60u;
             p.bitrate_mbps = uint32_t(std::clamp<int64_t>(j.i64("bitrateMbps", 16), 2, 80));
-            int64_t rms = j.i64("replayMs", 30000);
-            p.replay_ms = (rms == 15000 || rms == 60000) ? uint32_t(rms) : 30000u;
+            p.replay_ms = uint32_t(std::clamp<int64_t>(j.i64("replayMs", 30000), 5000, 1860000));
+            // More than a minute never waits in memory.
+            p.on_drive = j.flag("onDrive", false) || p.replay_ms > 60000;
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if ((armed.load() || arm_pending.load()) && want_encoder.load()) return; // duplicate Arm is idempotent
                 if (capture_session_busy.load() && want_encoder.load() && recording_flag.load()) {
+                    pending_on_drive = p.on_drive;
                     pending_replay_ms = p.replay_ms; // size, rate and encoder stay the recording's
                     arm_pending.store(true);
                     emit(R"({"event":"arming"})");
@@ -825,8 +878,9 @@ public:
             p.height = even_dim(uint32_t(j.i64("height", 1080)));
             p.fps = (j.i64("fps", 60) == 30) ? 30u : 60u;
             p.bitrate_mbps = uint32_t(std::clamp<int64_t>(j.i64("bitrateMbps", 16), 2, 80));
-            int64_t rms = j.i64("replayMs", 30000);
-            p.replay_ms = (rms == 15000 || rms == 60000) ? uint32_t(rms) : 30000u;
+            p.replay_ms = uint32_t(std::clamp<int64_t>(j.i64("replayMs", 30000), 5000, 1860000));
+            // More than a minute never waits in memory.
+            p.on_drive = j.flag("onDrive", false) || p.replay_ms > 60000;
             std::string dir = j.str("outDir");
             if (dir.empty()) {
                 emit("{\"event\":\"error\",\"message\":\"Missing output folder for recording.\"}");
@@ -840,6 +894,7 @@ public:
                     return;
                 }
                 out_dir = dir;
+                record_with_replay.store(j.flag("withReplay", false));
                 recording_flag.store(true);
                 if (!want_encoder.load()) {
                     capture_session_busy.store(true);
@@ -873,27 +928,12 @@ public:
                 emit("{\"event\":\"error\",\"message\":\"A replay save is already in progress.\"}");
                 return;
             }
-            try {
-                if (save_thread.joinable()) save_thread.join(); // previous worker has completed
-                RingSnapshot snap = ring.snapshot(); // cheap immutable packet references
-                save_thread = std::thread([this, snap = std::move(snap), dir]() mutable {
-                    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    SaveResult r;
-                    try {
-                        r = save_snapshot_mp4(snap, dir);
-                    } catch (const std::exception& e) {
-                        r.error = e.what();
-                    } catch (...) {
-                        r.error = "Unexpected replay save failure.";
-                    }
-                    if (SUCCEEDED(hr_co)) CoUninitialize();
-                    emit_save_event("saved", r);
-                    saving.store(false);
-                });
-            } catch (const std::exception& e) {
-                saving.store(false);
-                emit("{\"event\":\"error\",\"message\":" + json_escape(e.what()) + "}");
-            }
+            SaveAsk ask{ dir, uint32_t(std::clamp<int64_t>(j.i64("lastMs", 0), 0, 1860000)), j.flag("fresh", false),
+                qpc_100ns() + std::clamp<int64_t>(j.i64("afterMs", 0), 0, 60000) * 10000 };
+            if (j.i64("afterMs", 0) > 0) {
+                std::lock_guard<std::mutex> lk(ask_mu);
+                later_save = std::move(ask); // the capture loop writes it when that time has passed
+            } else start_save(ask);
         } else if (cmd == "disarm") {
             // Ends replay only. A running recording keeps the encoder.
             {
@@ -901,6 +941,7 @@ public:
                 armed.store(false); arm_pending.store(false);
                 if (!recording_flag.load()) want_encoder.store(false);
             }
+            finish_later_save(true);
             ring.clear();
             emit(R"({"event":"disarmed"})");
         } else if (cmd == "stop") {

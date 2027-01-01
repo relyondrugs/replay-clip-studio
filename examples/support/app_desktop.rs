@@ -17,6 +17,8 @@ pub(crate) enum Event {
     Key(String, bool),
     Tray(TrayEvent),
     Library,
+    /// Videos chosen to be added from other folders.
+    Videos(Vec<PathBuf>),
     Recycled(usize, Option<String>),
     Folder(PathBuf),
     Original(bool),
@@ -77,6 +79,7 @@ pub(crate) struct Desktop {
     /// Files on their way to the Recycle Bin.
     pub(crate) moving: usize,
     keys: Option<HotkeySet>,
+    pad: Option<replay_clip_core::pad::PadKey>,
     key_ids: Vec<(String, Binding)>,
     pub(crate) key_error: Option<String>,
     watch: Option<FolderWatch>,
@@ -103,6 +106,12 @@ pub(crate) struct Desktop {
     pub(crate) selecting: bool,
     pub(crate) marked: HashSet<PathBuf>,
     pub(crate) confirm: Vec<PathBuf>,
+    /// Clips about to be joined, in order.
+    pub(crate) join: Vec<PathBuf>,
+    /// Clips being dragged out of the window.
+    pub(crate) drag: Option<Vec<PathBuf>>,
+    /// Said instead of the usual words when the clip being made is ready.
+    pub(crate) made: Option<String>,
 }
 
 impl Desktop {
@@ -112,6 +121,7 @@ impl Desktop {
     }
     pub(crate) fn release_keys(&mut self) {
         self.keys = None;
+        self.pad = None;
         self.key_ids.clear();
     }
     pub(crate) fn has_tray(&self) -> bool {
@@ -219,7 +229,7 @@ impl App {
                 Duration::from_secs(1)
             } else if self.games.want || self.games.starting() {
                 Duration::from_secs(1)
-            } else if self.games_wanted() && self.extras.game_auto {
+            } else if self.games_wanted() && (self.extras.game_auto || self.extras.any_game) {
                 Duration::from_secs(3)
             } else {
                 Duration::from_secs(30)
@@ -404,6 +414,9 @@ impl App {
             self.update_now();
         }
         self.sync_shortcuts();
+        self.sync_pad();
+        AFTER.store(self.extras.after_s * 1000, std::sync::atomic::Ordering::Relaxed);
+        FRESH.store(self.extras.fresh, std::sync::atomic::Ordering::Relaxed);
         updater::BUSY.store(self.active(), std::sync::atomic::Ordering::Relaxed);
         let state = TrayState {
             ready: self.save_session.is_some() && self.can_save_now(),
@@ -511,6 +524,7 @@ impl App {
             self.note = Some(match result {
                 Ok(report) => {
                     self.name_clip(&report.path);
+                    self.last_clip = Some(report.path.clone());
                     if SHARED.lock().unwrap().window.is_some() {
                         self.load();
                         self.latest = Some((report.path.clone(), Instant::now()));
@@ -533,10 +547,11 @@ impl App {
             match rx.try_recv() {
                 Ok(result) => {
                     self.saving = None;
+                    let made = self.desktop.made.take();
                     self.note = Some(match result {
                         Ok(_) => {
                             self.desktop.library_stale = true;
-                            "Saved to your Library".into()
+                            made.unwrap_or("Saved to your Library".into())
                         }
                         Err(e) => {
                             trouble::note(&format!("Save failed: {e}"));
@@ -559,6 +574,7 @@ impl App {
     pub(crate) fn event(&mut self, e: Event) {
         match e {
             Event::Library => self.desktop.library_stale = true,
+            Event::Videos(all) => self.add_videos(&all),
             Event::Recycled(n, problem) => {
                 self.desktop.moving = self.desktop.moving.saturating_sub(1);
                 self.desktop.library_stale = true;
@@ -652,6 +668,8 @@ impl App {
         }
         match id {
             "action:arm" if !self.replay_on() => self.arm_studio(),
+            "action:save" => self.save_clip(),
+            "action:undo_clip" => self.take_back(),
             "action:stop" => self.stop_capture(),
             "action:record" => self.toggle_recording(),
             "action:bookmark" => self.bookmark(),
@@ -669,6 +687,9 @@ impl App {
                 self.mute(|_| true, on);
             }
             _ => {
+                if let Some(n) = id.strip_prefix("save:").and_then(|n| n.parse().ok()) {
+                    self.save_last(n);
+                }
                 if let Some(k) = id.strip_prefix("scene:").and_then(|k| k.parse().ok()) {
                     self.studio.switch_to(k);
                 }
@@ -683,15 +704,22 @@ impl App {
         }
     }
     fn profile(&self) -> std::io::Result<rt::Profile> {
-        rt::profile(
+        let mut p = rt::profile(
             self.video_options,
             self.extras.encode_target(),
             &self.extras.encoder,
-        )
+        )?;
+        p.on_drive = self.on_drive();
+        Ok(p)
+    }
+    /// Longer replays always wait on the drive; nobody has that much memory to spare.
+    pub(crate) fn on_drive(&self) -> bool {
+        self.extras.drive || self.video_options.replay_ms > 60_000
     }
     /// The person asked for replay. With their game closed it starts with the game.
     pub(crate) fn arm_studio(&mut self) {
         self.games.wanted(true);
+        self.use_own();
         if let Some(name) = self.preset_name() {
             self.games.act_again();
             if self.studio.all_closed() {
@@ -741,7 +769,9 @@ impl App {
             return;
         }
         self.connect_saved();
-        let made = self.profile().and_then(|p| {
+        self.use_own();
+        let made = self.profile().and_then(|mut p| {
+            p.with_replay = self.extras.lead;
             self.studio
                 .record(p, &self.audio_plan, &self.folder, &self.provenance_store)
         });
@@ -763,7 +793,41 @@ impl App {
                 | "audio:mic"
                 | "action:mute_all"
                 | "audio:ptt"
+                | "action:undo_clip"
         ) || id.starts_with("scene:")
+            || id.starts_with("save:")
+    }
+    /// Controllers are only looked at while there is something to save.
+    fn sync_pad(&mut self) {
+        let want = match self.desktop.enabled && self.save_session.is_some() {
+            true => self.extras.pad.as_str(),
+            false => "",
+        };
+        if self.desktop.pad.as_ref().map_or("", |p| p.combo()) == want {
+            return;
+        }
+        self.desktop.pad = None;
+        if !want.is_empty() {
+            let press = || push(Event::Key("action:save".into(), true));
+            match replay_clip_core::pad::PadKey::start(want, press) {
+                Ok(p) => self.desktop.pad = Some(p),
+                Err(e) => self.note = Some(format!("The controller cannot be used: {e}")),
+            }
+        }
+    }
+    /// The clip that was just saved goes to the Recycle Bin.
+    fn take_back(&mut self) {
+        let clip = self.last_clip.take().filter(|p| p.exists() && p.parent() == Some(&self.folder));
+        let Some(item) = clip.as_ref().and_then(|p| desktop_shell::RecycleItem::new(p).ok()) else {
+            self.note = Some("There is no new clip to delete".into());
+            return;
+        };
+        self.clip_deck.cancel();
+        if self.editor.as_ref().is_some_and(|e| Some(&e.path) == clip.as_ref()) {
+            self.leave_editor();
+        }
+        self.desktop.moving += 1;
+        desktop_shell::recycle(vec![item], |n, e| push(Event::Recycled(n, e)));
     }
     fn sync_shortcuts(&mut self) {
         if !self.desktop.enabled {
@@ -920,6 +984,12 @@ impl App {
             }
             if n > 5 {
                 look::note(ui, &format!("and {} more", n - 5));
+            }
+            if self.desktop.confirm.iter().any(|p| self.is_added(p)) {
+                look::note(
+                    ui,
+                    "This removes the video itself from its own folder. To keep it there, right-click it and choose Take out of the Library.",
+                );
             }
             let them = if n == 1 { "it" } else { "them" };
             ui.label(format!("You can get {them} back from the Recycle Bin."));

@@ -192,9 +192,9 @@ impl NativeUiRuntime {
         port.submit(&mut self.gate,EngineCommand::RecordStop)?;
         self.recording=RecordingPhase::Stopping;Ok(())
     }
-    pub fn save(&mut self,port:&mut impl RecorderPort)->R<()>{
+    pub fn save(&mut self,port:&mut impl RecorderPort,part:crate::gate::Part)->R<()>{
         if !self.can_save(){return Err("Replay is not ready or another save is in progress".into())}
-        port.submit(&mut self.gate,EngineCommand::Save)?;
+        port.submit(&mut self.gate,EngineCommand::Save(part))?;
         self.saving=true;Ok(())
     }
     /// Ends replay and empties its buffer. A running recording continues.
@@ -335,12 +335,12 @@ mod tests{
         r.set_scene(&mut p,scene("a",LayerKind::Text)).unwrap();
         assert!(r.arm(&mut p,Profile::default()).is_err());
         encoder(&mut r,&mut p);r.arm(&mut p,Profile::default()).unwrap();
-        assert_eq!(r.replay(),ReplayPhase::Arming);assert!(r.save(&mut p).is_err());
-        event(&mut r,&mut p,json!({"event":"armed"}));assert!(r.save(&mut p).is_err());
+        assert_eq!(r.replay(),ReplayPhase::Arming);assert!(r.save(&mut p,Default::default()).is_err());
+        event(&mut r,&mut p,json!({"event":"armed"}));assert!(r.save(&mut p,Default::default()).is_err());
         event(&mut r,&mut p,json!({"event":"replay_ready","ready":true}));assert!(r.can_save());
-        r.save(&mut p).unwrap();assert!(r.save(&mut p).is_err());
+        r.save(&mut p,Default::default()).unwrap();assert!(r.save(&mut p,Default::default()).is_err());
         assert_eq!(p.commands.iter().filter(|v|v["cmd"]=="save").count(),1);
-        event(&mut r,&mut p,json!({"event":"saved"}));r.save(&mut p).unwrap();
+        event(&mut r,&mut p,json!({"event":"saved"}));r.save(&mut p,Default::default()).unwrap();
         r.stop(&mut p).unwrap();event(&mut r,&mut p,json!({"event":"armed"}));
         assert!(!r.can_save());event(&mut r,&mut p,json!({"event":"idle"}));assert_eq!(r.replay(),ReplayPhase::Idle);
     }
@@ -373,7 +373,7 @@ mod tests{
         assert_eq!(p.commands.last().unwrap()["plan"]["transition"],"fade");
         r.revoke_source(&mut p,"a","row").unwrap();assert_eq!(r.replay(),ReplayPhase::Stopping);
         assert_eq!(p.commands.last().unwrap()["plan"]["layers"],json!([]));
-        assert!(r.save(&mut p).is_err());event(&mut r,&mut p,json!({"event":"idle"}));
+        assert!(r.save(&mut p,Default::default()).is_err());event(&mut r,&mut p,json!({"event":"idle"}));
         assert!(r.set_scene(&mut p,scene("a",LayerKind::Window)).is_err());
     }
     #[test]fn preview_generations_preserve_geometry_and_fence_reopen(){
@@ -391,7 +391,7 @@ mod tests{
         let mut r=runtime();let mut p=Fake::default();
         encoder(&mut r,&mut p);r.set_scene(&mut p,scene("a",LayerKind::Text)).unwrap();r.arm(&mut p,Profile::default()).unwrap();
         event(&mut r,&mut p,json!({"event":"armed"}));event(&mut r,&mut p,json!({"event":"replay_ready","ready":true}));
-        r.save(&mut p).unwrap();let sent=p.commands.len();
+        r.save(&mut p,Default::default()).unwrap();let sent=p.commands.len();
         event(&mut r,&mut p,json!({"event":"error","message":"disk full"}));
         assert!(r.can_save());assert_eq!(r.replay(),ReplayPhase::Armed);assert_eq!(p.commands.len(),sent);
         event(&mut r,&mut p,json!({"event":"idle"}));assert_eq!(r.replay(),ReplayPhase::Idle);
@@ -401,7 +401,7 @@ mod tests{
         let mut r=runtime();let mut p=Fake::default();
         encoder(&mut r,&mut p);r.set_scene(&mut p,scene("a",LayerKind::Text)).unwrap();r.arm(&mut p,Profile::default()).unwrap();
         p.reject_stop=true;assert!(r.observe(&mut p,&NativeEvent::Json(json!({"event":"lost"}))).is_err());
-        assert_eq!(r.replay(),ReplayPhase::Failed);assert!(r.save(&mut p).is_err());
+        assert_eq!(r.replay(),ReplayPhase::Failed);assert!(r.save(&mut p,Default::default()).is_err());
         assert!(r.set_scene(&mut p,scene("b",LayerKind::Text)).is_err());
     }
     #[test]fn invalid_transition_or_kind_rejected_and_no_ambient_encoder(){

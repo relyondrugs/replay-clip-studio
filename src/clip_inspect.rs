@@ -172,6 +172,13 @@ fn parse(text: &str) -> io::Result<ClipInfo> {
                         .split_once('/')
                         .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
                         .filter(|(a, b)| *a > 0 && *b > 0);
+                    // Phones store an upright video on its side.
+                    let turned = keys
+                        .iter()
+                        .find(|(k, _)| k.ends_with("rotation"))
+                        .and_then(|(_, v)| v.parse::<i32>().ok())
+                        .is_some_and(|r| r.abs() % 180 == 90);
+                    let (w, h) = if turned { (h, w) } else { (w, h) };
                     info.video = Some(VideoStream {
                         index: id,
                         codec,
@@ -241,12 +248,7 @@ impl Drop for Guard {
 
 pub fn inspect_clip(path: &Path) -> io::Result<ClipInfo> {
     const OUTPUT_LIMIT: usize = 128 * 1024;
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-    {
-        return Err(input("select a local MP4 file"));
-    }
+    let reader = crate::gallery::container(path).ok_or_else(|| input("select a local video"))?;
     let path = std::path::absolute(path)?;
     #[cfg(windows)]
     if !local_drive(&path) {
@@ -268,9 +270,9 @@ pub fn inspect_clip(path: &Path) -> io::Result<ClipInfo> {
         command.creation_flags(0x08000000);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut child=Guard(command.args(["-hide_banner","-v","error","-protocol_whitelist","file","-f","mov",
-        "-enable_drefs","0","-max_alloc","134217728","-show_entries",
-        "stream=index,codec_type,codec_name,width,height,avg_frame_rate,channels,sample_rate:stream_tags=title,handler_name:stream_disposition=default,attached_pic:format=duration",
+    let mut child=Guard(command.args(["-hide_banner","-v","error","-protocol_whitelist","file","-f",reader,
+        "-max_alloc","134217728","-show_entries",
+        "stream=index,codec_type,codec_name,width,height,avg_frame_rate,channels,sample_rate:stream_tags=title,handler_name:stream_disposition=default,attached_pic:stream_side_data=rotation:format=duration",
         "-of","compact=p=1:nk=0:escape=c","-i"]).arg(path).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()?);
     let pipe = child
         .0

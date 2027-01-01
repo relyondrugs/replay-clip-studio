@@ -1,6 +1,6 @@
 //! Lightweight folder labels for a single Library. No media files are moved, read, or changed.
 //! Folder assignment is display metadata stored beside `.replay-stars-v1.txt`.
-use super::Clip;
+use super::{Clip, key_in, valid_key};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -47,18 +47,6 @@ fn valid_folder_name(s: &str) -> bool {
         && t == s
         && t.chars().count() <= 40
         && !t.chars().any(|c| c.is_control() || c == '\t')
-}
-
-fn valid_clip_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 1020
-        && s.encode_utf16().count() <= 255
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c, ':' | '/' | '\\'))
-        && Path::new(s)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
 }
 
 fn stamp(c: &Clip) -> Option<Stamp> {
@@ -124,7 +112,7 @@ fn load_data(root: &Path) -> io::Result<Data> {
                 .filter(|x| *x > 0);
             let ns = parts.next().and_then(|x| x.parse::<u128>().ok());
             let folder = parts.next().filter(|s| valid_folder_name(s));
-            let name = parts.next().filter(|s| valid_clip_name(s));
+            let name = parts.next().filter(|s| valid_key(s));
             let (Some(bytes), Some(ns), Some(folder), Some(name)) = (bytes, ns, folder, name)
             else {
                 return Err(bad("Invalid folder assignment entry."));
@@ -214,11 +202,8 @@ impl Folders {
     }
 
     pub fn folder_of(&self, clip: &Clip) -> Option<&str> {
-        if clip.path.parent() != Some(self.folder.as_path()) {
-            return None;
-        }
-        let name = clip.path.file_name().and_then(|x| x.to_str())?;
-        let (folder, saved_stamp) = self.data.assigns.get(name)?;
+        let name = key_in(&self.folder, &clip.path)?;
+        let (folder, saved_stamp) = self.data.assigns.get(&name)?;
         if Some(*saved_stamp) == stamp(clip) {
             Some(folder.as_str())
         } else {
@@ -326,19 +311,12 @@ impl Folders {
 
     /// Assigns or removes (`None`) a clip's folder label without touching the MP4.
     pub fn assign(&mut self, clip: &Clip, folder: Option<&str>) -> io::Result<()> {
-        let clip_name = clip
-            .path
-            .file_name()
-            .and_then(|x| x.to_str())
-            .filter(|s| valid_clip_name(s))
-            .ok_or_else(|| bad("This filename cannot be filed."))?
-            .to_owned();
+        let clip_name = key_in(&self.folder, &clip.path)
+            .filter(|s| valid_key(s))
+            .ok_or_else(|| bad("This filename cannot be filed."))?;
         let key = stamp(clip)
             .filter(|k| k.0 > 0)
             .ok_or_else(|| bad("Missing clip identity."))?;
-        if clip.path.parent() != Some(self.folder.as_path()) {
-            return Err(bad("Clip is not in this Library."));
-        }
         let target = folder.map(str::to_owned);
         self.locked_update(|data| {
             let changed = match target {

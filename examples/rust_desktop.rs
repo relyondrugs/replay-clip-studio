@@ -42,7 +42,7 @@ use replay_clip_core::{
     gallery::{self, Clip},
     hotkey::Binding,
     live_window::VideoOptions,
-    replay_dispatch::{CaptureSave, ReplayDispatch},
+    replay_dispatch::{CaptureSave, ReplayDispatch, Part},
     shortcut::Shortcut,
     studio_preferences::Preferences,
     trouble, updater,
@@ -251,8 +251,9 @@ struct LibraryLens {
     favorites_only: bool,
     active_folder: Option<String>,
     active_game: Option<String>,
-    /// File name of each clip and the game it shows.
+    /// What each clip is called (`gallery::key_in`) and the game it shows.
     games: HashMap<String, String>,
+    home: PathBuf,
     dirty: bool,
     indices: Option<Vec<usize>>,
     scroll_to_top: bool,
@@ -268,6 +269,7 @@ impl Default for LibraryLens {
             active_folder: None,
             active_game: None,
             games: HashMap::new(),
+            home: PathBuf::new(),
             dirty: true,
             indices: None,
             scroll_to_top: false,
@@ -313,7 +315,7 @@ impl LibraryLens {
                 return None;
             }
             let name = c.path.file_name()?.to_string_lossy();
-            let game = self.games.get(name.as_ref());
+            let game = gallery::key_in(&self.home, &c.path).and_then(|k| self.games.get(&k));
             if self.active_game.is_some() && self.active_game.as_ref() != game {
                 return None;
             }
@@ -389,6 +391,9 @@ struct App {
     folders_error: Option<String>,
     library_lens: LibraryLens,
     library_error: Option<String>,
+    /// Videos from other folders.
+    added: Option<gallery::Added>,
+    added_error: Option<String>,
     /// Clip lengths already read, with the file size they belong to.
     lengths: HashMap<PathBuf, (u64, Option<u64>)>,
     thumbs: VecDeque<(ThumbKey, Option<egui::TextureHandle>)>,
@@ -418,6 +423,8 @@ struct App {
     /// The clip that was just saved, for the short animation.
     latest: Option<(PathBuf, Instant)>,
     audio_plan: AudioPlan,
+    /// The newest clip, for taking it back.
+    last_clip: Option<PathBuf>,
     /// Bookmarks of the running recording.
     marks: Vec<u64>,
     rec_clock: Option<(Instant, u64)>,
@@ -426,6 +433,23 @@ struct App {
     library: page_library::Shelf,
     editor: Option<page_editor::Editor>,
     settings: page_settings::Panel,
+}
+
+/// Replay lengths to choose from, in seconds.
+pub(crate) const LENGTHS: [u64; 11] = [15, 30, 45, 60, 120, 180, 300, 600, 900, 1200, 1800];
+pub(crate) fn length_name(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s"),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{} min {} s", s / 60, s % 60),
+    }
+}
+/// How clips are saved, where the shortcut's own thread can read it.
+static AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn part(last_ms: u32) -> Part {
+    let order = std::sync::atomic::Ordering::Relaxed;
+    Part { last_ms, after_ms: AFTER.load(order), fresh: FRESH.load(order) }
 }
 
 impl App {
@@ -448,7 +472,24 @@ impl App {
             self.note = Some("Replay is off. Turn it on first.".into());
             return;
         };
-        session.hotkey(); // waits its turn behind a clip that is still being saved
+        let all = part(0);
+        session.hotkey_part(all); // waits its turn behind a clip that is still being saved
+        self.say_after(all);
+    }
+    /// Only the last moments, whatever the replay length is.
+    fn save_last(&mut self, secs: u32) {
+        let Some(session) = &self.save_session else {
+            self.note = Some("Replay is off. Turn it on first.".into());
+            return;
+        };
+        let p = Part { fresh: false, ..part(secs * 1000) };
+        session.hotkey_part(p);
+        self.say_after(p);
+    }
+    fn say_after(&mut self, p: Part) {
+        if p.after_ms > 0 {
+            self.note = Some(format!("Saving, with the next {} s", p.after_ms / 1000));
+        }
     }
     fn toggle_replay(&mut self) {
         if self.replay_on() {
@@ -535,7 +576,13 @@ impl App {
             if (self.audio_plan.sources().iter()).any(|s| s.selection.device.id == id) {
                 continue;
             }
-            match devices.iter().find(|d| d.id == id) {
+            // The sound of a program is there as soon as the program is.
+            let program = id.starts_with("app:").then(|| audio_devices::AudioDevice {
+                id: id.clone(),
+                name: name.clone(),
+                flow: audio_devices::AudioFlow::Render,
+            });
+            match devices.iter().find(|d| d.id == id).or(program.as_ref()) {
                 Some(d) => match self.audio_plan.add(d, label) {
                     Ok(()) if self.studio.was_muted(&id) => {
                         let _ = self.audio_plan.set_muted(&id, true);
@@ -560,6 +607,7 @@ impl App {
     fn is_covered(&self, ctx: &egui::Context) -> bool {
         self.ask.is_some()
             || !self.desktop.confirm.is_empty()
+            || !self.desktop.join.is_empty()
             || self.stage.dialog_open()
             || self.editor.as_ref().is_some_and(|e| e.dialog_open())
             || egui::Popup::is_any_open(ctx)
@@ -742,7 +790,7 @@ impl App {
         let replaying = self.studio.replaying() && self.replay_on();
         let secs = self.video_options.replay_ms / 1000;
         let text = if replaying {
-            format!("Replay {secs} s")
+            format!("Replay {}", length_name(secs))
         } else if self.games.want {
             "Replay waiting".into()
         } else {
@@ -807,8 +855,8 @@ impl App {
                     ..Default::default()
                 },
                 |ui| {
-                    for n in [15, 30, 60] {
-                        if tick(ui, &format!("{n} seconds"), secs == n) {
+                    for n in LENGTHS {
+                        if tick(ui, &length_name(n), secs == n) {
                             self.video_options.replay_ms = n * 1000;
                             self.save_all_preferences();
                         }
@@ -1200,11 +1248,22 @@ impl eframe::App for App {
                 }
             });
         self.question(ctx);
+        self.join_dialog(ctx);
         self.confirm_recycle(ctx);
         self.update_dialog(ctx);
         self.show_toast(ctx);
         #[cfg(feature = "ui-script")]
         ui_script::check_layout(ctx);
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            let files = i.raw.dropped_files.iter();
+            files.filter_map(|f| f.path.clone()).collect()
+        });
+        if !dropped.is_empty() {
+            self.add_videos(&dropped);
+        }
+        if let Some(files) = self.desktop.drag.take() {
+            self.drag_out(&files);
+        }
         // Last, so the narrow edge wins over anything drawn next to it.
         if !maximized
             && !full
@@ -1222,6 +1281,20 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Waits here until the files are dropped somewhere.
+    fn drag_out(&mut self, files: &[PathBuf]) {
+        // A test copy gets made-up clicks; a real drag would use the real mouse.
+        #[cfg(feature = "ui-script")]
+        {
+            self.note = Some(format!("Dragging {}", files.len()));
+        }
+        #[cfg(not(feature = "ui-script"))]
+        if let Some(h) = self.hwnd
+            && let Err(e) = desktop_shell::drag_files(h, files)
+        {
+            self.note = Some(format!("Not dragged: {e}"));
+        }
+    }
     fn open_clip(&mut self, path: &std::path::Path) {
         let result = (|| -> std::io::Result<()> {
             use std::ffi::c_void;
@@ -1245,11 +1318,9 @@ impl App {
                 ));
             }
             let clip = path.canonicalize()?;
-            if clip.parent() != Some(folder.as_path())
-                || !clip
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
-            {
+            let ours = clip.parent() == Some(folder.as_path())
+                && (clip.extension()).is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
+            if !ours && !self.is_added(path) {
                 return Err(std::io::Error::other("Clip is outside the Library."));
             }
             let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
@@ -1268,12 +1339,47 @@ impl App {
             self.note = Some(e.to_string())
         }
     }
+    fn read_added(&mut self) {
+        let file = self
+            .prefs_path
+            .as_ref()
+            .map(|p| p.with_file_name("added-videos.txt"));
+        (self.added, self.added_error) = match file.map(|f| gallery::Added::load(&f)) {
+            None => (None, None),
+            Some(Ok(a)) => (Some(a), None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+        };
+    }
+    /// True for a video that lives in another folder.
+    fn is_added(&self, path: &std::path::Path) -> bool {
+        self.added.as_ref().is_some_and(|a| a.has(path))
+    }
+    fn add_videos(&mut self, paths: &[PathBuf]) {
+        let Some(a) = self.added.as_mut() else {
+            self.note = Some("Videos could not be added here".into());
+            return;
+        };
+        self.note = Some(match a.add(paths, &self.folder) {
+            Ok(0) => "Nothing new to add. MP4, MOV, MKV, WebM and M4V videos work".into(),
+            Ok(1) => "Video added. It stays in its own folder".into(),
+            Ok(n) => format!("{n} videos added. They stay in their own folders"),
+            Err(e) => format!("Videos not added: {e}"),
+        });
+        self.load();
+    }
     fn load(&mut self) {
         // Never sort or search on a hidden Capture frame; only mark cache stale.
         self.library_lens.dirty = true;
         self.desktop.library_stale = false;
         match gallery::scan(&self.folder) {
-            Ok(list) => {
+            Ok(mut list) => {
+                bookmarks::home(&self.folder);
+                self.library_lens.home = self.folder.clone();
+                self.read_added();
+                if let Some(a) = &self.added {
+                    list.extend(a.clips());
+                    list.sort_by(|a, b| b.modified.cmp(&a.modified));
+                }
                 self.thumbs
                     .retain(|(key, tex)| tex.is_some() && list.iter().any(|c| key.matches(c)));
                 self.clips = list;
@@ -1347,7 +1453,7 @@ impl App {
         self.shortcut = None; // two at once would switch each other off
         let others = self.extras.keybinds.iter().filter(|(id, _)| Self::global(id));
         let others = others.filter_map(|(_, t)| Binding::parse(t).ok()).collect();
-        self.note = match Shortcut::start_with_handler(self.binding, others, move || handler.hotkey()) {
+        self.note = match Shortcut::start_with_handler(self.binding, others, move || handler.hotkey_part(part(0))) {
             Ok(h) => {
                 self.shortcut = Some(h);
                 None
@@ -1524,7 +1630,7 @@ fn main() -> eframe::Result {
                     replay_clip_core::live_window::OutputResolution::parse_key(res)
                 && let Ok(fps @ (30 | 60)) = fps.parse()
                 && let Ok(mbps @ 2..=80) = bitrate.parse()
-                && let Ok(duration @ (15 | 30 | 60)) = seconds.parse()
+                && let Ok(duration @ 5..=1800) = seconds.parse()
             {
                 extras.resolution = resolution;
                 extras.bitrate_mbps = mbps;
@@ -1611,6 +1717,8 @@ fn main() -> eframe::Result {
         folders_error: None,
         library_lens: Default::default(),
         library_error: None,
+        added: None,
+        added_error: None,
         lengths: Default::default(),
         thumbs: Default::default(),
         cards_shown: 0,
@@ -1635,6 +1743,7 @@ fn main() -> eframe::Result {
         saving: None,
         latest: None,
         audio_plan: AudioPlan::default(),
+        last_clip: None,
         marks: vec![],
         rec_clock: None,
         games: Default::default(),

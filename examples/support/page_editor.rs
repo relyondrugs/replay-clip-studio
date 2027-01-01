@@ -2,6 +2,7 @@
 use super::*;
 use clip_edit::{Cut, FILM, Lane, MAX_PARTS};
 use clip_player::Player;
+use replay_clip_core::clip_style::{Frame, Look as Tint, Shape};
 use selected_clip_preview::{Cursor, Deck};
 use std::{
     path::Path,
@@ -25,8 +26,59 @@ struct Track {
     vol: f32,
     muted: bool,
     parts: Vec<[u64; 2]>,
+    /// Percent for each part. Only the picture's count; the sound follows them.
+    speed: Vec<u16>,
+    /// Only used on the picture. Kept here so undo covers it too.
+    style: Style,
+}
+/// Colour and shape of the whole clip.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Style {
+    look: Tint,
+    strength: f32,
+    frame: Frame,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            look: Tint::None,
+            strength: 1.0,
+            frame: Frame::default(),
+        }
+    }
+}
+const SPEEDS: [u16; 9] = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+fn speed_name(v: u16) -> String {
+    format!("{}x", f32::from(v) / 100.0)
+}
+const SHAPES: [(Shape, &str); 4] = [
+    (Shape::Same, "Original"),
+    (Shape::Wide, "Wide"),
+    (Shape::Tall, "Vertical"),
+    (Shape::Square, "Square"),
+];
+fn shape_name(s: Shape) -> &'static str {
+    SHAPES.iter().find(|n| n.0 == s).unwrap().1
 }
 impl Track {
+    fn set_parts(&mut self, parts: Vec<[u64; 2]>) {
+        self.speed = vec![100; parts.len()];
+        self.parts = parts;
+    }
+    /// Parts that touch and run equally fast play as one, which needs fewer open files.
+    fn joined(&self) -> (Vec<[u64; 2]>, Vec<u16>) {
+        let (mut parts, mut speed): (Vec<[u64; 2]>, Vec<u16>) = (vec![], vec![]);
+        for (p, s) in self.parts.iter().zip(&self.speed) {
+            match parts.last_mut() {
+                Some(l) if l[1] == p[0] && speed.last() == Some(s) => l[1] = p[1],
+                _ => {
+                    parts.push(*p);
+                    speed.push(*s);
+                }
+            }
+        }
+        (parts, speed)
+    }
     fn tall(&self) -> f32 {
         if self.stream.is_none() {
             VIDEO_ROW
@@ -74,6 +126,7 @@ impl Track {
         };
         let end = std::mem::replace(&mut self.parts[i][1], x);
         self.parts.insert(i + 1, [x, end]);
+        self.speed.insert(i + 1, self.speed[i]);
         true
     }
 }
@@ -89,8 +142,8 @@ struct EdgeDrag {
 }
 struct SaveAs {
     separate: bool,
-    vertical: bool,
-    small: bool,
+    /// Megabytes the file must stay under; 0 is full quality.
+    under: u64,
 }
 struct Playing {
     player: Player,
@@ -308,18 +361,58 @@ impl Editor {
         });
     }
     fn cut(&self) -> Cut {
+        let (video, speed) = self.tracks[0].joined();
+        let style = self.tracks[0].style;
         Cut {
-            video: joined(&self.tracks[0].parts),
+            video,
+            speed,
+            frame: style.frame,
+            look: style.look,
+            strength: style.strength,
             lanes: self.tracks[1..]
                 .iter()
                 .filter(|t| !t.muted && t.vol > 0.0)
                 .map(|t| Lane {
                     stream: t.stream.unwrap(),
-                    keep: joined(&t.parts),
+                    keep: t.joined().0,
                     gain: t.vol,
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+    /// What the player needs. The shape is drawn here and can change while it plays.
+    fn heard(&self) -> Cut {
+        Cut {
+            frame: Frame::default(),
+            ..self.cut()
+        }
+    }
+    fn style(&self) -> Style {
+        self.tracks.first().map_or(Style::default(), |t| t.style)
+    }
+    /// The part of the picture that Speed is about: the chosen one, else the one under
+    /// the line.
+    fn video_part(&self) -> usize {
+        let here = self.tracks[0].at(self.cursor.at());
+        let chosen = (self.track == 0).then_some(self.part);
+        chosen.or(here).unwrap_or(0).min(self.tracks[0].parts.len() - 1)
+    }
+    fn set_speed(&mut self, part: Option<usize>, v: u16) {
+        self.change(|e| {
+            for (i, s) in e.tracks[0].speed.iter_mut().enumerate() {
+                if part.is_none_or(|p| p == i) {
+                    *s = v;
+                }
+            }
+        });
+    }
+    /// A change that goes on while the pointer is down; one step to undo.
+    fn restyle(&mut self, f: impl FnOnce(&mut Style)) {
+        let before = self.tracks.clone();
+        f(&mut self.tracks[0].style);
+        if self.before.is_none() && before != self.tracks {
+            self.before = Some(before);
         }
     }
     fn commit(&mut self, before: Vec<Track>) {
@@ -415,7 +508,9 @@ impl Editor {
                 }
                 self.change(|e| {
                     let t = &mut e.tracks[e.track];
-                    t.parts.remove(e.part.min(t.parts.len() - 1));
+                    let i = e.part.min(t.parts.len() - 1);
+                    t.parts.remove(i);
+                    t.speed.remove(i);
                     e.part = 0;
                 });
             }
@@ -423,8 +518,7 @@ impl Editor {
                 self.playing = false;
                 self.save = Some(SaveAs {
                     separate: false,
-                    vertical: false,
-                    small: false,
+                    under: 0,
                 });
             }
             _ => (),
@@ -442,19 +536,21 @@ impl Editor {
             _ => [960, 540],
         };
         let size = fit([v.width, v.height], most);
+        let style = self.style();
+        self.cursor.tint(style.look, style.strength);
         if !self.playing || self.scrubbing {
             self.player = None;
             self.cursor
                 .show_here(ctx, deck, &self.path, self.duration, size);
             return;
         }
-        let parts = joined(&self.tracks[0].parts);
+        let (parts, speed) = self.tracks[0].joined();
         // A finished edit restarts playback from the same picture.
         if !ctx.input(|i| i.pointer.any_down())
             && self
                 .player
                 .as_ref()
-                .is_some_and(|p| p.cut != self.cut() || p.size != size)
+                .is_some_and(|p| p.cut != self.heard() || p.size != size)
         {
             self.player = None;
         }
@@ -464,8 +560,8 @@ impl Editor {
         }
         if self.player.is_none() {
             deck.cancel();
-            let cut = self.cut();
-            let mut from = to_result(&parts, self.cursor.at());
+            let cut = self.heard();
+            let mut from = to_result(&parts, &speed, self.cursor.at());
             if from + 40 >= cut.length_ms() {
                 from = 0;
             }
@@ -491,7 +587,7 @@ impl Editor {
         }
         let p = self.player.as_mut().unwrap();
         if let Some(px) = p.player.frame() {
-            let at = to_source(&joined(&p.cut.video), p.from + p.player.at());
+            let at = to_source(&p.cut.video, &p.cut.speed, p.from + p.player.at());
             #[cfg(feature = "ui-script")]
             if let Some(f) = std::env::var_os("REPLAY_STUDIO_PLAY_LOG") {
                 use std::io::Write;
@@ -516,27 +612,19 @@ impl Editor {
         ctx.request_repaint_after(wait);
     }
 }
-/// Parts that touch play as one, which also needs fewer open files.
-fn joined(parts: &[[u64; 2]]) -> Vec<[u64; 2]> {
-    let mut out: Vec<[u64; 2]> = vec![];
-    for p in parts {
-        match out.last_mut() {
-            Some(l) if l[1] == p[0] => l[1] = p[1],
-            _ => out.push(*p),
-        }
-    }
-    out
-}
 /// Position in the finished clip. Inside a gap this is where the next part starts.
-fn to_result(parts: &[[u64; 2]], x: u64) -> u64 {
-    parts.iter().map(|[a, b]| x.clamp(*a, *b) - a).sum()
+fn to_result(parts: &[[u64; 2]], speed: &[u16], x: u64) -> u64 {
+    let each = parts.iter().zip(speed);
+    each.map(|([a, b], s)| (x.clamp(*a, *b) - a) * 100 / u64::from(*s))
+        .sum()
 }
-fn to_source(parts: &[[u64; 2]], mut t: u64) -> u64 {
-    for [a, b] in parts {
-        if t < b - a {
-            return a + t;
+fn to_source(parts: &[[u64; 2]], speed: &[u16], mut t: u64) -> u64 {
+    for ([a, b], s) in parts.iter().zip(speed) {
+        let long = (b - a) * 100 / u64::from(*s);
+        if t < long {
+            return a + t * u64::from(*s) / 100;
         }
-        t -= b - a;
+        t -= long;
     }
     parts.last().map_or(0, |p| p[1])
 }
@@ -558,6 +646,8 @@ fn tracks_of(
         vol: 1.0,
         muted: false,
         parts: vec![[0, duration]],
+        speed: vec![100],
+        style: Style::default(),
     };
     let mut out = vec![track("Video".into(), None)];
     let label = |i: usize, a: &clip_inspect::AudioStream| {
@@ -678,7 +768,9 @@ impl App {
         let details = e.show_info && !e.full && ctx.content_rect().width() >= 1180.0;
         let (video, info) =
             top.split_left_right_at_x(top.right() - if details { 260.0 } else { 0.0 });
-        let tall = video.height().min(video.width() * 9.0 / 16.0) * ctx.pixels_per_point();
+        let tall = video.height().min(video.width() * 9.0 / 16.0)
+            * ctx.pixels_per_point()
+            * e.style().frame.zoom;
         e.run(&ctx, &mut self.clip_deck, tall);
         self.edit_video(ui, &mut e, video);
         if details {
@@ -692,7 +784,7 @@ impl App {
         } else {
             seek_bar(ui, &mut e, lanes);
         }
-        if !ctx.input(|i| i.pointer.any_down())
+        if !ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta.y != 0.0)
             && let Some(before) = e.before.take()
         {
             e.commit(before);
@@ -708,7 +800,7 @@ impl App {
     fn edit_video(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
         let p = ui.painter_at(area);
         p.rect_filled(area, 0.0, Color32::BLACK);
-        let hit = ui.interact(area, ui.id().with("video"), Sense::click());
+        let hit = ui.interact(area, ui.id().with("video"), Sense::click_and_drag());
         if hit.clicked() {
             e.act("ed:play", false);
         }
@@ -725,16 +817,45 @@ impl App {
         if let Some(t) = e.cursor.picture() {
             // The whole picture, whatever shape the window has.
             let shape = e.info.as_ref().and_then(|i| i.video.as_ref());
-            let s = shape.map_or(t.size_vec2(), |v| vec2(v.width as f32, v.height as f32));
+            let size = shape.map_or(t.size().map(|n| n as u32), |v| [v.width, v.height]);
+            let frame = e.style().frame;
+            let s = Vec2::from(frame.canvas(size).map(|n| n as f32));
             let k = (area.width() / s.x).min(area.height() / s.y);
-            let r = Rect::from_center_size(area.center(), s * k);
+            let canvas = Rect::from_center_size(area.center(), s * k);
+            let [x, y, w, h] = frame.place(size, canvas.size().into());
+            let r = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            p.image(
-                t.id(),
-                r,
-                uv,
-                Color32::from_white_alpha(255).gamma_multiply(if cut_out { 0.15 } else { 1.0 }),
-            );
+            let id = t.id();
+            let free = (canvas.size() - r.size()).abs().max_elem() > 1.0;
+            if hit.dragged_by(egui::PointerButton::Primary) && free {
+                // The part that is left out shows faintly while it is being moved.
+                p.image(id, r, uv, Color32::from_white_alpha(60));
+                p.rect_filled(canvas, 0.0, Color32::BLACK);
+                let (d, room) = (hit.drag_delta(), canvas.size() - r.size());
+                e.restyle(|s| {
+                    for (v, d, room) in [
+                        (&mut s.frame.x, d.x, room.x),
+                        (&mut s.frame.y, d.y, room.y),
+                    ] {
+                        if room.abs() > 1.0 {
+                            *v = (*v + d / room).clamp(0.0, 1.0);
+                        }
+                    }
+                });
+            }
+            if free && hit.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            }
+            let turn = ui.input(|i| i.smooth_scroll_delta.y);
+            if hit.hovered() && turn != 0.0 && !(frame.plain() && frame.shape == Shape::Same) {
+                e.restyle(|s| s.frame.zoom = (s.frame.zoom * (turn / 400.0).exp()).clamp(1.0, 4.0));
+            }
+            let p = p.with_clip_rect(canvas.intersect(area));
+            let dim = if cut_out { 0.15 } else { 1.0 };
+            if frame.blur && !r.expand(0.5).contains_rect(canvas) {
+                backdrop(&p, id, size, canvas, dim);
+            }
+            p.image(id, r, uv, Color32::WHITE.gamma_multiply(dim));
         }
         let text = match (&e.error, &e.cursor.error) {
             (Some(t), _) | (_, Some(t)) => Some(t.clone()),
@@ -802,7 +923,8 @@ impl App {
                 act = Some("copy");
             }
         });
-        let over = ui.rect_contains_pointer(area) || !e.playing;
+        let over =
+            ui.rect_contains_pointer(area) || !e.playing || egui::Popup::is_any_open(ui.ctx());
         let t = slide(ui, ui.id().with("over"), if over { 1.0 } else { 0.0 }, 0.15);
         if t > 0.01 && !e.full {
             ui.scope(|ui| {
@@ -812,8 +934,16 @@ impl App {
                     dark: true,
                     ..Default::default()
                 };
-                let r = Rect::from_min_size(area.min + vec2(12.0, 12.0), vec2(120.0, 32.0));
-                let mut u = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                let r = Rect::from_min_max(
+                    area.min + vec2(12.0, 12.0),
+                    pos2(area.right() - 56.0, area.top() + 44.0),
+                );
+                let mut u = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(r)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                u.spacing_mut().item_spacing.x = 6.0;
                 if button(
                     &mut u,
                     "Library",
@@ -825,6 +955,9 @@ impl App {
                 .clicked()
                 {
                     act = Some("back");
+                }
+                if !e.tracks.is_empty() {
+                    self.style_buttons(&mut u, e, dark);
                 }
                 if ui.ctx().content_rect().width() >= 1180.0 {
                     let r = Rect::from_min_size(
@@ -852,6 +985,85 @@ impl App {
             Some(id) => e.act(id, self.extras.trim_together),
             None => (),
         }
+    }
+    /// Speed, look and shape, over the top of the picture.
+    fn style_buttons(&mut self, ui: &mut Ui, e: &mut Editor, dark: Look) {
+        let style = e.style();
+        let part = e.video_part();
+        let speed = e.tracks[0].speed[part];
+        let down = Look {
+            after: "down",
+            ..dark
+        };
+        let text = match speed {
+            100 => "Speed".into(),
+            v => format!("Speed {}", speed_name(v)),
+        };
+        let b = button(ui, &text, down);
+        drop_menu(&b, |ui| speed_menu(ui, e, part));
+        let text = match style.look {
+            Tint::None => "Look",
+            l => l.name(),
+        };
+        let b = button(ui, text, down);
+        drop_menu(&b, |ui| {
+            for (l, name) in Tint::ALL {
+                if tick(ui, name, style.look == l) && style.look != l {
+                    e.change(|e| e.tracks[0].style.look = l);
+                }
+            }
+            if style.look != Tint::None {
+                menu_line(ui);
+                let mut v = style.strength * 100.0;
+                if menu_slider(ui, "Strength", &mut v, 0.0..=100.0, 100.0) {
+                    e.restyle(|s| s.strength = v.round() / 100.0);
+                }
+            }
+        });
+        let text = match style.frame.shape {
+            Shape::Same => "Shape",
+            s => shape_name(s),
+        };
+        let b = button(ui, text, down);
+        drop_menu(&b, |ui| {
+            for (s, name) in SHAPES {
+                if tick(ui, name, style.frame.shape == s) && style.frame.shape != s {
+                    e.change(|e| e.tracks[0].style.frame.shape = s);
+                }
+            }
+            menu_line(ui);
+            let same = style.frame.shape == Shape::Same;
+            if item(
+                ui,
+                "Whole picture, blurred sides",
+                Item {
+                    on: style.frame.blur && !same,
+                    off: same,
+                    ..Default::default()
+                },
+            ) {
+                e.change(|e| e.tracks[0].style.frame.blur = !style.frame.blur);
+            }
+            let mut v = style.frame.zoom * 100.0;
+            if menu_slider(ui, "Zoom", &mut v, 100.0..=400.0, 100.0) {
+                e.restyle(|s| s.frame.zoom = v.round() / 100.0);
+            }
+            let moved = Frame {
+                shape: style.frame.shape,
+                blur: style.frame.blur,
+                ..Default::default()
+            };
+            if item(
+                ui,
+                "Back to the middle",
+                Item {
+                    off: moved == style.frame,
+                    ..Default::default()
+                },
+            ) {
+                e.change(|e| e.tracks[0].style.frame = moved);
+            }
+        });
     }
     pub(crate) fn copy_clip(&mut self, path: &Path) {
         self.note = Some(match copy_file(path) {
@@ -1107,10 +1319,7 @@ impl App {
                 }
             }
             if ready && ui.available_width() > 130.0 {
-                let len = joined(&e.tracks[0].parts)
-                    .iter()
-                    .map(|p| p[1] - p[0])
-                    .sum::<u64>();
+                let len = e.cut().length_ms();
                 label(
                     ui,
                     &format!("{:.1} s", len as f64 / 1000.0),
@@ -1528,6 +1737,10 @@ impl App {
             act = Some("ed:remove");
         }
         menu_line(ui);
+        if t.stream.is_none() {
+            let part = e.video_part();
+            submenu(ui, "Speed", Item::default(), |ui| speed_menu(ui, e, part));
+        }
         if t.stream.is_some() {
             if pick(ui, if t.muted { "Unmute" } else { "Mute" }) {
                 e.change(|e| e.tracks[i].muted = !t.muted);
@@ -1540,19 +1753,23 @@ impl App {
                 }
             });
             if pick(ui, "Match the video trim") {
-                e.change(|e| e.tracks[i].parts = e.tracks[0].parts.clone());
+                e.change(|e| {
+                    let parts = e.tracks[0].parts.clone();
+                    e.tracks[i].set_parts(parts);
+                });
             }
         }
         if pick(ui, "Put this track back to full") {
             e.change(|e| {
-                e.tracks[i].parts = vec![[0, e.duration]];
+                e.tracks[i].set_parts(vec![[0, e.duration]]);
                 e.part = 0;
             });
         }
         if pick(ui, "Start over with the whole clip") {
             e.change(|e| {
                 for t in &mut e.tracks {
-                    t.parts = vec![[0, e.duration]];
+                    t.set_parts(vec![[0, e.duration]]);
+                    t.style = Style::default();
                 }
                 e.part = 0;
             });
@@ -1582,11 +1799,13 @@ impl App {
         let bytes = std::fs::metadata(&e.path).map_or(0, |m| m.len());
         let len = e.cut().length_ms();
         let mut hit = None;
-        let close = dialog(ctx, "save", "Save clip", 420.0, |ui| {
-            let pair = |ui: &mut Ui, name: &str, v: &mut bool, a: &str, b: &str| {
+        // Only MP4 clips are changed in place; others always become a new one.
+        let mp4 = (e.path.extension()).is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
+        let close = dialog(ctx, "save", "Save clip", 480.0, |ui| {
+            fn pair<T: PartialEq + Copy>(ui: &mut Ui, name: &str, v: &mut T, all: &[(T, &str)]) {
                 ui.horizontal(|ui| {
                     ui.set_height(40.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(70.0, 34.0), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(62.0, 34.0), Sense::hover());
                     line(
                         ui.painter(),
                         r.left_center(),
@@ -1594,18 +1813,30 @@ impl App {
                         name,
                         body(14.0),
                         TEXT,
-                        70.0,
+                        62.0,
                     );
-                    choice(ui, name, v, &[(false, a), (true, b)], ui.available_width());
+                    choice(ui, name, v, all, ui.available_width());
                 });
-            };
-            pair(ui, "Sound", &mut s.separate, "Mixed", "Separate tracks");
-            pair(ui, "Shape", &mut s.vertical, "Wide", "Vertical");
-            pair(ui, "Size", &mut s.small, "Full quality", "Under 10 MB");
+            }
+            let sound = [(false, "Mixed"), (true, "Separate tracks")];
+            pair(ui, "Sound", &mut s.separate, &sound);
+            let mut shape = e.style().frame.shape;
+            pair(ui, "Shape", &mut shape, &SHAPES);
+            if shape != e.style().frame.shape {
+                e.change(|e| e.tracks[0].style.frame.shape = shape);
+            }
+            let sizes = [
+                (0, "Best"),
+                (10, "10 MB"),
+                (25, "25 MB"),
+                (50, "50 MB"),
+                (100, "100 MB"),
+            ];
+            pair(ui, "Size", &mut s.under, &sizes);
             let guess = bytes as f64 / 1e6 * len as f64 / e.duration.max(1) as f64;
-            let size = match s.small {
-                true => "under 10 MB".into(),
-                false => format!("about {:.0} MB", guess.max(1.0)),
+            let size = match s.under {
+                0 => format!("about {:.0} MB", guess.max(1.0)),
+                n => format!("under {n} MB"),
             };
             note(ui, &format!("{:.1} s, {size}", len as f64 / 1000.0));
             if s.separate {
@@ -1614,10 +1845,9 @@ impl App {
                     "Keeps each sound track that is on, so you can edit it again. Some players only play the first track, which is the mix.",
                 );
             }
-            hit = dialog_buttons(
-                ui,
-                &[("Replace original", false), ("Save as new clip", true)],
-            );
+            let both = [("Replace original", false), ("Save as new clip", true)];
+            hit = dialog_buttons(ui, if mp4 { &both } else { &both[1..] });
+            hit = hit.map(|n| if mp4 { n } else { n + 1 });
             hit.is_some()
         });
         let Some(hit) = hit else {
@@ -1627,8 +1857,8 @@ impl App {
             return;
         };
         let mut cut = e.cut();
-        (cut.separate, cut.vertical) = (s.separate, s.vertical);
-        cut.max_bytes = s.small.then_some(10_000_000);
+        cut.separate = s.separate;
+        cut.max_bytes = (s.under > 0).then_some(s.under * 1_000_000);
         // Nothing may keep the file open while it is replaced.
         e.playing = false;
         e.player = None;
@@ -1640,6 +1870,38 @@ impl App {
         }
     }
     fn save_new(&mut self, path: &Path, cut: Cut) {
+        let source = path.to_owned();
+        let store = self.provenance_store.clone();
+        self.make_clip(path, "edit", false, move |dest| {
+            clip_edit::export_cut(&source, dest, &store, &cut)
+        });
+    }
+    /// A copy that fits where files may not be large, ready to paste into a chat.
+    pub(crate) fn small_copy(&mut self, path: &Path, mb: u64) {
+        let max = mb * 1_000_000;
+        if std::fs::metadata(path).is_ok_and(|m| m.len() <= max) {
+            self.copy_clip(path);
+            return;
+        }
+        let source = path.to_owned();
+        self.make_clip(path, &format!("{mb} MB"), true, move |dest| {
+            clip_edit::small_copy(&source, dest, max)
+        });
+    }
+    /// Puts the clips into one new clip, in this order.
+    pub(crate) fn join_clips(&mut self, all: Vec<PathBuf>) {
+        let Some(first) = all.first().cloned() else { return };
+        self.make_clip(&first, "joined", false, move |dest| clip_edit::join(&all, dest));
+    }
+    /// Makes a new clip next to the others in the background. `copy` also puts the
+    /// finished file on the clipboard.
+    fn make_clip(
+        &mut self,
+        path: &Path,
+        kind: &str,
+        copy: bool,
+        work: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    ) {
         let Some(permit) = self
             .dispatch
             .reserve_external()
@@ -1649,19 +1911,23 @@ impl App {
             return;
         };
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let folder = path.parent().unwrap_or(&self.folder).to_owned();
-        let dest = free_name(&folder, &format!("{stem} (edit)"), "mp4");
+        // A video added from elsewhere keeps its folder as it is.
+        let dest = free_name(&self.folder, &format!("{stem} ({kind})"), "mp4");
         let (tx, rx) = std::sync::mpsc::channel();
         self.saving = Some(rx);
         self.note = Some("Saving your clip".into());
-        let (source, store) = (path.to_owned(), self.provenance_store.clone());
+        self.desktop.made = copy.then(|| "Saved and copied. Paste it into a chat".into());
+        let source = path.to_owned();
         std::thread::spawn(move || {
             let _permit = permit;
-            let done = clip_edit::export_cut(&source, &dest, &store, &cut).map(|()| {
+            let done = work(&dest).and_then(|()| {
+                if copy {
+                    copy_file(&dest)?;
+                }
                 if let Some(g) = games::name_of(&source) {
                     let _ = games::set_name(&dest, Some(&g)); // only a label
                 }
-                dest
+                Ok(dest)
             });
             let _ = tx.send(done);
             wake();
@@ -1684,6 +1950,90 @@ pub(crate) fn free_name(folder: &Path, name: &str, ext: &str) -> PathBuf {
         n += 1;
     }
     p
+}
+fn speed_menu(ui: &mut Ui, e: &mut Editor, part: usize) {
+    let now = e.tracks[0].speed[part];
+    let several = e.tracks[0].parts.len() > 1;
+    menu_title(ui, if several { "This part" } else { "The whole clip" });
+    for v in SPEEDS {
+        let name = match v {
+            100 => "Normal".into(),
+            v => speed_name(v),
+        };
+        if tick(ui, &name, now == v) && now != v {
+            e.set_speed(Some(part), v);
+        }
+    }
+    menu_line(ui);
+    if several {
+        let same = e.tracks[0].speed.iter().all(|s| *s == now);
+        if item(
+            ui,
+            "Same speed for every part",
+            Item {
+                off: same,
+                ..Default::default()
+            },
+        ) {
+            e.set_speed(None, now);
+        }
+    } else {
+        menu_title(ui, "Split the clip to change one part");
+    }
+}
+/// A name, a slider and its value in one menu row.
+fn menu_slider(
+    ui: &mut Ui,
+    name: &str,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    home: f32,
+) -> bool {
+    let (row, _) = ui.allocate_at_least(vec2(236.0, 32.0), Sense::hover());
+    let y = row.center().y;
+    let p = ui.painter();
+    line(
+        p,
+        pos2(row.left() + 10.0, y),
+        Align2::LEFT_CENTER,
+        name,
+        body(14.0),
+        TEXT,
+        64.0,
+    );
+    p.text(
+        pos2(row.right() - 10.0, y),
+        Align2::RIGHT_CENTER,
+        format!("{v:.0}%"),
+        num(13.0),
+        MUTED,
+    );
+    let rail = Rect::from_min_max(
+        pos2(row.left() + 78.0, y - 9.0),
+        pos2(row.right() - 52.0, y + 9.0),
+    );
+    let r = ui.interact(rail, ui.id().with(name), Sense::click_and_drag());
+    track(ui, r, rail, v, range, home, false, name).changed()
+}
+/// A soft, darker copy of the picture that fills the shape, like the saved one.
+fn backdrop(p: &egui::Painter, id: egui::TextureId, size: [u32; 2], canvas: Rect, dim: f32) {
+    const SIDE: i32 = 3;
+    let s = vec2(size[0] as f32, size[1] as f32);
+    let k = (canvas.width() / s.x).max(canvas.height() / s.y);
+    let reach = canvas.size().max_elem() * 0.035 / SIDE as f32;
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let r = Rect::from_center_size(canvas.center(), s * k).expand(reach * SIDE as f32);
+    let mut n = 0;
+    for y in -SIDE..=SIDE {
+        for x in -SIDE..=SIDE {
+            n += 1;
+            // Each copy weighs the same in the end.
+            let a = 255.0 / n as f32;
+            let c = (a * 0.6 * dim) as u8;
+            let shade = Color32::from_rgba_premultiplied(c, c, c, a as u8);
+            p.image(id, r.translate(vec2(x as f32, y as f32) * reach), uv, shade);
+        }
+    }
 }
 fn seek_bar(ui: &mut Ui, e: &mut Editor, area: Rect) {
     let bar = Rect::from_center_size(area.center(), vec2(area.width() - 24.0, 16.0));
@@ -1766,6 +2116,20 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
                     pen(1.5, if on { BG } else { TEXT }),
                 );
             }
+        }
+        let speed = t.speed.get(j).copied().unwrap_or(100);
+        if t.stream.is_none() && speed != 100 && r.width() > 46.0 {
+            let text = speed_name(speed);
+            let tw = width(&p, &text, num_bold(12.0));
+            let chip = Rect::from_min_size(r.min + vec2(14.0, 5.0), vec2(tw + 10.0, 17.0));
+            p.rect_filled(chip, 4.0, Color32::from_black_alpha(200));
+            p.text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                text,
+                num_bold(12.0),
+                TEXT,
+            );
         }
         if (hovered || moving) && r.width() > 70.0 {
             let text = format!("{:.1} s", (b - a) as f64 / 1000.0);
@@ -1858,6 +2222,8 @@ mod tests {
             vol: 1.0,
             muted: false,
             parts: parts.to_vec(),
+            speed: vec![100; parts.len()],
+            style: Style::default(),
         }
     }
     #[test]
@@ -1879,7 +2245,9 @@ mod tests {
         let mut a = t(&[[0, 6000]]);
         assert!(a.split(2000) && !a.split(2050) && !a.split(0));
         assert_eq!(a.parts, [[0, 2000], [2000, 6000]]);
-        assert_eq!(joined(&a.parts), [[0, 6000]]);
+        assert_eq!(a.joined(), (vec![[0, 6000]], vec![100]));
+        a.speed[1] = 50;
+        assert_eq!(a.joined().1, [100, 50]);
         a.edge_here(false, 3000, 6000);
         assert_eq!(a.parts, [[0, 2000], [3000, 6000]]);
         // In the gap, End here belongs to the part before it.
@@ -1890,12 +2258,22 @@ mod tests {
     fn positions_skip_the_gaps() {
         let p = [[1000, 2000], [4000, 6000]];
         assert_eq!(
-            [0, 1500, 3000, 4500, 9000].map(|x| to_result(&p, x)),
+            [0, 1500, 3000, 4500, 9000].map(|x| to_result(&p, &[100, 100], x)),
             [0, 500, 1000, 1500, 3000]
         );
         assert_eq!(
-            [0, 999, 1000, 2999, 5000].map(|x| to_source(&p, x)),
+            [0, 999, 1000, 2999, 5000].map(|x| to_source(&p, &[100, 100], x)),
             [1000, 1999, 4000, 5999, 6000]
+        );
+        // The first part at half speed lasts 2 s, the second at double speed 1 s.
+        let s = [50, 200];
+        assert_eq!(
+            [1500, 3000, 5000, 9000].map(|x| to_result(&p, &s, x)),
+            [1000, 2000, 2500, 3000]
+        );
+        assert_eq!(
+            [0, 1000, 2000, 2500, 9000].map(|x| to_source(&p, &s, x)),
+            [1000, 1500, 4000, 5000, 6000]
         );
         assert_eq!(fit([1920, 1080], [960, 540]), [960, 540]);
         assert_eq!(fit([1080, 1920], [960, 540]), [304, 540]);

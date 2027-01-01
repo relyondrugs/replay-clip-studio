@@ -39,7 +39,7 @@ fn worker()->Result<(),String>{
  for k in ["armed","replayReady","recording","recordStarting","recordStopping","hasAudio"]{assert_eq!(st[k],false);}
  assert!(engine.command(&mut gate,EngineCommand::Arm(Profile::default())).is_err()); // host gate blocks before native
  println!("PASS idle readiness false; unselected Arm blocked by host gate");
- engine.command(&mut gate,EngineCommand::Save)?;
+ engine.command(&mut gate,EngineCommand::Save(Default::default()))?;
  let e=wait_json(&mut engine,"error",|_|true)?;
  assert!(e["message"].as_str().unwrap_or("").contains("Replay buffer"));
  println!("PASS premature native save rejected");

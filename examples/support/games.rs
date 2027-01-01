@@ -57,12 +57,15 @@ pub(crate) struct Games {
     tries: u32,
     retry: Option<Instant>,
     start: Option<Start>,
+    /// The game that turned replay on by itself, and since when it is gone.
+    auto: Option<(u32, String)>,
+    auto_gone: Option<Instant>,
 }
 impl Games {
     pub(crate) fn carry(&self) -> Value {
         json!({"seen": self.seen, "swap": self.swap, "playing": self.playing,
             "want": self.want, "was_on": self.was_on, "off": self.off,
-            "starting": self.start.is_some()})
+            "starting": self.start.is_some(), "auto": self.auto})
     }
     pub(crate) fn adopt(&mut self, v: &Value) {
         self.seen = v["seen"].as_u64().map(|n| n as u32);
@@ -71,6 +74,8 @@ impl Games {
         self.want = v["want"] == true;
         self.was_on = v["was_on"] == true;
         self.off = v["off"] == true;
+        self.auto = serde_json::from_value(v["auto"].clone()).unwrap_or(None);
+        self.auto_gone = None;
         self.start = None;
         if v["starting"] == true {
             self.start_with_pc();
@@ -113,17 +118,17 @@ pub(crate) fn names(folder: &Path) -> HashMap<String, String> {
 }
 pub(crate) fn set_name(clip: &Path, game: Option<&str>) -> std::io::Result<()> {
     let (folder, file) = bookmarks::parts(clip)?;
-    let mut all = bookmarks::read(folder, FILE)?;
+    let mut all = bookmarks::read(&folder, FILE)?;
     match game {
         Some(g) => all.insert(file, json!(g)),
         None if all.remove(&file).is_none() => return Ok(()),
         None => None,
     };
-    bookmarks::write(folder, FILE, all)
+    bookmarks::write(&folder, FILE, all)
 }
 pub(crate) fn name_of(clip: &Path) -> Option<String> {
     let (folder, file) = bookmarks::parts(clip).ok()?;
-    let mut all = bookmarks::read(folder, FILE).ok()?;
+    let mut all = bookmarks::read(&folder, FILE).ok()?;
     all.remove(&file)?.as_str().map(str::to_owned)
 }
 
@@ -161,7 +166,7 @@ impl App {
     /// True while it is worth looking for the chosen game.
     pub(crate) fn games_wanted(&self) -> bool {
         self.desktop.enabled
-            && (!self.extras.preset.is_empty() || self.active())
+            && (!self.extras.preset.is_empty() || self.extras.any_game || self.active())
             // A test copy only ever looks at its own generated window.
             && (self.prefs_path.is_some() || self.qa_title.is_some())
     }
@@ -173,6 +178,7 @@ impl App {
             return;
         };
         self.games.act_again();
+        self.use_own();
         self.games.swap = true;
         if let Some(w) = self.find_preset(&live_studio::list_windows(self.qa_title.as_deref())) {
             self.connect_game(&w, &name);
@@ -205,6 +211,95 @@ impl App {
             self.extras.preset.clear();
             self.save_all_preferences();
         }
+        self.use_own();
+    }
+    /// Quality and length that are in use now.
+    fn own(&self) -> studio_extras::Own {
+        studio_extras::Own {
+            resolution: self.extras.resolution,
+            bitrate_mbps: self.extras.bitrate_mbps,
+            fps: self.video_options.fps,
+            replay_ms: self.video_options.replay_ms,
+        }
+    }
+    fn set_live(&mut self, o: Option<studio_extras::Own>) {
+        if let Some(o) = o {
+            (self.extras.resolution, self.extras.bitrate_mbps) = (o.resolution, o.bitrate_mbps);
+            (self.video_options.fps, self.video_options.replay_ms) = (o.fps, o.replay_ms);
+            self.save_all_preferences();
+        }
+    }
+    /// The game whose settings count.
+    pub(crate) fn own_game(&self) -> Option<String> {
+        self.games.auto.as_ref().map(|a| a.1.clone()).or_else(|| self.preset_name())
+    }
+    pub(crate) fn use_own(&mut self) {
+        if !self.active() {
+            let (game, now) = (self.own_game().unwrap_or_default(), self.own());
+            let next = self.extras.change_own(&game, now);
+            self.set_live(next);
+        }
+    }
+    pub(crate) fn set_own(&mut self, game: &str, on: bool) {
+        let now = self.own();
+        let next = self.extras.set_own(game, on, now);
+        self.set_live(next);
+        self.save_all_preferences();
+    }
+    /// Any recognised game turns replay on, and the last one that closes ends it.
+    fn watch_any(&mut self, list: &[WindowTarget], capturing: bool) {
+        let mut open = vec![];
+        for w in list.iter().filter(|w| big(w)) {
+            if let Some((_, g)) = self.game_of(w.pid, &w.title).filter(|(_, g)| g.sure)
+                && !self.extras.skip.contains(&g.name)
+            {
+                open.push((w.clone(), g.name));
+            }
+        }
+        if self.extras.preset.is_empty() {
+            self.games.closed(open.is_empty());
+        }
+        if let Some((_, name)) = self.games.auto.clone() {
+            if let Some((w, _)) = open.iter().find(|o| o.1 == name) {
+                self.games.auto_gone = None;
+                // It went on in another window.
+                if self.studio.game_window().is_some_and(|b| !b.2) {
+                    let _ = self.studio.set_game(w, &name);
+                }
+                return;
+            }
+            if self.games.auto_gone.get_or_insert_with(Instant::now).elapsed() < CLOSED || self.dispatch.busy() {
+                return;
+            }
+            (self.games.auto, self.games.auto_gone) = (None, None);
+            if capturing && self.games.want {
+                self.games.wanted(false);
+                self.note = Some(format!("{name} closed. Replay is off"));
+                self.studio.stop_replay();
+            }
+            return;
+        }
+        let Some((w, name)) = open.first().filter(|_| !capturing && !self.games.want && !self.games.off) else {
+            return;
+        };
+        if self.games.fresh.replace(w.hwnd) != Some(w.hwnd) {
+            return;
+        }
+        self.games.fresh = None;
+        // A scene that films a whole screen shows the game already.
+        if !self.studio.films_a_screen() && let Err(e) = self.studio.set_game(w, name) {
+            self.note = Some(format!("{name} could not be captured: {e}"));
+            return;
+        }
+        self.games.auto = Some((w.pid, name.clone()));
+        self.games.seen = Some(w.pid);
+        self.use_own();
+        let quiet = self.audio_plan.sources().is_empty() || self.studio.sound_absent();
+        if self.extras.game_sound && quiet {
+            self.use_last_sound();
+        }
+        self.games.wanted(true);
+        self.note = self.note.take().or(Some(format!("{name} is open. Replay is on")));
     }
     pub(crate) fn add_game(&mut self, w: &WindowTarget) {
         let Some(p) = window_targets::program_of(w.pid) else {
@@ -247,7 +342,7 @@ impl App {
         if self.games.seen.replace(w.pid) == Some(w.pid) {
             return;
         }
-        if self.extras.game_auto && !self.games.off && !self.studio.replaying() && !self.games.want {
+        if (self.extras.game_auto || self.extras.any_game) && !self.games.off && !self.studio.replaying() && !self.games.want {
             if self.extras.game_sound
                 && (self.audio_plan.sources().is_empty() || self.studio.sound_absent())
             {
@@ -292,6 +387,12 @@ impl App {
             } else {
                 self.games.fresh = None;
             }
+            if self.extras.any_game && !list.iter().any(|w| self.is_preset(&self.extras.preset, w)) {
+                self.watch_any(&list, capturing);
+            }
+        } else if self.extras.any_game {
+            let list = live_studio::list_windows(self.qa_title.as_deref());
+            self.watch_any(&list, capturing);
         }
         if !capturing || self.studio.films_nothing() || !self.studio.all_closed() {
             self.games.gone = None;
@@ -344,7 +445,8 @@ impl App {
         }
         // Without a game to wait for, a start that never worked is not repeated; the
         // reason is on screen.
-        if self.extras.preset.is_empty() && (!self.games.was_on || self.studio.all_closed()) {
+        let chosen = !self.extras.preset.is_empty() || self.games.auto.is_some();
+        if !chosen && (!self.games.was_on || self.studio.all_closed()) {
             self.games.want = false;
             if self.games.was_on && self.studio.screen_lost() {
                 self.games.start_with_pc();

@@ -95,6 +95,7 @@ fn main() {
                 },
                 gain_db: 0.0,
                 muted: false,
+                filter: 0,
             }
         })
         .collect();

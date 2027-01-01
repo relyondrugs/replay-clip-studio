@@ -83,17 +83,28 @@ impl FadeSource {fn of(l:&Layer)->Self{match l.kind{
 #[derive(Clone,Debug)]
 pub struct Scene { pub id:String,pub preview_generation:u64,pub transition:Transition,pub layers:Vec<Layer> }
 #[derive(Clone,Debug)]
-pub struct AudioRoute { pub id:String,pub label:String,pub gain_db:f32,pub muted:bool,pub enabled:bool }
+pub struct AudioRoute { pub id:String,pub label:String,pub gain_db:f32,pub muted:bool,pub enabled:bool,/// Noise filter: 0 off, 1 light, 2 strong.
+ pub filter:u8 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Profile { pub native_size:bool,pub width:u32,pub height:u32,pub fps:u32,pub bitrate_mbps:u32,pub replay_ms:u32,pub encoder_id:String }
-impl Default for Profile { fn default()->Self {Self{native_size:false,width:1920,height:1080,fps:60,bitrate_mbps:16,replay_ms:30000,encoder_id:"auto".into()}} }
+pub struct Profile { pub native_size:bool,pub width:u32,pub height:u32,pub fps:u32,pub bitrate_mbps:u32,pub replay_ms:u32,pub encoder_id:String,
+ /// Keeps the replay in a private temporary file instead of memory.
+ pub on_drive:bool,
+ /// A recording begins with what the replay holds.
+ pub with_replay:bool }
+impl Default for Profile { fn default()->Self {Self{native_size:false,width:1920,height:1080,fps:60,bitrate_mbps:16,replay_ms:30000,encoder_id:"auto".into(),on_drive:false,with_replay:false}} }
 
+/// Which part of the replay a clip gets. The default is everything that is kept.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Part { /// Only the last moments; 0 is all.
+ pub last_ms:u32,/// Keeps going this long after the press.
+ pub after_ms:u32,/// Nothing that an earlier clip already has.
+ pub fresh:bool }
 #[derive(Clone,Debug)]
 pub enum EngineCommand {
  EncoderOptions,Status,/// Meters for the chosen sound devices while nothing records.
  Watch(bool),Scene(Scene),Audio(Vec<AudioRoute>),
  Preview {enabled:bool,max_w:u32,max_h:u32,fps:u32},
- Arm(Profile),RecordStart(Profile),RecordStop,Save,Stop,
+ Arm(Profile),RecordStart(Profile),RecordStop,Save(Part),Stop,
  /// Ends replay only; a running recording continues.
  Disarm,
  /// Writes a PNG with this plain file name into the clip folder: the whole picture, or one source.
@@ -235,10 +246,10 @@ impl CaptureGate {
   let blank=self.active.is_empty()&&self.outgoing.is_empty()&&self.scene_id.as_deref().is_some_and(|s|s!="native-idle");
   if !(blank||self.scene_current())||!self.audio_current(){return Err("explicit current source/audio selection required".into())}
   if !(64..=3840).contains(&p.width)||!(64..=3840).contains(&p.height)||p.width%2!=0||p.height%2!=0
-    ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!matches!(p.replay_ms,15000|30000|60000){return Err("This size, frame rate, bitrate or replay length cannot be recorded. Choose another in Settings, Recording.".into())}
+    ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!(5000..=1_860_000).contains(&p.replay_ms){return Err("This size, frame rate, bitrate or replay length cannot be recorded. Choose another in Settings, Recording.".into())}
   if !self.encoders.contains(&p.encoder_id){return Err("No video encoder is ready on this PC. Check Settings, Recording.".into())}
   Ok(json!({"cmd":cmd,"nativeSize":p.native_size,"width":p.width,"height":p.height,"fps":p.fps,
-   "bitrateMbps":p.bitrate_mbps,"replayMs":p.replay_ms,"encoderId":p.encoder_id,
+   "bitrateMbps":p.bitrate_mbps,"replayMs":p.replay_ms,"encoderId":p.encoder_id,"onDrive":p.on_drive,"withReplay":p.with_replay,
    "outDir":unchanged(&self.output_dir,true)?}))
  }
  fn scene(&self,scene:&Scene)->R<Prepared>{
@@ -310,7 +321,7 @@ impl CaptureGate {
    if !r.enabled{continue}
    let lease=self.audio.get(&r.id).ok_or("audio route requires explicit fresh selection")?;
    if !endpoints.insert(lease.value.endpoint.clone()){return Err("duplicate audio endpoint".into())}
-   channels.push(json!({"id":r.id,"endpoint":lease.value.endpoint,"label":r.label,"flow":lease.value.flow.as_str(),"gainDb":r.gain_db,"muted":r.muted,"enabled":true}));
+   channels.push(json!({"id":r.id,"endpoint":lease.value.endpoint,"label":r.label,"flow":lease.value.flow.as_str(),"gainDb":r.gain_db,"muted":r.muted,"enabled":true,"filter":r.filter.min(2)}));
    active.push((r.id.clone(),lease.rev,r.label.clone()));
   }
   Ok(Prepared{value:json!({"cmd":"audio","channels":channels}),effect:Effect::Audio(active)})
@@ -330,9 +341,12 @@ impl CaptureGate {
    EngineCommand::Arm(p)=>self.profile(p,"arm")?,
    EngineCommand::RecordStart(p)=>self.profile(p,"record_start")?,
    EngineCommand::RecordStop=>json!({"cmd":"record_stop"}),
-   EngineCommand::Save if (!self.active.is_empty()||!self.outgoing.is_empty())&&!self.scene_current()=>return Err("video source changed; stop before saving".into()),
-   EngineCommand::Save if !self.audio_current()=>return Err("audio source changed; stop before saving".into()),
-   EngineCommand::Save=>json!({"cmd":"save","outDir":unchanged(&self.output_dir,true)?}),
+   EngineCommand::Save(_) if (!self.active.is_empty()||!self.outgoing.is_empty())&&!self.scene_current()=>return Err("video source changed; stop before saving".into()),
+   EngineCommand::Save(_) if !self.audio_current()=>return Err("audio source changed; stop before saving".into()),
+   EngineCommand::Save(p)=>{
+    if p.last_ms>1_860_000||p.after_ms>60_000{return Err("This clip length cannot be saved".into())}
+    json!({"cmd":"save","outDir":unchanged(&self.output_dir,true)?,"lastMs":p.last_ms,"afterMs":p.after_ms,"fresh":p.fresh})
+   }
    EngineCommand::Stop=>json!({"cmd":"stop"}),
    EngineCommand::Disarm=>json!({"cmd":"disarm"}),
    EngineCommand::Screenshot{name,layer}=>{
@@ -384,7 +398,7 @@ mod tests{
   let p=gate.prepare(&EngineCommand::Scene(scene)).unwrap();assert!(p.value["plan"]["layers"][0].get("hwnd").is_none());
  }
  #[test] fn mock_audio_and_encoder_selection(){
-  let mut gate=temp_gate();let r=AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true};
+  let mut gate=temp_gate();let r=AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true,filter:0};
   assert!(gate.prepare(&EngineCommand::Audio(vec![r.clone()])).is_err());
   gate.authorize_audio("a","synthetic-endpoint",Flow::Render).unwrap();
   let p=gate.prepare(&EngineCommand::Audio(vec![r])).unwrap();assert_eq!(p.value["channels"][0]["endpoint"],"synthetic-endpoint");gate.commit(p.effect);
@@ -407,14 +421,14 @@ mod tests{
  }
  #[test] fn busy_audio_topology_distinguishes_label_and_gain(){
   let mut gate=temp_gate();gate.authorize_audio("a","endpoint",Flow::Render).unwrap();
-  let route=AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true};
+  let route=AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true,filter:0};
   let p=gate.prepare(&EngineCommand::Audio(vec![route.clone()])).unwrap();gate.commit(p.effect);
   let altered=gate.prepare(&EngineCommand::Audio(vec![AudioRoute{gain_db:-6.,muted:true,..route.clone()}])).unwrap();
   assert!(gate.preserves_audio_topology(&altered.effect));
   let renamed=gate.prepare(&EngineCommand::Audio(vec![AudioRoute{label:"Changed".into(),..route}])).unwrap();
   assert!(!gate.preserves_audio_topology(&renamed.effect));
   gate.authorize_audio("b","second",Flow::Capture).unwrap();
-  let (a,b)=(AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true},AudioRoute{id:"b".into(),label:"Mic".into(),gain_db:0.,muted:false,enabled:true});
+  let (a,b)=(AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true,filter:0},AudioRoute{id:"b".into(),label:"Mic".into(),gain_db:0.,muted:false,enabled:true,filter:0});
   let more=gate.prepare(&EngineCommand::Audio(vec![a.clone(),b.clone()])).unwrap();
   assert!(gate.preserves_audio_topology(&more.effect));
   for wrong in [vec![b.clone(),a],vec![b],vec![]]{
@@ -446,7 +460,7 @@ mod tests{
   let mut l=Layer::new("asset",LayerKind::Image);l.visible=true;
   assert!(gate.prepare(&EngineCommand::Scene(Scene{id:"x".into(),preview_generation:1,transition:Transition::Cut,layers:vec![l]})).is_err());
   assert!(gate.authorize_asset("asset",LayerKind::Image,Path::new(r"Z:\no-such-file")).is_err());
-  let r=AudioRoute{id:"a".into(),label:"A".into(),gain_db:0.,muted:false,enabled:true};
+  let r=AudioRoute{id:"a".into(),label:"A".into(),gain_db:0.,muted:false,enabled:true,filter:0};
   let r2=AudioRoute{id:"b".into(),..r.clone()};
   gate.authorize_audio("a","same",Flow::Capture).unwrap();gate.authorize_audio("b","same",Flow::Capture).unwrap();
   assert!(gate.prepare(&EngineCommand::Audio(vec![r,r2])).is_err());

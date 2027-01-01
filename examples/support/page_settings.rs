@@ -50,10 +50,31 @@ fn replay_mb(mbps: u32, seconds: u32, tracks: usize) -> u32 {
     ((f64::from(mbps) + sound) * f64::from(seconds + 1) / 8.0).round() as u32
 }
 
+/// Room on the drive that holds temporary files.
+fn free_gb() -> f64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, all: *mut u64, total: *mut u64) -> i32;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let dir: Vec<u16> = std::env::temp_dir().as_os_str().encode_wide().chain([0]).collect();
+    let mut n = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: the path ends with a zero and the number is ours.
+    unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut n, none, none) };
+    n as f64 / 1e9
+}
+
 const REPLAY: &str = "Replay";
 const EDITOR: &str = "Editor";
-const SHORTCUTS: [(&str, &str, &str); 27] = [
+const SHORTCUTS: [(&str, &str, &str); 33] = [
     (REPLAY, "action:save", "Save clip"),
+    (REPLAY, "save:15", "Save only the last 15 seconds"),
+    (REPLAY, "save:30", "Save only the last 30 seconds"),
+    (REPLAY, "save:60", "Save only the last minute"),
+    (REPLAY, "save:120", "Save only the last 2 minutes"),
+    (REPLAY, "save:300", "Save only the last 5 minutes"),
+    (REPLAY, "action:undo_clip", "Delete the clip I just saved"),
     (REPLAY, "action:arm", "Start replay"),
     (REPLAY, "action:stop", "Stop capture"),
     (REPLAY, "action:record", "Start or stop recording"),
@@ -444,18 +465,90 @@ impl App {
             (self.video_options.replay_ms / 1000) as u32,
             tracks,
         );
-        let about = format!("Uses about {mb} MB of memory at this quality");
+        let size = if mb < 1000 { format!("{mb} MB") } else { format!("{:.1} GB", f64::from(mb) / 1000.0) };
+        let about = match self.on_drive() {
+            true => format!("Uses about {size} on your drive, which has {:.0} GB free", free_gb()),
+            false => format!("Uses about {size} of memory at this quality"),
+        };
         ui.add_enabled_ui(!on && !self.studio.replaying(), |ui| {
             option(ui, "Length", &about, |ui| {
-                changed |= choice(
-                    ui,
-                    "length",
-                    &mut self.video_options.replay_ms,
-                    &[(15_000, "15 s"), (30_000, "30 s"), (60_000, "60 s")],
-                    220.0,
-                );
+                let secs = self.video_options.replay_ms / 1000;
+                let b = button(ui, &length_name(secs), Look { after: "down", ..Default::default() });
+                drop_menu(&b, |ui| {
+                    for n in LENGTHS {
+                        if tick(ui, &length_name(n), secs == n) {
+                            self.video_options.replay_ms = n * 1000;
+                            changed = true;
+                        }
+                    }
+                });
+            });
+            let hour = f64::from(self.extras.bitrate_mbps) * 0.45;
+            let about = match self.video_options.replay_ms > 60_000 {
+                true => "Always on above 60 seconds".to_owned(),
+                false => format!("Uses very little memory. Writes about {hour:.0} GB an hour while replay is on"),
+            };
+            let long = self.video_options.replay_ms > 60_000;
+            option(ui, "Keep the replay on my drive", &about, |ui| {
+                let mut on = self.on_drive();
+                ui.add_enabled_ui(!long, |ui| {
+                    if switch(ui, &mut on, "Keep the replay on my drive").changed() {
+                        self.extras.drive = on;
+                        changed = true;
+                    }
+                });
             });
         });
+        option(ui, "Keep going after I press save", "The clip also gets what happens next", |ui| {
+            let all = [(0, "Off"), (3, "3 s"), (5, "5 s"), (10, "10 s"), (20, "20 s")];
+            changed |= choice(ui, "after", &mut self.extras.after_s, &all, 300.0);
+        });
+        self.flag_row(ui, "Don't repeat moments", "Two clips soon after each other share nothing: the second starts where the first ended", "fresh");
+        self.flag_row(ui, "Start recordings with the replay", "A recording also gets the moments before you pressed record, if replay is on", "lead");
+        option(ui, "Save with my controller", "Xbox and PlayStation controllers. The game still gets the press", |ui| {
+            use replay_clip_core::pad::COMBOS;
+            let now = COMBOS.iter().find(|c| c.0 == self.extras.pad).map_or("Off", |c| c.1);
+            let b = button(ui, now, Look { after: "down", ..Default::default() });
+            drop_menu(&b, |ui| {
+                for (id, name) in std::iter::once(("", "Off")).chain(COMBOS) {
+                    if tick(ui, name, self.extras.pad == id) {
+                        self.extras.pad = id.into();
+                        changed = true;
+                    }
+                }
+            });
+        });
+        heading(ui, "Games");
+        if self.flag_row(ui, "Turn on with any game", "Starts replay when a game from Steam, Epic, Riot, Xbox and others opens, and ends it when the game closes", "any_game") {
+            self.games.act_again();
+        }
+        if self.extras.any_game {
+            option(ui, "Games to leave out", "", |ui| {
+                let text = match self.extras.skip.len() {
+                    0 => "None".to_owned(),
+                    n => n.to_string(),
+                };
+                let b = button(ui, &text, Look { after: "down", ..Default::default() });
+                drop_menu(&b, |ui| {
+                    let known = replay_clip_core::game_finder::PRESETS.iter().map(|n| n.to_string());
+                    let own = self.extras.games.iter().filter_map(|g| Some(g.file_stem()?.to_str()?.to_owned()));
+                    let mut all: Vec<String> = known.chain(own).chain(self.library_lens.games.values().cloned())
+                        .chain(self.extras.skip.clone()).chain(self.own_game()).collect();
+                    all.sort_by_key(|n| n.to_lowercase());
+                    all.dedup();
+                    for n in all {
+                        let on = self.extras.skip.contains(&n);
+                        if tick(ui, &n.chars().take(40).collect::<String>(), on) {
+                            match on {
+                                true => self.extras.skip.retain(|s| *s != n),
+                                false => self.extras.skip.push(n),
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        }
         let about = match self.preset_name() {
             Some(g) => format!("Starts replay when {g} opens and ends it when the game closes"),
             None => "Pick a game at the top left first".into(),
@@ -482,7 +575,7 @@ impl App {
             self.apply_startup();
             self.save_all_preferences();
         }
-        if self.extras.game_auto {
+        if self.extras.game_auto || self.extras.any_game {
             self.flag_row(
                 ui,
                 "Use my last sound setup then",
@@ -492,6 +585,14 @@ impl App {
         }
         heading(ui, "Quality");
         ui.add_enabled_ui(!busy, |ui| {
+            if let Some(g) = self.own_game() {
+                let mut own = self.extras.own_now == g;
+                option(ui, &format!("Only for {g}"), "This game keeps its own quality and replay length", |ui| {
+                    if switch(ui, &mut own, "Own settings for this game").changed() {
+                        self.set_own(&g, own);
+                    }
+                });
+            }
             let about = match self.extras.resolution {
                 OutputResolution::Native => "Same size as your screen",
                 OutputResolution::P1440 | OutputResolution::P2160 => {
@@ -516,7 +617,7 @@ impl App {
             option(
                 ui,
                 "Bitrate",
-                "Higher looks cleaner and uses more memory",
+                "Higher looks cleaner and makes bigger clips",
                 |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(74.0, 24.0), Sense::hover());
                     let text = format!("{} Mbps", self.extras.bitrate_mbps);

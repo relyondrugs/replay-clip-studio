@@ -128,7 +128,7 @@ mod tests {
         let mut g=g();let (a,watch)=window(&mut g,"w",1);commit(&mut g,scene("A",1,vec![a],Transition::Cut));
         commit(&mut g,scene("B",2,vec![text()],fade()));
         let _=window(&mut g,"w",2);
-        assert!(g.prepare(&EngineCommand::Save).is_err());assert!(!g.scene_current());
+        assert!(g.prepare(&EngineCommand::Save(Default::default())).is_err());assert!(!g.scene_current());
         assert_eq!(g.on_source_loss(&watch,|_|Ok(())).unwrap(),SourceLoss::OwnerClosed);
     }
     #[test] fn exact_transition_and_generation_on_scene_switch(){

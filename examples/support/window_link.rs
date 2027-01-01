@@ -364,7 +364,7 @@ impl App {
         json!({"studio": self.studio.carry(), "audio": audio, "marks": self.marks,
             "binding": self.binding.text(), "fps": self.video_options.fps,
             "ms": self.video_options.replay_ms, "extras": self.extras.to_text().ok(),
-            "folder": self.folder.to_str(), "note": self.note, "view": view, "games": self.games.carry(),
+            "folder": self.folder.to_str(), "last": self.last_clip.as_ref().and_then(|p| p.to_str()), "note": self.note, "view": view, "games": self.games.carry(),
             "place": self.desktop.place.map(|r| [r.min.x, r.min.y, r.width(), r.height()])})
     }
     fn adopt(&mut self, v: &Value) {
@@ -394,6 +394,7 @@ impl App {
             self.folder = f.into();
         }
         self.games.adopt(&v["games"]);
+        self.last_clip = v["last"].as_str().map(PathBuf::from);
         self.note = v["note"].as_str().map(str::to_owned);
         self.view = match v["view"].as_str() {
             Some("capture") => View::Capture,

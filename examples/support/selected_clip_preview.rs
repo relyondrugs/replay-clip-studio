@@ -2,7 +2,10 @@
 //! No playback, mixer output, capture, or per-frame filesystem checks.
 use super::ThumbKey;
 use eframe::egui;
-use replay_clip_core::clip_thumbnail::{SeekPreview, Thumbnail};
+use replay_clip_core::{
+    clip_style::{Look, Tone},
+    clip_thumbnail::{SeekPreview, Thumbnail},
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -99,8 +102,29 @@ pub(super) struct Cursor {
     shown: Option<(u64, egui::TextureHandle)>,
     asked: Option<(u64, [usize; 2])>,
     pub error: Option<String>,
+    /// The still before its look, so a look can change without reading it again.
+    still: Option<Thumbnail>,
+    look: (Look, f32),
 }
 impl Cursor {
+    /// Colours the still picture. Playback already comes with its look.
+    pub fn tint(&mut self, look: Look, strength: f32) {
+        if self.look != (look, strength) {
+            self.look = (look, strength);
+            self.paint();
+        }
+    }
+    fn paint(&mut self) {
+        let Some(s) = &self.still else { return };
+        let mut px = s.rgba.clone();
+        if let Some(t) = Tone::new(self.look.0, self.look.1) {
+            t.paint(&mut px);
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([s.width, s.height], &px);
+        if let Some((_, t)) = &mut self.shown {
+            t.set(img, egui::TextureOptions::LINEAR);
+        }
+    }
     pub fn at(&self) -> u64 {
         self.at
     }
@@ -121,6 +145,7 @@ impl Cursor {
         let img = egui::ColorImage::new(size, px);
         self.error = None;
         self.asked = None;
+        self.still = None;
         match &mut self.shown {
             Some((t, tex)) if tex.size() == size => {
                 *t = at;
@@ -159,7 +184,13 @@ impl Cursor {
     pub fn accept(&mut self, ctx: &egui::Context, at: u64, result: io::Result<Thumbnail>) {
         match result {
             Ok(t) => {
-                self.shown = Some((at, texture(ctx, t)));
+                let one = egui::ColorImage::from_rgba_unmultiplied([t.width, t.height], &t.rgba);
+                let tex = ctx.load_texture("clip-still", one, egui::TextureOptions::LINEAR);
+                self.shown = Some((at, tex));
+                self.still = Some(t);
+                if self.look.0 != Look::None {
+                    self.paint();
+                }
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Could not read that frame: {e}")),

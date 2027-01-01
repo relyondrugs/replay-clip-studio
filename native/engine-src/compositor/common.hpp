@@ -19,9 +19,13 @@
 #include <codecapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
+#include <wrl/ftm.h>
 
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -435,6 +439,7 @@ struct AudioChannelPlan {
     std::string endpoint_id;
     std::string flow; // render | capture
     float gain_db = 0.0f;
+    int filter = 0; // noise filter: 0 off, 1 light, 2 strong
     bool muted = false;
     bool enabled = true;
 };
@@ -466,6 +471,7 @@ struct EncodeProfile {
     uint32_t fps = 60;
     uint32_t bitrate_mbps = 16;
     uint32_t replay_ms = 30000;
+    bool on_drive = false; // the replay waits in a temporary file instead of memory
     bool native_size = false;
 };
 
@@ -555,6 +561,7 @@ inline std::vector<AudioChannelPlan> parse_audio_plan(const Json& j) {
             if (c.flow != "capture") c.flow = "render";
             c.gain_db = static_cast<float>(std::clamp(item.num("gainDb", 0.0), -60.0, 12.0));
             c.muted = item.flag("muted", false);
+            c.filter = int(std::clamp<int64_t>(item.i64("filter", 0), 0, 2));
             c.enabled = item.flag("enabled", true);
             if (c.endpoint_id.empty() || !seen.insert(c.endpoint_id).second) continue;
             out.push_back(std::move(c));

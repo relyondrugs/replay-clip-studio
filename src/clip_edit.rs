@@ -60,7 +60,7 @@ pub use clip_rewrite::{Rewrite, rewrite_clip};
 mod clip_tracks;
 #[cfg(windows)]
 pub use clip_tracks::{
-    Cut, FILM, Lane, MAX_PARTS, export_cut, film, play_args, save_frame, waveform,
+    Cut, FILM, Lane, MAX_JOIN, MAX_PARTS, export_cut, film, join, small_copy, play_args, save_frame, waveform,
 };
 
 /// Filter text for listening to a clip in the Editor; ends in `[aout]`.
@@ -154,6 +154,9 @@ struct Stream {
     ticks: Option<u64>,
     frame_count: Option<u64>,
     timescale: Option<u32>,
+    size: [u32; 2],
+    /// Stored on its side, as phones do.
+    turned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +177,8 @@ struct Details {
     video_span_ms: Option<(f64, f64)>,
     premixed: HashSet<u32>,
     copy_timeline: Option<CopyTimeline>,
+    /// As it is shown.
+    size: [u32; 2],
 }
 
 fn premix_label(label: &str) -> bool {
@@ -184,17 +189,13 @@ fn premix_label(label: &str) -> bool {
 }
 
 fn describe(path: &Path) -> io::Result<Details> {
-    if !path.is_file()
-        || !path
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("mp4") || s.eq_ignore_ascii_case("mkv"))
+    if !path.is_file() || crate::gallery::container(path).is_none()
     {
-        return Err(invalid("select an existing local MP4 or MKV clip"));
+        return Err(invalid("select an existing local video"));
     }
     let bytes = run(crate::tools::command("ffprobe").args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist","mov,matroska","-show_entries",
-        "format=duration:format_tags=major_brand:stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,color_transfer,avg_frame_rate,r_frame_rate,start_pts,duration_ts,nb_frames,time_base:stream_disposition=attached_pic:stream_tags=title,handler_name",
+        "format=duration:format_tags=major_brand:stream=index,codec_type,codec_name,codec_tag_string,width,height,pix_fmt,color_transfer,avg_frame_rate,r_frame_rate,start_pts,duration_ts,nb_frames,time_base:stream_disposition=attached_pic:stream_tags=title,handler_name:stream_side_data=rotation",
         "-of","flat","-i"]).arg(path), Duration::from_secs(20))?;
     let mut streams = BTreeMap::<u32, Stream>::new();
     let mut duration = None;
@@ -241,6 +242,11 @@ fn describe(path: &Path) -> io::Result<Details> {
             "duration_ts" => s.ticks = value.parse().ok(),
             "nb_frames" => s.frame_count = value.parse().ok(),
             "time_base" => s.timescale = value.strip_prefix("1/").and_then(|v| v.parse().ok()),
+            "width" => s.size[0] = value.parse().unwrap_or(0),
+            "height" => s.size[1] = value.parse().unwrap_or(0),
+            k if k.starts_with("side_data_list") && k.ends_with(".rotation") => {
+                s.turned = value.parse::<i32>().is_ok_and(|r| r.abs() % 180 == 90);
+            }
             "pix_fmt" => s.pix = value.into(),
             "color_transfer" => s.transfer = value.into(),
             "disposition.attached_pic" => s.cover = value == "1",
@@ -308,6 +314,10 @@ fn describe(path: &Path) -> io::Result<Details> {
                 s.nominal_fps,
                 span,
                 timeline,
+                match s.size {
+                    [w, h] if s.turned => [h, w],
+                    size => size,
+                },
             ));
         }
         if s.kind == "audio" {
@@ -324,7 +334,7 @@ fn describe(path: &Path) -> io::Result<Details> {
             audio.push(AudioTrack { index: i, label });
         }
     }
-    let (video_index, pix, transfer, fps, nominal_fps, video_span_ms, copy_timeline) =
+    let (video_index, pix, transfer, fps, nominal_fps, video_span_ms, copy_timeline, size) =
         video.ok_or_else(|| invalid("clip has no video"))?;
     Ok(Details {
         info: ClipInfo {
@@ -339,6 +349,7 @@ fn describe(path: &Path) -> io::Result<Details> {
         video_span_ms,
         premixed,
         copy_timeline,
+        size,
     })
 }
 

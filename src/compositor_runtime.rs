@@ -12,14 +12,14 @@ use crate::{
     clip_provenance::{self, Stem, StemRole},
     display_targets::DisplayTarget,
     live_window::{EncodeTarget, OutputResolution, VideoOptions},
-    replay_dispatch::{CaptureSave, ReplayDispatch, SaveReport},
+    replay_dispatch::{CaptureSave, Part, ReplayDispatch, SaveReport},
     window_identity::PinnedWindowIdentity,
 };
 use replay_browser_overlay::{Host, Page};
 use replay_release_engine::{
     EngineCommand, NativeEngine, NativeEvent,
     gate::{
-        AudioRoute, CameraDeviceLease, DisplayLease, Flow, LayerKind, Scene, WindowLease, endpoints,
+        self, AudioRoute, CameraDeviceLease, DisplayLease, Flow, LayerKind, Scene, WindowLease, endpoints,
     },
     native_ui::{ConfirmedSource, NativePreview, NativeUiRuntime},
 };
@@ -56,7 +56,8 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The preview sends pictures all the time, also of a still screen.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Half an hour of replay takes a while on a slow drive.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(180);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const STATUS_GAP: Duration = Duration::from_secs(1);
 /// About 60 meter updates a second, only while someone is looking.
@@ -110,6 +111,8 @@ pub struct AudioInput {
     pub selection: AudioSelection,
     pub gain_db: f32,
     pub muted: bool,
+    /// Noise filter: 0 off, 1 light, 2 strong.
+    pub filter: u8,
 }
 /// Something to tell the person once.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +137,7 @@ enum Command {
     Arm(Profile),
     Record(Profile),
     RecordStop,
-    Save(SaveReply),
+    Save(SaveReply, Part),
     /// A full-size picture of everything, or of one layer.
     Screenshot { name: String, layer: Option<String> },
     /// Ends replay only.
@@ -299,6 +302,7 @@ pub fn profile(
         bitrate_mbps: encode.bitrate_mbps,
         replay_ms: video.replay_ms as u32,
         encoder_id: if encoder.is_empty() { "auto" } else { encoder }.into(),
+        ..Default::default()
     })
 }
 
@@ -430,12 +434,12 @@ impl Session {
         let shared = self.shared.clone();
         let store = self.store.clone();
         let tx = self.tx.clone();
-        dispatch.begin_guarded_factory(
+        dispatch.begin_parts(
             Some(Arc::new(move || gate.state.lock().unwrap().status.can_save)),
-            move || {
+            move |part| {
                 // Sent now, so the clip ends at the key press, not when a worker is free.
                 let (reply, done) = mpsc::channel();
-                tx.send(Command::Save(reply))
+                tx.send(Command::Save(reply, part))
                     .map_err(|_| "Recorder has stopped".to_owned())?;
                 let (shared, store) = (shared.clone(), store.clone());
                 Ok(Box::new(move || finish_save(&done, &shared, &store)))
@@ -937,7 +941,7 @@ impl Worker<'_> {
     fn command(&mut self, command: Command) -> Result<(), String> {
         self.starts += u64::from(matches!(command, Command::Arm(_) | Command::Record(_)));
         if self.quitting.is_some() {
-            if let Command::Save(reply) = command {
+            if let Command::Save(reply, _) = command {
                 let _ = reply.send(Err("Recorder is stopping".into()));
             }
             return Ok(());
@@ -1004,10 +1008,13 @@ impl Worker<'_> {
                 self.engine
                     .command(self.ui.gate_mut(), EngineCommand::Screenshot { name, layer })?;
             }
-            Command::Save(reply) => {
+            Command::Save(reply, part) => {
                 if self.saving.is_some() {
                     let _ = reply.send(Err("A clip is already being saved".into()));
-                } else if let Err(e) = self.ui.save(&mut self.engine) {
+                } else if let Err(e) = self.ui.save(
+                    &mut self.engine,
+                    gate::Part { last_ms: part.last_ms, after_ms: part.after_ms, fresh: part.fresh },
+                ) {
                     let _ = reply.send(Err(e));
                 } else {
                     self.saving = Some(reply);
@@ -1310,6 +1317,7 @@ impl Worker<'_> {
                 gain_db: a.gain_db,
                 muted: a.muted,
                 enabled: true,
+                filter: a.filter,
             })
             .collect();
         self.ui.audio(&mut self.engine, routes)?;

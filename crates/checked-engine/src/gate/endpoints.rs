@@ -129,6 +129,18 @@ impl EndpointPicker {
         Ok(())
     }
 }
+/// The sound of one program the person picked: "app:name.exe", or "app:@game" for the game
+/// in the picture. It is not a device, so it may also be closed right now.
+pub fn is_program(id: &str) -> bool {
+    id.strip_prefix("app:").is_some_and(|n| {
+        n == "@game"
+            || valid_str(n, 260)
+                && n.len() > 4
+                && n.to_ascii_lowercase().ends_with(".exe")
+                && !n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                && !n.chars().any(char::is_control)
+    })
+}
 /// A trusted in-process UI already holds the exact endpoint the person picked.
 /// It must still exist with the same direction; no default or lookalike is used.
 pub fn approve_exact(
@@ -146,6 +158,12 @@ pub fn approve_exact(
         return Err("invalid mixer slot".into());
     }
     gate.revoke_audio(route);
+    if is_program(endpoint) && flow == Flow::Render {
+        if gate.audio.len() >= 8 {
+            return Err("audio route limit reached".into());
+        }
+        return gate.authorize_audio(route, endpoint, flow);
+    }
     let row = Row {
         id: endpoint.into(),
         flow,
@@ -175,7 +193,7 @@ impl CaptureGate {
         let inventory = metadata.and_then(|v| rows(&v));
         // An unavailable or malformed list never preserves old authority.
         self.audio.retain(|_, r| {
-            inventory.as_ref().is_ok_and(|rows| {
+            is_program(&r.value.endpoint) || inventory.as_ref().is_ok_and(|rows| {
                 rows.iter()
                     .any(|e| e.id == r.value.endpoint && e.flow == r.value.flow)
             })
@@ -221,6 +239,7 @@ mod tests {
             gain_db: 0.,
             muted: false,
             enabled: true,
+            filter: 0,
         }])
     }
     fn armed_plan() -> CaptureGate {
@@ -279,7 +298,7 @@ mod tests {
         assert!(g.remove_endpoint(Some("out-A")));
         assert!(!g.audio_current());
         assert!(g.prepare(&route()).is_err());
-        assert!(g.prepare(&EngineCommand::Save).is_err());
+        assert!(g.prepare(&EngineCommand::Save(Default::default())).is_err());
         assert!(g.recheck_audio(Ok(fixture())).is_err());
         assert!(g.prepare(&route()).is_err());
     }

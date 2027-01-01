@@ -1056,6 +1056,11 @@ impl App {
                 self.add_game(&w);
             }
         });
+        if tick(ui, "Turn replay on with any game", self.extras.any_game) {
+            self.extras.any_game = !self.extras.any_game;
+            self.games.act_again();
+            self.save_all_preferences();
+        }
         if !own.is_empty() {
             submenu(ui, "Remove a game", ico("cls"), |ui| {
                 for (i, (id, name)) in own.iter().enumerate() {
@@ -2278,6 +2283,34 @@ impl App {
             }
             menu_line(ui);
         }
+        let about = |icon| Item { icon, ..Default::default() };
+        if !used.iter().any(|u| u == "app:@game") && item(ui, "Only the game", about("pad")) {
+            self.add_program("@game", "The game");
+        }
+        submenu(ui, "Only one program", about("win"), |ui| {
+            let mut all: Vec<(String, String)> = vec![];
+            for w in self.stage.lists.windows(self.qa_title.as_deref()) {
+                let p = window_targets::program_of(w.pid);
+                let Some(f) = p.as_ref().and_then(|p| p.file_name()?.to_str()) else { continue };
+                if !all.iter().any(|a| a.0.eq_ignore_ascii_case(f)) {
+                    all.push((f.to_owned(), f.rsplit_once('.').map_or(f, |f| f.0).to_owned()));
+                }
+            }
+            // These often have no window while they play.
+            for (f, n) in [("Discord.exe", "Discord"), ("Spotify.exe", "Spotify")] {
+                if !all.iter().any(|a| a.0.eq_ignore_ascii_case(f)) {
+                    all.push((f.to_owned(), n.to_owned()));
+                }
+            }
+            all.sort_by_key(|a| a.1.to_lowercase());
+            for (f, n) in &all {
+                let on = used.iter().any(|u| u.strip_prefix("app:").is_some_and(|u| u.eq_ignore_ascii_case(f)));
+                if item(ui, &n.chars().take(30).collect::<String>(), Item { on, off: on, ..Default::default() }) {
+                    self.add_program(f, n);
+                }
+            }
+        });
+        menu_line(ui);
         for (title, base, ico, flow) in [
             ("Game sound", "Game", "pad", AudioFlow::Render),
             ("Voice chat", "Chat", "chat", AudioFlow::Render),
@@ -2343,6 +2376,26 @@ impl App {
             );
         }
     }
+    /// The sound of one program by itself, whichever device it plays on.
+    fn add_program(&mut self, file: &str, name: &str) {
+        let twice = self.audio_plan.sources().iter().find(|s| {
+            s.selection.device.flow == AudioFlow::Render && !s.selection.device.id.starts_with("app:")
+        });
+        let twice = twice.map(|s| s.selection.label.clone());
+        let label = if file == "@game" { "Game" } else { name };
+        let d = AudioDevice { id: format!("app:{file}"), name: name.into(), flow: AudioFlow::Render };
+        let mut free = label.to_owned();
+        let mut n = 2;
+        while self.audio_plan.sources().iter().any(|s| s.selection.label == free) {
+            free = format!("{label} {n}");
+            n += 1;
+        }
+        self.note = Some(match (self.audio_plan.add(&d, free.clone()), twice) {
+            (Err(e), _) => e,
+            (_, Some(t)) => format!("{free} added. {t} has that sound too, so remove {t} or it is heard twice"),
+            _ => format!("{free} gets its own track in every clip"),
+        });
+    }
     pub(crate) fn channel_menu(&mut self, ui: &mut Ui, s: &audio_plan::PlannedSource) {
         let d = &s.selection.device;
         menu_title(ui, &s.selection.label);
@@ -2355,6 +2408,21 @@ impl App {
         }
         if pick(ui, "Clear peak line") {
             self.stage.meters.remove(&d.id);
+        }
+        if d.flow == AudioFlow::Capture {
+            submenu(ui, "Noise filter", Item::default(), |ui| {
+                let now = self.studio.filters.get(&d.id).copied().unwrap_or(0);
+                for (n, name) in [(0, "Off"), (1, "Light, for a fan or hum"), (2, "Strong, also for a keyboard")] {
+                    if tick(ui, name, now == n) {
+                        match n {
+                            0 => self.studio.filters.remove(&d.id),
+                            n => self.studio.filters.insert(d.id.clone(), n),
+                        };
+                        self.studio.touch();
+                        wake();
+                    }
+                }
+            });
         }
         menu_line(ui);
         let off = self.active();
@@ -2682,13 +2750,16 @@ impl App {
         let mut secs = self.video_options.replay_ms / 1000;
         let busy = self.studio.replaying();
         let c = ui.add_enabled_ui(!busy, |ui| {
-            choice(
-                ui,
-                "length",
-                &mut secs,
-                &[(15, "15 s"), (30, "30 s"), (60, "60 s")],
-                w,
-            )
+            let b = button(ui, &format!("Last {}", length_name(secs)), Look { after: "down", width: w, ..Default::default() });
+            let mut changed = false;
+            drop_menu(&b, |ui| {
+                for n in LENGTHS {
+                    if tick(ui, &length_name(n), secs == n) {
+                        (secs, changed) = (n, true);
+                    }
+                }
+            });
+            changed
         });
         if c.inner {
             self.video_options.replay_ms = secs * 1000;
@@ -2726,9 +2797,9 @@ impl App {
         } else if !on {
             "Off. Nothing is kept.".to_owned()
         } else if held + 900 < self.video_options.replay_ms {
-            format!("Filling, {} of {secs} s", held / 1000)
+            format!("Filling, {} of {}", clock(held), clock(secs * 1000))
         } else {
-            format!("Last {secs} s ready to save")
+            format!("Last {} ready to save", length_name(secs))
         };
         let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
         line(
@@ -2741,7 +2812,10 @@ impl App {
             w - 60.0,
         );
         if on {
-            let mb = format!("{:.0} MB", stats.ring_bytes as f64 / 1e6);
+            let mb = match stats.ring_bytes as f64 / 1e6 {
+                n if n >= 1000.0 => format!("{:.1} GB", n / 1000.0),
+                n => format!("{n:.0} MB"),
+            };
             ui.painter()
                 .text(r.right_center(), Align2::RIGHT_CENTER, mb, num(13.0), DIM);
         }

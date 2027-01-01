@@ -43,6 +43,10 @@ fn with_game(name: &str, game: Option<&str>) -> Option<String> {
     Some(format!("{}, {when}", game?))
 }
 fn friendly(name: &str) -> Option<String> {
+    // Clips made from it keep what was done: "Replay Dec 25, 05:27 (edit)".
+    if let Some((base, kind)) = name.split_once(" (") {
+        return Some(format!("{} ({kind}", friendly(base)?));
+    }
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -94,8 +98,8 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 impl App {
     pub(crate) fn clip_game(&self, c: &Clip) -> Option<&str> {
-        let file = c.path.file_name()?.to_str()?;
-        self.library_lens.games.get(file).map(String::as_str)
+        let file = gallery::key_in(&self.folder, &c.path)?;
+        self.library_lens.games.get(&file).map(String::as_str)
     }
     pub(crate) fn clip_title(&self, c: &Clip) -> String {
         with_game(&file_name(c), self.clip_game(c)).unwrap_or_else(|| clip_name(c))
@@ -198,6 +202,11 @@ impl App {
             _ => format!("Not renamed: {e}"),
         });
         if moved.is_ok() {
+            if self.is_added(path)
+                && let Some(Err(e)) = self.added.as_mut().map(|a| a.rename(path, &to))
+            {
+                self.note = Some(format!("The renamed video was not kept in the Library: {e}"));
+            }
             if game.is_some()
                 && let Err(e) = games::set_name(&to, game.as_deref())
             {
@@ -227,7 +236,7 @@ impl App {
     /// One clip: picture, length, star, name. Click opens it in the editor.
     pub(crate) fn card(&mut self, ui: &mut Ui, c: &Clip, w: f32, big: bool) {
         let ph = (w * 9.0 / 16.0).round();
-        let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 44.0), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 44.0), Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -363,6 +372,13 @@ impl App {
                 self.start_editor(c.path.clone(), &ctx);
             }
         }
+        // Out of the window, into a chat or a folder.
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            self.desktop.drag = Some(match marked {
+                true => self.desktop.marked.iter().cloned().collect(),
+                false => vec![c.path.clone()],
+            });
+        }
         right_menu(&r, |ui| self.card_menu(ui, c, fav));
     }
     fn card_menu(&mut self, ui: &mut Ui, c: &Clip, fav: bool) {
@@ -413,7 +429,17 @@ impl App {
         if pick(ui, "Copy file") {
             self.copy_clip(&c.path);
         }
+        submenu(ui, "Copy a small version", Item::default(), |ui| {
+            for mb in [10, 25, 50, 100] {
+                if pick(ui, &format!("Under {mb} MB")) {
+                    self.small_copy(&c.path, mb);
+                }
+            }
+        });
         menu_line(ui);
+        if self.is_added(&c.path) && pick(ui, "Take out of the Library") {
+            self.take_out(&c.path);
+        }
         if item(
             ui,
             "Delete",
@@ -451,6 +477,94 @@ impl App {
         if pick(ui, "New folder…") {
             self.ask(Ask::NewFolder(paths.to_vec()), "");
             self.stop_selecting();
+        }
+    }
+    /// Only forgets the video; the file is not touched.
+    fn take_out(&mut self, path: &Path) {
+        let done = self.added.as_mut().map(|a| a.remove(path));
+        self.note = Some(match done {
+            Some(Err(e)) => format!("Not taken out: {e}"),
+            _ => "Taken out of the Library. The video is still in its folder".into(),
+        });
+        self.load();
+    }
+    fn ask_videos(&mut self) {
+        let kinds = ("Videos", "*.mp4;*.mov;*.mkv;*.webm;*.m4v");
+        desktop_shell::pick_files(self.hwnd, "Add videos to your Library", kinds, |r| {
+            app_desktop::push(match r {
+                Ok(all) if all.is_empty() => return,
+                Ok(all) => app_desktop::Event::Videos(all),
+                Err(e) => app_desktop::Event::Said(format!("Videos not opened: {e}")),
+            });
+        });
+    }
+    /// The order of the clips that become one.
+    pub(crate) fn join_dialog(&mut self, ctx: &egui::Context) {
+        let mut all = std::mem::take(&mut self.desktop.join);
+        if all.is_empty() {
+            return;
+        }
+        let mut hit = None;
+        let close = dialog(ctx, "join", "Join clips", 460.0, |ui| {
+            let mut total = 0;
+            let mut swap = None;
+            for (i, path) in all.iter().enumerate() {
+                let Some(c) = self.clips.iter().find(|c| c.path == *path).map(copy_of) else {
+                    continue;
+                };
+                let (name, ms) = (self.clip_title(&c), self.clip_length(&c).unwrap_or(0));
+                total += ms;
+                ui.horizontal(|ui| {
+                    ui.set_height(34.0);
+                    let w = ui.available_width() - 150.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                    line(
+                        ui.painter(),
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        &format!("{}.  {name}", i + 1),
+                        body(14.0),
+                        TEXT,
+                        w - 8.0,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let small = Look {
+                            height: 28.0,
+                            ..Default::default()
+                        };
+                        for (text, can, to) in [
+                            ("Later", i + 1 < all.len(), i + 1),
+                            ("Earlier", i > 0, i.wrapping_sub(1)),
+                        ] {
+                            let b = ui.add_enabled_ui(can, |ui| button(ui, text, small));
+                            if b.inner.clicked() {
+                                swap = Some((i, to));
+                            }
+                        }
+                    });
+                });
+            }
+            if let Some((a, b)) = swap {
+                all.swap(a, b);
+            }
+            note(
+                ui,
+                &format!(
+                    "{} in all. The new clip has the shape of the first one and its mixed sound; your clips stay as they are.",
+                    clock(total)
+                ),
+            );
+            hit = dialog_buttons(ui, &[("Cancel", false), ("Join clips", true)]);
+            hit.is_some()
+        });
+        match hit {
+            Some(1) => {
+                self.stop_selecting();
+                self.join_clips(all);
+            }
+            _ if close => (),
+            _ => self.desktop.join = all,
         }
     }
     fn stop_selecting(&mut self) {
@@ -593,7 +707,7 @@ impl App {
                 });
             }
         });
-        for e in [&self.favorites_error, &self.folders_error]
+        for e in [&self.favorites_error, &self.folders_error, &self.added_error]
             .into_iter()
             .flatten()
         {
@@ -615,9 +729,9 @@ impl App {
         };
         let tight = ui.available_width() < 640.0; // icons alone fit beside the title
         let room = if selecting {
-            if tight { 130.0 } else { 200.0 }
+            if tight { 110.0 } else { 160.0 }
         } else {
-            (ui.available_width() - 440.0).max(120.0)
+            (ui.available_width() - 484.0).max(120.0)
         };
         let (r, _) = ui.allocate_exact_size(vec2(room, 36.0), Sense::hover());
         line(
@@ -670,6 +784,28 @@ impl App {
                     );
                     let b = b.on_hover_text("Put in folder");
                     drop_menu(&b, |ui| self.folder_items(ui, &paths));
+                    let can = (2..=clip_edit::MAX_JOIN).contains(&n);
+                    let b = ui.add_enabled_ui(can, |ui| {
+                        button(
+                            ui,
+                            if tight { "" } else { "Join" },
+                            Look {
+                                icon: "link",
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    let b = b.inner.on_hover_text("Join into one clip");
+                    if b.on_disabled_hover_text("Choose 2 to 8 clips").clicked() {
+                        // Oldest first, as it happened.
+                        let of = |p: &PathBuf| {
+                            let c = self.clips.iter().find(|c| c.path == *p);
+                            c.and_then(|c| c.modified)
+                        };
+                        let mut all = paths.clone();
+                        all.sort_by_key(of);
+                        self.desktop.join = all;
+                    }
                     if button(
                         ui,
                         if tight { "" } else { "Favorite" },
@@ -690,6 +826,18 @@ impl App {
             }
             if button(ui, "Select", Look::default()).clicked() {
                 self.desktop.selecting = true;
+            }
+            if icon_button_sized(
+                ui,
+                "plus",
+                "Add videos from other folders. You can also drop them here",
+                36.0,
+                TEXT,
+                true,
+            )
+            .clicked()
+            {
+                self.ask_videos();
             }
             let b = button(
                 ui,
