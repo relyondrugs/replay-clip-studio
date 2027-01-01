@@ -317,6 +317,10 @@ pub(crate) struct Studio {
     /// Levels without recording. Only a button press turns it on; never saved.
     pub(crate) listen: bool,
     sent_listen: bool,
+    /// The virtual camera. Only a button press turns it on; never saved.
+    pub(crate) camera: bool,
+    /// What the recorder was told last, and when.
+    sent_camera: Option<(bool, Instant)>,
     /// Encoders the recorder reported last, kept after it closes.
     pub(crate) encoders: Vec<(String, String)>,
     pub(crate) texture: Option<egui::TextureHandle>,
@@ -376,6 +380,8 @@ impl Studio {
             sent_meters: false,
             listen: false,
             sent_listen: false,
+            camera: false,
+            sent_camera: None,
             encoders: vec![],
             texture: None,
             canvas: vec2(1920.0, 1080.0),
@@ -466,6 +472,7 @@ impl Studio {
             self.sent_preview = 0;
             self.sent_meters = false;
             self.sent_listen = false;
+            self.sent_camera = None;
         }
         self.flush();
         Ok(self.session.as_ref().unwrap())
@@ -725,6 +732,14 @@ impl Studio {
                 self.note = Some(format!("Sound meters unavailable: {e}"));
             }
         }
+        // While it only waits after trouble it stays on, like the preview.
+        let camera = self.camera && self.rest.is_none();
+        if camera && self.session.is_none() && self.retiring.is_none() {
+            if let Err(e) = self.ensure(folder, store) {
+                self.camera = false;
+                self.note = Some(format!("Virtual camera not started: {e}"));
+            }
+        }
         let Some(s) = &self.session else {
             return notices;
         };
@@ -738,6 +753,12 @@ impl Studio {
         if listen != self.sent_listen {
             s.listen(listen);
             self.sent_listen = listen;
+        }
+        if self.sent_camera.map_or(camera, |c| c.0 != camera) {
+            s.camera_out(camera);
+            self.sent_camera = Some((camera, Instant::now()));
+        } else if camera && !status.camera.0 && self.sent_camera.is_some_and(|c| c.1.elapsed() > Duration::from_secs(4)) {
+            self.camera = false; // the recorder said why
         }
         if meters != self.sent_meters {
             s.meters(meters);
@@ -789,7 +810,7 @@ impl Studio {
             if self.why.replace(why).as_ref() != self.why.as_ref() || self.fails < 2 {
                 notices.push(rt::Notice::Problem(text));
             }
-        } else if !status.busy() && !show && !probing && !listen {
+        } else if !status.busy() && !show && !probing && !listen && !camera {
             // Nothing is using the recorder: give its memory back.
             self.shut_down();
         }
@@ -1443,7 +1464,7 @@ impl Studio {
             .map(|r| json!([r.key, r.rev, r.source.as_ref().map(rt::source_to_json)]))
             .collect();
         json!({"saved": self.to_json(), "picks": picks, "selected": self.selected,
-            "note": self.note, "absent": self.absent, "audioKnown": self.audio_known})
+            "note": self.note, "absent": self.absent, "audioKnown": self.audio_known, "camera": self.camera})
     }
     pub(crate) fn adopt(&mut self, v: &Value) {
         if self.restore(&v["saved"]).is_err() {
@@ -1470,6 +1491,7 @@ impl Studio {
             self.absent.push((t(0), t(1), t(2)));
         }
         self.audio_known = v["audioKnown"] == true;
+        self.camera = v["camera"] == true;
         self.undo.clear();
         self.redo.clear();
         self.preview = true;
@@ -1490,6 +1512,7 @@ impl Studio {
         self.session = Some(s);
         self.push_scene = false;
         self.sent_audio.clear(); // sent again with the first update
+        self.sent_camera = None;
         self.sent_preview = u32::MAX; // so that "off" is always passed on
         save
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include "encoder_mux.hpp"
 #include "sources.hpp"
+#include "camera_out.hpp"
 
 #include "active_wait.hpp"
 namespace rc {
@@ -32,6 +33,7 @@ class CompositorEngine {
     GpuDevice gpu;
     ProgramRenderer renderer;
     SourceRegistry sources;
+    CameraOut camera_out; // render thread only
     AudioEngine audio;
     ReplayRing ring;
     DirectRecorder recorder;
@@ -53,6 +55,7 @@ class CompositorEngine {
     uint32_t pending_replay_ms = 30000;      // guarded by state_mu
     std::atomic<bool> recording_flag{false}; // continuous MP4 recording active
     std::atomic<bool> preview_enabled{false};
+    std::atomic<bool> camera_want{false}, camera_on{false}, camera_seen{false}; // the virtual camera: asked for, running, being looked at
     std::atomic<uint32_t> pv_max_w{1280}, pv_max_h{720}, pv_fps{60};
 
     std::atomic<bool> want_encoder{false};
@@ -423,6 +426,16 @@ class CompositorEngine {
                     throw std::runtime_error("Hardware encoder stopped producing video for five seconds.");
             }
 
+            if (camera_want.load() != camera_out.on()) {
+                if (!camera_want.load()) camera_out.stop();
+                else try { camera_out.start(); } catch (const std::exception& e) {
+                    camera_want.store(false);
+                    emit("{\"event\":\"error\",\"message\":" + json_escape(e.what()) + "}");
+                }
+                camera_on.store(camera_out.on());
+            }
+            const bool cam_out = camera_out.watched(now);
+            camera_seen.store(cam_out);
             const bool pv_on = preview_enabled.load();
             if (pv_on) { pv_off_since = 0; pv_held = true; }
             else if (pv_held && !pv_off_since) pv_off_since = now;
@@ -433,7 +446,7 @@ class CompositorEngine {
                 std::vector<uint8_t>().swap(pv_bytes);
                 pv_held = false;
             }
-            const bool need_render = (encoder != nullptr) || pv_on;
+            const bool need_render = (encoder != nullptr) || pv_on || cam_out;
             if (!need_render) {
                 // Minimized or off Capture tab while idle -> sleep quietly (~0% CPU!)
                 uint64_t generation;
@@ -447,7 +460,8 @@ class CompositorEngine {
                 continue;
             }
 
-            const uint32_t target_fps = encoder ? active_profile.fps : std::max<uint32_t>(10, pv_fps.load());
+            const uint32_t target_fps = encoder ? active_profile.fps
+                : std::max<uint32_t>(cam_out ? 30 : 10, pv_on ? pv_fps.load() : 10);
             const int64_t period = 10000000LL / int64_t(target_fps);
             if (now - last_tick_qpc < period) {
                 if (encoder) {
@@ -493,7 +507,7 @@ class CompositorEngine {
             }
 
             // Windows, screens and the chosen camera run while previewed, replaying or recording
-            const bool allow_wgc = (encoder != nullptr) || pv_on;
+            const bool allow_wgc = (encoder != nullptr) || pv_on || cam_out;
             const bool allow_cam = allow_wgc;
             sources.sync(vis_ptrs, gpu, allow_wgc, allow_cam);
 
@@ -515,6 +529,14 @@ class CompositorEngine {
                     fade_alpha,
                     resolver);
                 take_shots(sc_curr, now);
+                if (cam_out) {
+                    // Trouble here must never end a recording.
+                    try { camera_out.send(gpu, renderer.srv_canvas.Get(), renderer.sampler.Get(), renderer.W, renderer.H, now); }
+                    catch (const std::exception& e) {
+                        camera_want.store(false);
+                        emit("{\"event\":\"error\",\"message\":" + json_escape(std::string("The virtual camera stopped: ") + e.what()) + "}");
+                    }
+                }
 
                 if (encoder) {
                     // A new capture has no picture for a moment. Do not open the clip with black,
@@ -782,6 +804,7 @@ public:
         if (cmd == "abandon") { // the owner no longer waits; end as soon as whatever hangs returns
             armed.store(false); arm_pending.store(false);
             want_encoder.store(false);
+            camera_want.store(false);
             preview_enabled.store(false);
             quit.store(true);
             return;
@@ -832,6 +855,8 @@ public:
         } else if (cmd == "watch") {
             watch_audio.store(j.flag("on", false));
             refresh_watch();
+        } else if (cmd == "camera_out") {
+            camera_want.store(j.flag("on", false));
         } else if (cmd == "preview") {
             bool en = j.flag("enabled", true);
             preview_enabled.store(en);
@@ -995,6 +1020,8 @@ public:
                << ",\"hasAudio\":" << (audio.has_audio() ? "true" : "false")
                << ",\"previewFps\":" << pv_fps_est.load()
                << ",\"previewAgeMs\":" << last_preview_age_ms.load()
+               << ",\"cameraOut\":" << (camera_want.load() ? "true" : "false")
+               << ",\"cameraSeen\":" << (camera_seen.load() ? "true" : "false")
                << ",\"gpu\":" << json_escape(wide_to_utf8(gpu.desc.Description))
                << ",\"sources\":[";
             auto ss = sources.statuses();

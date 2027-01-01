@@ -2,6 +2,20 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.7.0 (January 1, 2027)
+
+Cameras
+
+- Virtual camera: show your scene as a webcam in Discord, Zoom, your browser and most other 64-bit programs. Press Start virtual camera under Record. The app asks before it adds the camera to Windows, and you can remove it again in Settings, Recording. It works with replay and recording on, and with the window closed.
+- It shows the picture only, no sound. Apps from the Microsoft Store and the Windows Camera app may not list it.
+- Camera settings: choose the resolution, frame rate and video format, and set brightness, contrast, white balance, exposure, focus, zoom and more, as far as your camera offers them. Right-click a camera and pick Camera settings. Cameras you already use stay as they are.
+- We tested this without a real camera, so tell us if yours does something odd.
+
+Controllers
+
+- A new, bigger window to customize your controller. Click a part and it lights up, then change its color, picture, pattern and finish. Click again to change only that one button.
+- The sticks of the Xbox controller stay inside it when they tilt.
+
 ## 0.6.0 (January 1, 2027)
 
 Your controller, in your clips

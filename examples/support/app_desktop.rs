@@ -255,6 +255,7 @@ impl App {
         let quiet = since.elapsed() > Duration::from_secs(if cfg!(feature = "update-test") { 3 } else { 60 })
             && !self.active()
             && !self.studio.stopping()
+            && !self.studio.camera
             && !self.dispatch.busy()
             && self.saving.is_none()
             && self.desktop.moving == 0
@@ -674,6 +675,8 @@ impl App {
             "action:record" => self.toggle_recording(),
             "action:bookmark" => self.bookmark(),
             "action:screenshot" => self.screenshot(None),
+            // The first time it is added in the window, where it is explained.
+            "action:camera" if desktop_shell::camera::installed().is_some() => self.toggle_camera(),
             "audio:mic" => {
                 let on = self
                     .audio_plan
@@ -790,6 +793,7 @@ impl App {
                 | "action:record"
                 | "action:bookmark"
                 | "action:screenshot"
+                | "action:camera"
                 | "audio:mic"
                 | "action:mute_all"
                 | "audio:ptt"

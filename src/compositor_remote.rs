@@ -227,6 +227,7 @@ fn command_to_json(c: &Command) -> Value {
         Command::Preview(fps) => json!({"do": "preview", "fps": fps}),
         Command::Meters(on) => json!({"do": "meters", "on": on}),
         Command::Listen(on) => json!({"do": "listen", "on": on}),
+        Command::CameraOut(on) => json!({"do": "camera_out", "on": on}),
         Command::Arm(p) => json!({"do": "arm", "profile": profile_to_json(p)}),
         Command::Record(p) => json!({"do": "record", "profile": profile_to_json(p)}),
         Command::RecordStop => json!({"do": "record_stop"}),
@@ -248,7 +249,7 @@ pub fn status_to_json(s: &Status) -> Value {
         "can_save": s.can_save, "failed": s.failed, "encoder": t.encoder, "w": t.width,
         "h": t.height, "fps": t.fps, "held": t.held_ms, "ring": t.ring_bytes,
         "recorded": t.recorded_ms, "encoders": s.encoders, "sources": s.sources,
-        "cards": s.cards})
+        "cards": s.cards, "camera": [s.camera.0, s.camera.1]})
 }
 pub fn status_from_json(v: &Value) -> Option<Status> {
     Some(Status {
@@ -266,6 +267,7 @@ pub fn status_from_json(v: &Value) -> Option<Status> {
             .iter()
             .filter_map(|e| Some((text(&e[0])?, text(&e[1])?)))
             .collect(),
+        camera: (v["camera"][0] == true, v["camera"][1] == true),
         sources: v["sources"]
             .as_array()?
             .iter()
@@ -439,6 +441,7 @@ impl Session {
                 }
                 "preview" => self.preview(num(&v["fps"])?),
                 "meters" => self.meters(v["on"].as_bool()?),
+                "camera_out" => self.camera_out(v["on"].as_bool()?),
                 "listen" => self.listen(v["on"].as_bool()?),
                 "arm" => self.arm(profile_from_json(&v["profile"])?),
                 "record" => self.record(profile_from_json(&v["profile"])?),
@@ -480,6 +483,7 @@ mod tests {
     use super::*;
     fn idle() -> Status {
         Status {
+            camera: (true, false),
             replay: ReplayPhase::Idle,
             recording: RecordingPhase::Idle,
             can_save: false,

@@ -71,6 +71,38 @@ fn part_name(i: usize, play: bool) -> &'static str {
     }
 }
 
+fn plain(play: bool) -> &'static [&'static str; 10] {
+    if play { &PLAY } else { &XBOX }
+}
+/// The single pieces a click can land on, in the recorder's order: word, part, and what
+/// they are called on both controllers.
+const PIECES: [(&str, usize, &str, &str); 16] = [
+    ("a", 2, "A", "Cross"),
+    ("b", 2, "B", "Circle"),
+    ("x", 2, "X", "Square"),
+    ("y", 2, "Y", "Triangle"),
+    ("up", 4, "up", "up"),
+    ("down", 4, "down", "down"),
+    ("left", 4, "left", "left"),
+    ("right", 4, "right", "right"),
+    ("lb", 5, "LB", "L1"),
+    ("rb", 5, "RB", "R1"),
+    ("lt", 5, "LT", "L2"),
+    ("rt", 5, "RT", "R2"),
+    ("ls", 3, "the left stick", "the left stick"),
+    ("rs", 3, "the right stick", "the right stick"),
+    ("view", 2, "View", "Create"),
+    ("menu", 2, "Menu", "Options"),
+];
+fn piece_word(part: Option<usize>, piece: usize) -> Option<&'static str> {
+    PIECES.get(piece.checked_sub(1)?).filter(|p| Some(p.1) == part).map(|p| p.0)
+}
+fn piece_name(piece: usize, play: bool) -> Option<&'static str> {
+    PIECES.get(piece.checked_sub(1)?).map(|p| if play { p.3 } else { p.2 })
+}
+const FINISHES: [(&str, &str); 5] =
+    [("matte", "Matte"), ("satin", "Satin"), ("glossy", "Glossy"), ("metal", "Metal"), ("chrome", "Chrome")];
+
 /// The words that say how a controller looks, in the order they were written.
 #[derive(Clone, PartialEq)]
 struct Words(Vec<(String, String)>);
@@ -116,10 +148,48 @@ impl Words {
         all.iter().skip(1).for_each(|c| self.flag(c.0, c.0 == now));
     }
     fn is_look(w: &(String, String)) -> bool {
-        Self::is_picture(w) || LOOKS.contains(&w.0.as_str()) && (w.0 == "gloss") == w.1.is_empty()
+        let more = ["fin-", "neon-", "lit-", "pat-", "one-"].iter().any(|p| w.0.starts_with(p));
+        Self::is_picture(w) || more && !w.1.is_empty() || LOOKS.contains(&w.0.as_str()) && (w.0 == "gloss") == w.1.is_empty()
     }
     fn is_picture(w: &(String, String)) -> bool {
         w.0.starts_with("pic-") || w.0.starts_with("fit-")
+    }
+    fn finish(&self, part: usize) -> &'static str {
+        let all = if self.has("gloss") && part != 3 { "glossy" } else { "matte" };
+        let own = self.get(&format!("fin-{}", PARTS[part].0)).unwrap_or(all);
+        FINISHES.iter().find(|f| f.0 == own).map_or("matte", |f| f.0)
+    }
+    /// Kind, color and size. The shell's had words of their own before every part could have one.
+    fn pattern(&self, part: usize) -> (String, String, f32) {
+        let own = self.get(&format!("pat-{}", PARTS[part].0));
+        let mut n = own.unwrap_or("").split(',');
+        let old = |k: &str| self.get(k).filter(|_| part == 0 && own.is_none());
+        let kind = n.next().filter(|k| !k.is_empty()).or(old("pattern")).unwrap_or("");
+        let color = n.next().or(old("paint")).unwrap_or("#ff5a26");
+        (kind.to_owned(), color.to_owned(), n.next().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+    }
+    fn set_pattern(&mut self, part: usize, n: &(String, String, f32)) {
+        if part == 0 {
+            self.set("pattern", "");
+            self.set("paint", "");
+        }
+        let v = if n.0.is_empty() { String::new() } else { format!("{},{},{:.2}", n.0, n.1, n.2) };
+        self.set(&format!("pat-{}", PARTS[part].0), v);
+    }
+    /// Everything about one part goes back to how the controller was made.
+    fn plain_part(&mut self, part: usize) {
+        let k = PARTS[part].0;
+        self.set(k, "");
+        for p in ["fin", "neon", "lit", "pat", "pic", "fit"] {
+            self.set(&format!("{p}-{k}"), "");
+        }
+        for p in PIECES.iter().filter(|p| p.1 == part) {
+            self.set(&format!("one-{}", p.0), "");
+        }
+        if part == 0 {
+            self.set("pattern", "");
+            self.set("paint", "");
+        }
     }
     /// Zoom, sideways, up and turn of the picture on a part.
     fn fit(&self, part: &str) -> [f32; 4] {
@@ -191,20 +261,47 @@ fn surprise(mut seed: u64) -> (String, String) {
 }
 
 type Picked = (usize, std::io::Result<Option<PathBuf>>);
+type State = (String, String, bool);
 pub(crate) struct PadStudio {
     view: Option<Result<pad::PadView, String>>,
     shown: Option<TextureHandle>,
     small: BTreeMap<String, TextureHandle>,
-    part: usize,
+    /// What is being edited, and the single piece that was clicked last.
+    part: Option<usize>,
+    piece: usize,
+    only_piece: bool,
+    over: Option<(usize, usize)>,
+    picked_at: f64,
+    /// How near, then the middle; only for looking at it here.
+    near: [f32; 3],
+    tab: usize,
     play: bool,
+    past: Vec<State>,
+    last: Option<State>,
     files: (mpsc::Sender<Picked>, mpsc::Receiver<Picked>),
     /// What was changed but not yet handed to the scene.
-    now: Option<(String, String, bool)>,
+    now: Option<State>,
 }
 impl Default for PadStudio {
     fn default() -> Self {
         pad::watch(true);
-        Self { view: None, shown: None, small: BTreeMap::new(), part: 0, play: false, files: mpsc::channel(), now: None }
+        Self {
+            view: None,
+            shown: None,
+            small: BTreeMap::new(),
+            part: None,
+            piece: 0,
+            only_piece: false,
+            over: None,
+            picked_at: -9.0,
+            near: [1.0, 0.0, 0.0],
+            tab: 0,
+            play: false,
+            past: Vec::new(),
+            last: None,
+            files: mpsc::channel(),
+            now: None,
+        }
     }
 }
 impl Drop for PadStudio {
@@ -236,20 +333,24 @@ fn swatch(ui: &mut Ui, c: [u8; 3], on: bool, size: f32, name: &str) -> bool {
     focus_ring(ui, &r, 6.0);
     r.clicked()
 }
-/// Ready colors and a button for any other one.
+/// Ready colors, a field for a color's code and a button for any other one.
 fn colors(ui: &mut Ui, id: &str, now: [u8; 3]) -> Option<[u8; 3]> {
     let mut out = None;
     ui.push_id(id, |ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let w = ui.available_width();
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let size = ((w - 8.0 * 6.0) / 9.0).clamp(24.0, 38.0).floor();
         ui.horizontal_wrapped(|ui| {
             for c in COLORS {
                 let v = parse_color(c);
-                if swatch(ui, v, v == now, 26.0, c) {
+                if swatch(ui, v, v == now, size, c) {
                     out = Some(v);
                 }
             }
+        });
+        ui.horizontal(|ui| {
             let mut c = now;
-            ui.spacing_mut().interact_size = vec2(56.0, 26.0);
+            ui.spacing_mut().interact_size = vec2(104.0, 34.0);
             let other = ui.color_edit_button_srgb(&mut c).on_hover_text("Any other color");
             ui.painter().rect_stroke(other.rect, 5.0, pen(1.0, DIM), egui::StrokeKind::Inside);
             if other.changed() {
@@ -257,36 +358,62 @@ fn colors(ui: &mut Ui, id: &str, now: [u8; 3]) -> Option<[u8; 3]> {
             }
             let bright = u32::from(now[0]) * 3 + u32::from(now[1]) * 6 + u32::from(now[2]);
             let ink = if bright > 1300 { BG } else { TEXT };
-            ui.painter().text(other.rect.center(), egui::Align2::CENTER_CENTER, "Other", body(13.0), ink);
+            ui.painter().text(other.rect.center(), egui::Align2::CENTER_CENTER, "Any color", body(14.0), ink);
+            // What is being typed is kept until it is a color.
+            let key = ui.id().with("code");
+            let typed: Option<String> = ui.data(|d| d.get_temp(key));
+            let mut text = typed.unwrap_or_else(|| hex(now));
+            let r = field(ui, &mut text, "#rrggbb", 110.0, 7).on_hover_text("The color's code");
+            if r.changed()
+                && let Some(c) = code(&text)
+            {
+                out = Some(c);
+            }
+            let typing = r.has_focus();
+            ui.data_mut(|d| if typing { d.insert_temp(key, text) } else { d.remove::<String>(key) });
         });
     });
     out
 }
-fn line_of(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+/// A color written as #rrggbb, with or without the sign.
+fn code(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    let one = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
+    (s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Some([one(0)?, one(2)?, one(4)?]))?
+}
+fn line_of(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui, f32)) {
     ui.horizontal(|ui| {
-        ui.set_height(30.0);
-        ui.add_sized([78.0, 20.0], egui::Label::new(name).halign(egui::Align::LEFT));
-        add(ui);
+        ui.set_height(32.0);
+        ui.add_sized([92.0, 20.0], egui::Label::new(name).halign(egui::Align::LEFT));
+        let w = ui.available_width() - 6.0;
+        add(ui, w);
     });
 }
 fn switch_row(ui: &mut Ui, name: &str, on: bool) -> bool {
     let mut v = on;
     ui.horizontal(|ui| {
-        ui.set_height(30.0);
+        ui.set_height(36.0);
         ui.label(name);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| switch(ui, &mut v, name));
     });
     v
 }
+fn head(ui: &mut Ui, t: &str) {
+    ui.add_space(14.0);
+    label(ui, t, bold(15.0), TEXT);
+    ui.add_space(2.0);
+}
+const SMALL: Look = Look { icon: "", logo: None, key: "", main: false, on: false, height: 32.0, width: 0.0, after: "", dark: false };
 
 impl PadStudio {
     /// True when the window was closed.
     pub(crate) fn show(&mut self, ctx: &egui::Context, layer: &mut Layer, mine: &mut Vec<String>, owner: Option<usize>) -> bool {
         let held = self.now.is_some();
-        if let Some((text, color, bg)) = self.now.take() {
-            (layer.text, layer.color, layer.bg) = (text, color, bg);
+        if let Some(s) = self.now.take() {
+            (layer.text, layer.color, layer.bg) = s;
         }
-        let before = (layer.text.clone(), layer.color.clone(), layer.bg);
+        let state = |l: &Layer| -> State { (l.text.clone(), l.color.clone(), l.bg) };
+        let before = state(layer);
         while let Ok(p) = self.files.1.try_recv() {
             if let (part, Ok(Some(p))) = p {
                 let mut w = Words::read(&layer.text);
@@ -295,40 +422,95 @@ impl PadStudio {
                 layer.text = w.text();
             }
         }
+        let typing = ctx.wants_keyboard_input();
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo(layer);
+        }
         let room = ctx.content_rect();
-        let wide = (room.width() - 60.0).min(1060.0);
-        let tall = (room.height() - 130.0).clamp(300.0, 660.0);
-        let close = dialog(ctx, "pad", "Controller", wide, |ui| {
-            let side = 322.0;
-            let w = ui.available_width() - side - 20.0;
+        let wide = (room.width() - 48.0).min(1680.0);
+        let tall = (room.height() - 132.0).clamp(300.0, 1040.0);
+        let close = dialog(ctx, "pad", "Customize controller", wide, |ui| {
+            let side = (wide * 0.33).clamp(330.0, 440.0);
+            let w = ui.available_width() - side - 24.0;
             ui.horizontal_top(|ui| {
                 ui.allocate_ui(vec2(w, tall), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(w);
-                        self.left(ui, layer, mine, tall);
+                        self.left(ui, layer, tall);
                     });
                 });
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 ui.allocate_ui(vec2(side, tall), |ui| {
-                    egui::ScrollArea::vertical().id_salt("options").max_height(tall).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_width(side - 14.0);
-                        ui.vertical(|ui| self.right(ui, layer, owner));
+                    ui.vertical(|ui| {
+                        ui.set_width(side);
+                        let tabs = [(0, "Parts"), (1, "Designs"), (2, "Lights"), (3, "View")];
+                        choice(ui, "pad tab", &mut self.tab, &tabs, side);
+                        ui.add_space(6.0);
+                        let h = tall - 48.0;
+                        let id = ("options", self.tab, self.part);
+                        egui::ScrollArea::vertical().id_salt(id).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_width(side - 16.0);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.vertical(|ui| self.options(ui, layer, mine, owner));
+                        });
                     });
                 });
             });
             dialog_buttons(ui, &[("Done", true)]).is_some()
         });
-        if (held || before != (layer.text.clone(), layer.color.clone(), layer.bg)) && ctx.input(|i| i.pointer.any_down()) && !close {
-            self.now = Some((layer.text.clone(), layer.color.clone(), layer.bg));
+        let down = ctx.input(|i| i.pointer.any_down());
+        let after = state(layer);
+        if (held || before != after) && down && !close {
+            self.now = Some(after.clone());
+        }
+        // One step back for every change, however long the mouse was held for it.
+        if !down && self.last.as_ref() != Some(&after) {
+            if let Some(l) = self.last.replace(after) {
+                self.past.push(l);
+                if self.past.len() > 100 {
+                    self.past.remove(0);
+                }
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(16));
         close
     }
-    fn left(&mut self, ui: &mut Ui, l: &mut Layer, mine: &mut Vec<String>, tall: f32) {
+    fn undo(&mut self, l: &mut Layer) {
+        if let Some(s) = self.past.pop() {
+            (l.text, l.color, l.bg) = s.clone();
+            self.last = Some(s);
+        }
+    }
+    fn choose(&mut self, part: Option<usize>, piece: usize, at: f64) {
+        if (self.part, self.piece) != (part, piece) {
+            self.picked_at = at;
+        }
+        // A second click on the same button means that button alone.
+        self.only_piece = part.is_some() && part == self.part && piece_word(part, piece).is_some() && (self.piece == piece || self.only_piece);
+        (self.part, self.piece, self.tab) = (part, piece, 0);
+    }
+    /// What only this window adds to the picture: lines around parts, and how near it is.
+    fn marks(&self, now: f64) -> String {
+        let mut s = String::new();
+        let one = |piece: usize| if self.only_piece { piece as i32 } else { -1 };
+        if let Some(p) = self.part.filter(|_| self.tab == 0) {
+            let dim = (0.75 * (1.0 - (now - self.picked_at - 0.25) / 0.6)).clamp(0.0, 0.75);
+            s += &format!(" chosen={p},{},1,{dim:.2}", one(self.piece));
+        }
+        if let Some((p, piece)) = self.over.filter(|o| self.part != Some(o.0) || self.only_piece && o.1 != self.piece || self.tab != 0) {
+            let piece = if self.part == Some(p) { one(piece) } else { -1 };
+            s += &format!(" over={p},{piece},0.5,0");
+        }
+        if self.near[0] > 1.0 {
+            s += &format!(" zoom={:.3},{:.4},{:.4}", self.near[0], self.near[1], self.near[2]);
+        }
+        s
+    }
+    fn left(&mut self, ui: &mut Ui, l: &mut Layer, tall: f32) {
         let w = ui.available_width();
         let mut words = Words::read(&l.text);
-        let below = 206.0;
-        let (rect, r) = ui.allocate_exact_size(vec2(w, (tall - below).min(w * 0.72)), Sense::click_and_drag());
+        let (rect, r) = ui.allocate_exact_size(vec2(w, tall - 46.0), Sense::click_and_drag());
+        let clip = ui.painter().with_clip_rect(rect);
         // A plain wall with light from above, so dark and white controllers both stand out.
         let mut wall = egui::Mesh::default();
         for (y, c) in [(rect.top(), 0x46), (rect.bottom(), 0x1e)] {
@@ -338,13 +520,16 @@ impl PadStudio {
         }
         wall.add_triangle(0, 1, 2);
         wall.add_triangle(1, 2, 3);
-        ui.painter().add(wall);
-        let fit = (rect.width() - 24.0).min((rect.height() - 24.0) * 1.5);
+        clip.add(wall);
+        // Near by, it fills the wall from edge to edge.
+        let (all, full) = (rect.width().min(rect.height() * 1.5), rect.width().max(rect.height() * 1.5));
+        let fit = egui::lerp(all..=full, ((self.near[0] - 1.0) * 2.0).clamp(0.0, 1.0));
         let at = Rect::from_center_size(rect.center(), vec2(fit, fit / 1.5));
         let sharp = ((fit * ui.ctx().pixels_per_point() / 96.0).ceil() as u32 * 96).clamp(192, 1440);
+        let text = format!("{}{}", l.text, self.marks(ui.input(|i| i.time)));
         let view = self.view.get_or_insert_with(pad::PadView::open);
         let drawn = match view {
-            Ok(v) => v.draw(&l.text, parse_color(&l.color), l.bg, false, sharp),
+            Ok(v) => v.draw(&text, parse_color(&l.color), l.bg, false, sharp),
             Err(e) => Err(e.clone()),
         };
         match drawn {
@@ -352,73 +537,307 @@ impl PadStudio {
                 let size = [sharp as usize, (sharp * 2 / 3) as usize];
                 let t = picture(ui.ctx(), self.shown.take().filter(|t| t.size() == size), sharp, px);
                 let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(t.id(), at, whole, Color32::WHITE);
+                clip.image(t.id(), at, whole, Color32::WHITE);
                 self.shown = Some(t);
             }
             Err(e) => {
                 let text = format!("The controller cannot be shown here: {e}");
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, body(14.0), MUTED);
+                clip.text(rect.center(), egui::Align2::CENTER_CENTER, text, body(14.0), MUTED);
                 return;
             }
         }
+        let place = |p: Pos2| ((p.x - at.left()) / at.width(), (p.y - at.top()) / at.height());
         let Some(Ok(view)) = &self.view else { return };
-        let over = r.hover_pos().and_then(|p| view.part((p.x - at.left()) / at.width(), (p.y - at.top()) / at.height()));
-        if let Some((part, play)) = over {
+        let over = r.hover_pos().filter(|_| !r.dragged()).and_then(|p| view.part(place(p).0, place(p).1));
+        self.over = over.map(|(part, piece, _)| (part.min(9), piece));
+        if let Some((part, piece, play)) = over {
             self.play = play;
+            let part = part.min(9);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let foot = rect.left_bottom() + vec2(12.0, -14.0);
-            ui.painter().text(foot, egui::Align2::LEFT_CENTER, part_name(part.min(9), play), body(14.0), TEXT);
-            if r.clicked() {
-                self.part = part.min(9);
+            if let Some(p) = r.hover_pos() {
+                let name = match piece_name(piece, play).filter(|_| self.part == Some(part) && piece_word(self.part, piece).is_some()) {
+                    Some(one) => one,
+                    None => part_name(part, play),
+                };
+                let g = clip.layout_no_wrap(name.to_owned(), body(14.0), TEXT);
+                let size = g.size() + vec2(18.0, 10.0);
+                let x = (p.x + 16.0).min(rect.right() - size.x - 4.0);
+                let back = Rect::from_min_size(pos2(x, (p.y + 18.0).min(rect.bottom() - size.y - 4.0)), size);
+                clip.rect_filled(back, 5.0, BG);
+                clip.galley(back.min + vec2(9.0, 5.0), g, TEXT);
             }
-        } else {
-            let foot = rect.left_bottom() + vec2(12.0, -14.0);
-            let hint = "Click a part to color it. Drag to turn it.";
-            ui.painter().text(foot, egui::Align2::LEFT_CENTER, hint, body(13.0), DIM);
+            if r.clicked() {
+                let now = ui.input(|i| i.time);
+                self.choose(Some(part), piece, now);
+            }
+        } else if r.clicked() {
+            self.choose(None, 0, -9.0);
         }
         if r.dragged() {
-            let d = r.drag_delta();
-            let turn = (words.number("turn", 0.0) + d.x * 0.35).clamp(-60.0, 60.0);
-            let tilt = (words.number("tilt", 18.0) + d.y * 0.35).clamp(-20.0, 70.0);
+            let d = r.drag_delta() / self.near[0].sqrt();
+            let turn = (words.number("turn", 0.0) + d.x * 0.3).clamp(-60.0, 60.0);
+            let tilt = (words.number("tilt", 18.0) + d.y * 0.3).clamp(-20.0, 70.0);
             words.set("turn", format!("{turn:.1}"));
             words.set("tilt", format!("{tilt:.1}"));
         }
-        ui.add_space(6.0);
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if let Some(p) = r.hover_pos().filter(|_| wheel != 0.0) {
+            self.zoom((wheel * 0.004).exp(), (place(p).0 * 2.0 - 1.0, 1.0 - place(p).1 * 2.0));
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.set_height(26.0);
-            let each = (w - 120.0) / 2.0;
-            for (k, name, range, home) in [("tilt", "Tilt", -20.0..=70.0, 18.0), ("turn", "Turn", -60.0..=60.0, 0.0)] {
-                ui.label(name);
-                let mut v = words.number(k, home);
-                if slider(ui, &mut v, range, home, each, name).changed() {
-                    words.set(k, format!("{v:.1}"));
+            ui.set_height(32.0);
+            ui.add_enabled_ui(!self.past.is_empty(), |ui| {
+                if button(ui, "Undo", SMALL).clicked() {
+                    self.undo(l);
+                    words = Words::read(&l.text);
                 }
-                ui.add_space(8.0);
+            });
+            if button(ui, "Closer", SMALL).clicked() {
+                self.zoom(1.35, (0.0, 0.0));
+            }
+            ui.add_enabled_ui(self.near[0] > 1.0, |ui| {
+                if button(ui, "Farther", SMALL).clicked() {
+                    self.zoom(1.0 / 1.35, (0.0, 0.0));
+                }
+            });
+            let hint = "Click a part to edit it. Drag to turn, scroll to zoom.";
+            if ui.available_width() > 360.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| label(ui, hint, body(14.0), DIM));
             }
         });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            label(ui, "Designs", bold(14.0), TEXT);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let small = Look { height: 30.0, ..Default::default() };
-                let look = format!("{} {}", l.color, words.look());
-                let have = mine.contains(&look);
-                ui.add_enabled_ui(!have && mine.len() < 60, |ui| {
-                    if button(ui, "Keep this look", small).clicked() {
-                        mine.insert(0, look);
+        l.text = words.text();
+    }
+    /// Nearer or farther, while the place under the pointer stays where it is.
+    fn zoom(&mut self, by: f32, at: (f32, f32)) {
+        let [old, x, y] = self.near;
+        let z = (old * by).clamp(1.0, 6.0);
+        let z = if z < 1.02 { 1.0 } else { z };
+        let edge = 1.0 - 1.0 / z;
+        self.near = [z, (x + at.0 / old - at.0 / z).clamp(-edge, edge), (y + at.1 / old - at.1 / z).clamp(-edge, edge)];
+    }
+    fn options(&mut self, ui: &mut Ui, l: &mut Layer, mine: &mut Vec<String>, owner: Option<usize>) {
+        let mut words = Words::read(&l.text);
+        match (self.tab, self.part) {
+            (0, None) => self.parts(ui, &words),
+            (0, Some(part)) => self.edit(ui, l, &mut words, part, owner),
+            (1, _) => self.designs(ui, l, &mut words, mine),
+            (2, _) => {
+                head(ui, "Light color");
+                note(ui, "What you press lights up in this color. A part can have its own.");
+                if let Some(c) = colors(ui, "lit", parse_color(&l.color)) {
+                    l.color = hex(c);
+                }
+                head(ui, "Effects");
+                for (k, name) in [("glow", "Glow around what you press"), ("wave", "Wave over the shell with every press"), ("trail", "Light around moving sticks")] {
+                    let on = switch_row(ui, name, words.has(k));
+                    words.flag(k, on);
+                }
+            }
+            _ => {
+                const MODEL: [(&str, &str); 3] = [("", "As connected"), ("xbox", "Xbox"), ("playstation", "PlayStation")];
+                let w = ui.available_width();
+                head(ui, "Controller");
+                let mut model = words.one_of(&MODEL);
+                if choice(ui, "model", &mut model, &MODEL, w) {
+                    words.only(&MODEL, model);
+                }
+                head(ui, "Angle");
+                for (k, name, range, home) in [("tilt", "Tilt", -20.0..=70.0, 18.0), ("turn", "Turn", -60.0..=60.0, 0.0)] {
+                    let mut v = words.number(k, home);
+                    line_of(ui, name, |ui, w| {
+                        if slider(ui, &mut v, range, home, w, name).changed() {
+                            words.set(k, format!("{v:.1}"));
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    for (name, tilt, turn) in [("Standard", 18, 0), ("Flat", 0, 0), ("From above", 45, 0), ("From the side", 12, 32)] {
+                        if button(ui, name, SMALL).clicked() {
+                            words.set("tilt", tilt);
+                            words.set("turn", turn);
+                        }
                     }
                 });
-                let small = Look { height: 30.0, ..Default::default() };
-                if button(ui, "Surprise me", small).clicked() {
-                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-                    let (lit, look) = surprise(t.map_or(7, |t| t.as_nanos() as u64));
-                    l.color = lit;
-                    words.wear(&look);
+                head(ui, "In your clips");
+                l.bg = switch_row(ui, "Box behind it", l.bg);
+                let hide = switch_row(ui, "Hide after 5 seconds without a press", words.has("hide"));
+                words.flag("hide", hide);
+            }
+        }
+        ui.add_space(12.0);
+        l.text = words.text();
+    }
+    fn is_play(&self, words: &Words) -> bool {
+        words.has("playstation") || !words.has("xbox") && self.play
+    }
+    fn parts(&mut self, ui: &mut Ui, words: &Words) {
+        let play = self.is_play(words);
+        head(ui, "What do you want to change?");
+        note(ui, "Click it on the controller, or pick it here.");
+        ui.add_space(4.0);
+        let w = ui.available_width();
+        for (i, (k, ..)) in PARTS.iter().enumerate().filter(|(_, p)| play || !p.2) {
+            let name = part_name(i, play);
+            let c = parse_color(words.get(k).unwrap_or(plain(play)[i]));
+            let (rect, r) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+            row_back(ui, &r, false);
+            let p = ui.painter();
+            let dot = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(24.0));
+            p.rect_filled(dot, 5.0, shade(c));
+            p.rect_stroke(dot, 5.0, pen(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+            line(p, pos2(rect.left() + 46.0, rect.center().y), egui::Align2::LEFT_CENTER, name, body(15.0), TEXT, w - 60.0);
+            if r.hovered() {
+                self.over = Some((i, 0));
+            }
+            if r.clicked() {
+                let now = ui.input(|i| i.time);
+                self.choose(Some(i), 0, now);
+            }
+        }
+    }
+    fn edit(&mut self, ui: &mut Ui, l: &Layer, words: &mut Words, part: usize, owner: Option<usize>) {
+        let play = self.is_play(words);
+        let part = if PARTS[part].2 && !play { 0 } else { part };
+        let (k, name) = (PARTS[part].0, part_name(part, play));
+        let w = ui.available_width();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.set_height(36.0);
+            if button(ui, "All parts", SMALL).clicked() {
+                self.choose(None, 0, -9.0);
+            }
+            ui.add_space(4.0);
+            label(ui, name, bold(18.0), TEXT);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Reset", SMALL).on_hover_text("Put this part back to how it was made").clicked() {
+                    words.plain_part(part);
                 }
             });
         });
-        self.designs(ui, l, &mut words, mine);
-        l.text = words.text();
+        if let Some((word, one)) = piece_word(Some(part), self.piece).zip(piece_name(self.piece, play)) {
+            ui.add_space(4.0);
+            let (all, only) = (format!("All {}", name.to_lowercase()), format!("Only {one}"));
+            choice(ui, "piece", &mut self.only_piece, &[(false, all.as_str()), (true, only.as_str())], w);
+            if self.only_piece {
+                let key = format!("one-{word}");
+                head(ui, "Color");
+                let now = parse_color(words.get(&key).or(words.get(k)).unwrap_or(plain(play)[part]));
+                if let Some(c) = colors(ui, "one", now) {
+                    words.set(&key, hex(c));
+                }
+                if words.get(&key).is_some() && button(ui, "Same color as the others", SMALL).clicked() {
+                    words.set(&key, "");
+                }
+                return;
+            }
+        } else {
+            self.only_piece = false;
+        }
+        head(ui, "Color");
+        let now = parse_color(words.get(k).unwrap_or(plain(play)[part]));
+        if let Some(c) = colors(ui, "part", now) {
+            words.set(k, hex(c));
+        }
+        if part < WITH_PICTURE {
+            head(ui, "Finish");
+            let mut f = words.finish(part);
+            if choice(ui, "finish", &mut f, &FINISHES, w) {
+                words.set(&format!("fin-{k}"), f);
+            }
+            if button(ui, "Use this finish everywhere", SMALL).clicked() {
+                words.flag("gloss", false);
+                for p in &PARTS[..WITH_PICTURE] {
+                    words.set(&format!("fin-{}", p.0), f);
+                }
+            }
+            self.picture_on(ui, words, part, owner);
+            head(ui, "Pattern");
+            let was = words.pattern(part);
+            let mut n = was.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (kind, name) in PATTERNS {
+                    if button(ui, name, Look { on: n.0 == kind, ..SMALL }).clicked() {
+                        n.0 = kind.to_owned();
+                    }
+                }
+            });
+            if !n.0.is_empty() {
+                ui.add_space(4.0);
+                if let Some(c) = colors(ui, "paint", parse_color(&n.1)) {
+                    n.1 = hex(c);
+                }
+                line_of(ui, "Size", |ui, w| {
+                    slider(ui, &mut n.2, 0.3..=3.0, 1.0, w, "Pattern size");
+                });
+            }
+            if n != was {
+                words.set_pattern(part, &n);
+            }
+        }
+        if (2..7).contains(&part) {
+            head(ui, "When pressed");
+            let key = format!("lit-{k}");
+            let mut own = words.get(&key).is_some();
+            if choice(ui, "lit own", &mut own, &[(false, "Same light"), (true, "Its own color")], w) {
+                words.set(&key, if own { l.color.as_str() } else { "" });
+            }
+            if own
+                && let Some(c) = colors(ui, "lit part", parse_color(words.get(&key).unwrap_or(&l.color)))
+            {
+                words.set(&key, hex(c));
+            }
+        }
+        if part != 9 {
+            head(ui, "Shine by itself");
+            let key = format!("neon-{k}");
+            let mut v = words.number(&key, 0.0);
+            line_of(ui, "Brightness", |ui, w| {
+                if slider(ui, &mut v, 0.0..=1.0, 0.0, w, "Brightness").changed() {
+                    words.set(&key, if v > 0.01 { format!("{v:.2}") } else { String::new() });
+                }
+            });
+        }
+    }
+    fn picture_on(&mut self, ui: &mut Ui, words: &mut Words, part: usize, owner: Option<usize>) {
+        let k = PARTS[part].0;
+        let (pic, fit) = (format!("pic-{k}"), format!("fit-{k}"));
+        let have = words.get(&pic).is_some();
+        head(ui, "Picture or GIF");
+        ui.horizontal(|ui| {
+            if button(ui, if have { "Change…" } else { "Choose…" }, SMALL).clicked() {
+                let tx = self.files.0.clone();
+                let kinds = ("Pictures and GIFs", "*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp");
+                desktop_shell::pick_file(owner, "Choose a picture or GIF", Some(kinds), move |p| {
+                    let _ = tx.send((part, p));
+                    crate::wake();
+                });
+            }
+            if have && button(ui, "Remove", SMALL).clicked() {
+                words.set(&pic, "");
+                words.set(&fit, "");
+            }
+        });
+        if !have {
+            return;
+        }
+        let mut n = words.fit(k);
+        let was = n;
+        for (v, name, range, home) in [
+            (0, "Size", 0.2..=5.0, 1.0),
+            (1, "Left, right", -2.0..=2.0, 0.0),
+            (2, "Up, down", -2.0..=2.0, 0.0),
+            (3, "Turn", -180.0..=180.0, 0.0),
+        ] {
+            line_of(ui, name, |ui, w| {
+                slider(ui, &mut n[v], range, home, w, name);
+            });
+        }
+        if n != was {
+            words.set(&fit, format!("{:.2},{:.2},{:.2},{:.0}", n[0], n[1], n[2], n[3]));
+        }
     }
     fn designs(&mut self, ui: &mut Ui, l: &mut Layer, words: &mut Words, mine: &mut Vec<String>) {
         let all: Vec<(bool, String, String, String)> = mine
@@ -426,185 +845,78 @@ impl PadStudio {
             .filter_map(|m| m.split_once(' ').map(|(c, t)| (true, "Your look".to_owned(), c.to_owned(), t.to_owned())))
             .chain(DESIGNS.iter().map(|d| (false, d.0.to_owned(), d.1.to_owned(), d.2.to_owned())))
             .collect();
-        let model = match (words.has("playstation"), words.has("xbox"), self.play) {
-            (true, ..) | (_, false, true) => "playstation",
-            _ => "xbox",
-        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if button(ui, "Surprise me", SMALL).clicked() {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let (lit, look) = surprise(t.map_or(7, |t| t.as_nanos() as u64));
+                l.color = lit;
+                words.wear(&look);
+            }
+            let look = format!("{} {}", l.color, words.look());
+            let have = mine.contains(&look);
+            ui.add_enabled_ui(!have && mine.len() < 60, |ui| {
+                if button(ui, "Keep this look", SMALL).clicked() {
+                    mine.insert(0, look);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let model = if self.is_play(words) { "playstation" } else { "xbox" };
         // One new small picture each time keeps the window smooth.
         let mut room = true;
         let mut gone = None;
-        ui.style_mut().always_scroll_the_only_direction = true;
-        egui::ScrollArea::horizontal().id_salt("designs").auto_shrink([false, true]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.horizontal(|ui| {
-                for (i, (own, name, color, look)) in all.iter().enumerate() {
-                    let (rect, r) = ui.allocate_exact_size(vec2(126.0, 108.0), Sense::click());
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let on = words.wears(look) && l.color == *color;
-                    let back = if r.hovered() { HOVER } else { PANEL };
-                    ui.painter().rect_filled(rect, 7.0, back);
-                    if on {
-                        ui.painter().rect_stroke(rect, 7.0, pen(1.5, TEXT), egui::StrokeKind::Inside);
-                    }
-                    let text = format!("{model} {look}");
-                    if !self.small.contains_key(&text) && std::mem::take(&mut room)
-                        && let Some(Ok(v)) = &self.view
-                        && let Ok(px) = v.draw(&text, parse_color(color), false, true, 288)
-                    {
-                        if self.small.len() > 90 {
-                            self.small.clear();
-                        }
-                        self.small.insert(text.clone(), picture(ui.ctx(), None, 288, px));
-                    }
-                    if let Some(t) = self.small.get(&text) {
-                        let at = Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(110.0, 73.3));
-                        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                        ui.painter().image(t.id(), at, whole, Color32::WHITE);
-                    }
-                    let foot = pos2(rect.center().x, rect.bottom() - 14.0);
-                    line(ui.painter(), foot, egui::Align2::CENTER_CENTER, name, body(13.0), if on { TEXT } else { MUTED }, 118.0);
-                    focus_ring(ui, &r, 7.0);
-                    if r.clicked() {
-                        words.wear(look);
-                        l.color = color.clone();
-                    }
-                    if *own {
-                        right_menu(&r, |ui| {
-                            if item(ui, "Remove this look", Item { icon: "bin", red: true, ..Default::default() }) {
-                                gone = Some(i);
-                            }
-                        });
-                    }
+        let w = ((ui.available_width() - 10.0) / 2.0).floor();
+        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, (own, name, color, look)) in all.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(vec2(w, w * 0.667 + 30.0), Sense::click());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                if !ui.is_rect_visible(rect) {
+                    continue;
                 }
-            });
+                let on = words.wears(look) && l.color == *color;
+                let back = if r.hovered() { HOVER } else { PANEL };
+                ui.painter().rect_filled(rect, 7.0, back);
+                if on {
+                    ui.painter().rect_stroke(rect, 7.0, pen(1.5, TEXT), egui::StrokeKind::Inside);
+                }
+                let text = format!("{model} {look}");
+                if !self.small.contains_key(&text)
+                    && std::mem::take(&mut room)
+                    && let Some(Ok(v)) = &self.view
+                    && let Ok(px) = v.draw(&text, parse_color(color), false, true, 384)
+                {
+                    if self.small.len() > 90 {
+                        self.small.clear();
+                    }
+                    self.small.insert(text.clone(), picture(ui.ctx(), None, 384, px));
+                }
+                if let Some(t) = self.small.get(&text) {
+                    let pw = w - 24.0;
+                    let at = Rect::from_min_size(rect.min + vec2(12.0, 8.0), vec2(pw, pw / 1.5));
+                    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(t.id(), at, whole, Color32::WHITE);
+                }
+                let foot = pos2(rect.center().x, rect.bottom() - 15.0);
+                line(ui.painter(), foot, egui::Align2::CENTER_CENTER, name, body(14.0), if on { TEXT } else { MUTED }, w - 12.0);
+                focus_ring(ui, &r, 7.0);
+                if r.clicked() {
+                    words.wear(look);
+                    l.color = color.clone();
+                }
+                if *own {
+                    right_menu(&r, |ui| {
+                        if item(ui, "Remove this look", Item { icon: "bin", red: true, ..Default::default() }) {
+                            gone = Some(i);
+                        }
+                    });
+                }
+            }
         });
         if let Some(i) = gone {
             mine.remove(i);
         }
-    }
-    fn right(&mut self, ui: &mut Ui, l: &mut Layer, owner: Option<usize>) {
-        const MODEL: [(&str, &str); 3] = [("", "As connected"), ("xbox", "Xbox"), ("playstation", "PlayStation")];
-        let mut words = Words::read(&l.text);
-        let w = ui.available_width();
-        ui.spacing_mut().item_spacing.y = 6.0;
-        let head = |ui: &mut Ui, t: &str| {
-            ui.add_space(8.0);
-            label(ui, t, bold(14.0), TEXT);
-        };
-        let mut model = words.one_of(&MODEL);
-        if choice(ui, "model", &mut model, &MODEL, w) {
-            words.only(&MODEL, model);
-        }
-        let play = match model {
-            "" => self.play,
-            m => m == "playstation",
-        };
-        let normal = if play { &PLAY } else { &XBOX };
-        head(ui, "Parts");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (i, (k, ..)) in PARTS.iter().enumerate().filter(|(_, p)| play || !p.2) {
-                let name = part_name(i, play);
-                let c = parse_color(words.get(k).unwrap_or(normal[i]));
-                let (rect, r) = ui.allocate_exact_size(vec2((w - 6.0) / 2.0 - 0.5, 32.0), Sense::click());
-                let on = self.part == i;
-                r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name));
-                let p = ui.painter();
-                p.rect_filled(rect, 6.0, if on || r.hovered() { HOVER } else { PANEL });
-                let dot = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
-                p.rect_filled(dot, 4.0, shade(c));
-                p.rect_stroke(dot, 4.0, pen(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
-                line(p, pos2(rect.left() + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, name, body(14.0), if on { TEXT } else { MUTED }, 110.0);
-                focus_ring(ui, &r, 6.0);
-                if r.clicked() {
-                    self.part = i;
-                }
-            }
-        });
-        let part = if PARTS[self.part].2 && !play { 0 } else { self.part };
-        head(ui, &format!("{} color", part_name(part, play)));
-        let now = parse_color(words.get(PARTS[part].0).unwrap_or(normal[part]));
-        if let Some(c) = colors(ui, "part", now) {
-            words.set(PARTS[part].0, hex(c));
-        }
-        if part < WITH_PICTURE {
-            let (k, place) = (PARTS[part].0, part_name(part, play).to_lowercase());
-            let (pic, fit) = (format!("pic-{k}"), format!("fit-{k}"));
-            let have = words.get(&pic).is_some();
-            head(ui, &format!("Picture or GIF on the {place}"));
-            ui.horizontal(|ui| {
-                let small = Look { height: 30.0, ..Default::default() };
-                if button(ui, if have { "Change…" } else { "Choose…" }, small).clicked() {
-                    let tx = self.files.0.clone();
-                    let kinds = ("Pictures and GIFs", "*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp");
-                    desktop_shell::pick_file(owner, "Choose a picture or GIF", Some(kinds), move |p| {
-                        let _ = tx.send((part, p));
-                        crate::wake();
-                    });
-                }
-                let small = Look { height: 30.0, ..Default::default() };
-                if have && button(ui, "Remove", small).clicked() {
-                    words.set(&pic, "");
-                    words.set(&fit, "");
-                }
-            });
-            if have {
-                let mut n = words.fit(k);
-                let was = n;
-                for (v, name, range, home) in [
-                    (0, "Size", 0.2..=5.0, 1.0),
-                    (1, "Left, right", -2.0..=2.0, 0.0),
-                    (2, "Up, down", -2.0..=2.0, 0.0),
-                    (3, "Turn", -180.0..=180.0, 0.0),
-                ] {
-                    line_of(ui, name, |ui| {
-                        slider(ui, &mut n[v], range, home, w - 92.0, name);
-                    });
-                }
-                if n != was {
-                    words.set(&fit, format!("{:.2},{:.2},{:.2},{:.0}", n[0], n[1], n[2], n[3]));
-                }
-            }
-        }
-        head(ui, "Finish");
-        let mut gloss = words.has("gloss");
-        if choice(ui, "finish", &mut gloss, &[(false, "Matte"), (true, "Glossy")], w) {
-            words.flag("gloss", gloss);
-        }
-        head(ui, "Pattern on the shell");
-        let pattern = words.get("pattern").unwrap_or("").to_owned();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for (k, name) in PATTERNS {
-                let o = Look { on: pattern == k, height: 28.0, ..Default::default() };
-                if button(ui, name, o).clicked() {
-                    words.set("pattern", k);
-                }
-            }
-        });
-        if !pattern.is_empty()
-            && let Some(c) = colors(ui, "paint", parse_color(words.get("paint").unwrap_or("#ff5a26")))
-        {
-            words.set("paint", hex(c));
-        }
-        head(ui, "Lights");
-        note(ui, "What you press lights up in this color");
-        if let Some(c) = colors(ui, "lit", parse_color(&l.color)) {
-            l.color = hex(c);
-        }
-        for (k, name) in [("wave", "Wave over the shell with every press"), ("glow", "Glow around what you press"), ("trail", "Light around moving sticks")] {
-            let on = switch_row(ui, name, words.has(k));
-            words.flag(k, on);
-        }
-        head(ui, "In your clips");
-        l.bg = switch_row(ui, "Box behind it", l.bg);
-        let hide = switch_row(ui, "Hide after 5 seconds without a press", words.has("hide"));
-        words.flag("hide", hide);
-        ui.add_space(8.0);
-        l.text = words.text();
     }
 }
 
@@ -627,6 +939,34 @@ mod tests {
         w.only(&[("", ""), ("xbox", ""), ("playstation", "")], "playstation");
         assert_eq!(w.text(), "tilt=30 hide fit-shell=2,0.5,0,90 playstation");
         assert_eq!((w.number("tilt", 1.0), w.number("turn", 2.0)), (30.0, 2.0));
+    }
+    #[test]
+    fn a_part_keeps_its_own_words_and_old_looks_still_read() {
+        let mut w = Words::read("xbox pattern=camo paint=#112233 gloss sticks=#000000");
+        assert_eq!(w.pattern(0), ("camo".into(), "#112233".into(), 1.0));
+        assert_eq!((w.finish(0), w.finish(3)), ("glossy", "matte"));
+        w.set_pattern(0, &("dots".into(), "#445566".into(), 1.5));
+        w.set("fin-shell", "chrome");
+        w.set("one-a", "#ff0000");
+        assert_eq!(w.text(), "xbox gloss sticks=#000000 pat-shell=dots,#445566,1.50 fin-shell=chrome one-a=#ff0000");
+        assert_eq!((w.pattern(0).2, w.finish(0)), (1.5, "chrome"));
+        assert_eq!(w.look(), "gloss sticks=#000000 pat-shell=dots,#445566,1.50 fin-shell=chrome one-a=#ff0000");
+        w.plain_part(0);
+        w.plain_part(2);
+        assert_eq!(w.text(), "xbox gloss sticks=#000000");
+        w.set_pattern(0, &(String::new(), "#445566".into(), 1.0));
+        assert_eq!(w.pattern(0).0, "");
+        assert_eq!((piece_word(Some(2), 1), piece_word(Some(3), 1), piece_word(Some(2), 0)), (Some("a"), None, None));
+        assert_eq!((code("#0aFF10"), code("0aff10"), code("#0aff1"), code("ää11")), (Some([10, 255, 16]), Some([10, 255, 16]), None, None));
+    }
+    #[test]
+    fn zooming_keeps_the_place_under_the_pointer() {
+        let mut s = PadStudio::default();
+        s.zoom(2.0, (0.4, -0.2));
+        let [z, x, y] = s.near;
+        assert!((x + 0.4 / z - 0.4).abs() < 1e-5 && (y - 0.2 / z + 0.2).abs() < 1e-5);
+        s.zoom(0.1, (0.9, 0.9));
+        assert_eq!(s.near, [1.0, 0.0, 0.0]);
     }
     #[test]
     fn a_path_is_one_word_and_fits_the_recorder() {

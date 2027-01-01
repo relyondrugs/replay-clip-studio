@@ -19,7 +19,15 @@ cbuffer Pad : register(b0) {
     float4 place[27];    // middle and half size of what a picture covers: every bone, then every slot
     float4 pic[7];       // zoom, x, y, turn
     float4 pic2[7];      // shape of the picture, 0 for none
+    float4 finish[12];   // how rough (0 as the part is), how metallic, light of its own, size of its pattern
+    float4 pattern[7];   // rgb, kind
+    float4 press[12];    // the color it lights up in
+    float4 one[20];      // a color for one piece only, and whether it has one
+    float4 chosen[2];    // part, piece or -1, strength, how far everything else is dimmed
 };
+bool is_chosen(uint2 id, float4 c) { const uint s = id.x == 7 && c.x != 7 ? (id.y > 4 && id.y < 9 ? 4 : 2) : id.x == 11 ? 8 : id.x;
+    if (s == 8 && c.z > 0 && (c.x == 2 || c.x == 6) && c.y < 0) return true; // the logo sits on that button
+    return c.z > 0 && s == (uint)c.x && (c.y < 0 || id.y == (uint)c.y); }
 Texture2D<float> shade : register(t0);
 Texture2D pics[7] : register(t1);
 SamplerState smooth_s : register(s0);
@@ -32,7 +40,9 @@ V vs_pad(float4 p : POSITION, float4 n : NORMAL, float2 uv : TEXCOORD0, uint4 d 
     const float3 w = mul(bone[d.y], float4(rest, 1));
     o.pos = mul(float4(w, 1), view);
     o.n = mul((float3x3)bone[d.y], n.xyz);
-    o.w = w; o.rest = rest; o.uv = uv; o.id = d.xy; o.c = color[d.x].rgb;
+    o.w = w; o.rest = rest; o.uv = uv; o.id = d.xy; 
+    const float3 whole = color[d.x].rgb;
+    o.c = lerp(whole, one[d.y].rgb, one[d.y].a * (d.x > 1 && d.x < 6 ? 1.0 : 0.0));
     const float4 g = d.x == 2 || d.x == 3 || d.x == 5 ? place[d.y] : place[20 + min(d.x, 6)];
     o.q = (d.x == 5 ? float2(rest.x, rest.y - rest.z) : rest.xy) - g.xy; o.half_size = g.zw;
     return o;
@@ -44,8 +54,7 @@ float noise(float2 p) {
     return lerp(lerp(hash(i), hash(i + float2(1, 0)), f.x), lerp(hash(i + float2(0, 1)), hash(i + 1), f.x), f.y);
 }
 float edge(float d) { float w = fwidth(d); return smoothstep(-w, w, d); }
-float cover(float2 p) {
-    int k = (int)paint.w;
+float cover(float2 p, int k) {
     if (k == 1) { return edge(0.22 - abs(frac((p.x + p.y * 0.6) * 2.6) - 0.5)); }                    // stripes
     if (k == 2) { float n = noise(p * 4.5) * 0.65 + noise(p * 10 + 7) * 0.35; return edge(n - 0.52); } // camo
     if (k == 3) { float2 q = p * 17; float2 c = frac(q) - 0.5; bool odd = frac((floor(q.x) + floor(q.y)) * 0.5) > 0.25;
@@ -92,7 +101,7 @@ float4 ps_pad(V i) : SV_Target {
     const uint slot = i.id.x, part = i.id.y;
     const bool mark = slot == 7 || slot == 8, flat_mark = mark || slot == 11;
     float3 base = i.c;
-    if (slot == 0 && paint.w > 0) base = lerp(base, paint.rgb, cover(i.rest.xy));
+    [branch] if (slot < 7 && pattern[slot].w > 0) base = lerp(base, pattern[slot].rgb, cover((slot == 5 ? float2(i.rest.x, i.rest.y - i.rest.z) : i.rest.xy) / finish[slot].w, (int)pattern[slot].w));
     float shown = 0;
     if (slot < 7) {
         // The picture fills its part whatever its shape, like a phone's wallpaper.
@@ -108,7 +117,7 @@ float4 ps_pad(V i) : SV_Target {
         }
     }
     base = lin(base);
-    const float3 glow_c = lin(lit.rgb);
+    const float3 glow_c = lin(press[slot].rgb), wave_c = lin(lit.rgb);
     const float on = held[part].y;
     if (mark) base = lerp(base, lin(contrast.rgb), on);
     else if (slot != 10 && slot != 11 && part != 0) base = lerp(base, glow_c, on);
@@ -118,7 +127,8 @@ float4 ps_pad(V i) : SV_Target {
     // 0 shell, 1 grips, 2 buttons, 3 sticks, 4 d-pad, 5 triggers, 6 middle ...
     static const float rough_of[12] = { 0.46, 0.56, 0.24, 0.66, 0.30, 0.38, 0.34, 0.3, 0.3, 0.3, 0.9, 0.3 };
     float rough = rough_of[slot];
-    if (fx.w > 0 && slot != 3 && slot != 10) rough = 0.10;
+    if (finish[slot].x > 0) rough = finish[slot].x;
+    const float metal = finish[slot].y;
     const float3 nx = ddx(n), ny = ddy(n);
     rough = sqrt(saturate(rough * rough + min(0.5 * (dot(nx, nx) + dot(ny, ny)), 0.12)));
     const float ao = flat_mark ? 1 : shade.Sample(smooth_s, i.uv);
@@ -129,18 +139,19 @@ float4 ps_pad(V i) : SV_Target {
     float3 light = lerp(float3(0.10, 0.105, 0.12), float3(0.36, 0.37, 0.40), n.y * 0.5 + 0.5) + 0.16 * saturate(n.z);
     light += float3(0.78, 0.765, 0.74) * saturate(dot(n, key) * 0.85 + 0.15);
     light += float3(0.13, 0.145, 0.17) * saturate(dot(n, side)) + float3(0.11, 0.105, 0.10) * saturate(dot(n, other));
-    float3 c = base * light * deep;
+    float3 c = base * light * deep * (1 - metal * 0.9);
     // ... and light that is mirrored. Fitted for plastic.
     const float nv = saturate(dot(n, v));
     const float4 k = rough * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
     const float a = min(k.x * k.x, exp2(-9.28 * nv)) * k.x + k.y;
-    const float mirror = 0.04 * (-1.04 * a + k.z) + (1.04 * a + k.w);
+    const float3 mirror = lerp(0.04, base * 0.9 + 0.1, metal) * (-1.04 * a + k.z) + (1.04 * a + k.w);
     const float open = saturate(pow(nv + ao, exp2(-16 * rough - 1)) - 1 + ao);
-    c += studio(reflect(-v, n), rough * rough) * mirror * open * (flat_mark ? 0.4 : 1);
+    c += studio(reflect(-v, n), rough * rough) * mirror * open * (1 + metal * 0.5) * (flat_mark ? 0.4 : 1);
     // The fine grain of matte plastic, only where it can be seen.
-    if (slot < 2 && fx.w == 0) { const float2 g = i.rest.xy * 330; c *= 1 + (noise(g) - 0.5) * 0.07 * saturate(1.3 - fwidth(g.x)); }
+    if (slot < 2 && finish[slot].x == 0) { const float2 g = i.rest.xy * 330; c *= 1 + (noise(g) - 0.5) * 0.07 * saturate(1.3 - fwidth(g.x)); }
 
     // Light of its own.
+    c = lerp(c, base * (0.75 + 0.35 * nv) + c * 0.2, finish[slot].z);
     if (slot == 6) c = lerp(c, base * 0.95 + c * 0.25, shown * 0.7); // the touchpad is a small screen
     if (mark) c = lerp(c, lin(contrast.rgb), on * 0.6);
     else if (part != 0 && slot != 10 && slot != 11) c = lerp(c, glow_c * (0.70 + 0.35 * nv) + c * 0.15, on * 0.75);
@@ -156,13 +167,32 @@ float4 ps_pad(V i) : SV_Target {
             const float2 q = i.rest.xy - stick[s].xy; const float far = length(stick[s].zw), d = length(q);
             if (far > 0.05) shine += fx.z * far * 1.3 * exp(-pow((d - 0.19) * 13, 2)) * pow(saturate(dot(q / max(d, 1e-4), stick[s].zw / far)), 3);
         }
-        c += glow_c * shine;
+        c += wave_c * shine;
     }
+    // In the editor: the chosen part stays as it is while the others step back.
+    if (chosen[0].w > 0 && !is_chosen(i.id, chosen[0])) c = lerp(c, dot(c, float3(0.3, 0.6, 0.1)) * 0.4, chosen[0].w);
     // Bright places roll off instead of clipping.
     c = c < 0.7 ? c : 0.7 + 0.3 * (1 - exp(-(c - 0.7) / 0.3));
     c = pow(saturate(c), 1 / 2.2) + (hash(i.pos.xy) - 0.5) / 255;
     return float4(saturate(c) * lit.w, lit.w);
 }
+// The line around a chosen part: once to mark where it is, then a little larger beside that.
+struct O { float4 pos : SV_Position; nointerpolation uint2 id : TEXCOORD0; };
+O vs_mark(float4 p : POSITION, float4 n : NORMAL, float2 uv : TEXCOORD0, uint4 d : BLENDINDICES) { // the same points as vs_pad, in the same order
+    O o; o.pos = mul(float4(mul(bone[d.y], float4(p.xyz * (32767.0 / 30000.0), 1)), 1), view); o.pos.z -= 0.0004 * o.pos.w; o.id = d.xy;
+    if (!is_chosen(d.xy, chosen[(uint)eye.w])) o.pos = float4(0, 0, -1, 1);
+    return o;
+}
+O vs_line(float4 p : POSITION, float4 n : NORMAL, float2 uv : TEXCOORD0, uint4 d : BLENDINDICES) {
+    O o = vs_mark(p, n, uv, d);
+    const float3 m = mul((float3x3)bone[d.y], n.xyz);
+    const float l = length(m.xy);
+    if (l > 0.02) o.pos.xy += m.xy / l * size.w * 2 / size.xy * o.pos.w;
+    o.pos.z -= 0.006 * o.pos.w;
+    return o;
+}
+void ps_mark(O i) {}
+float4 ps_line(O i) : SV_Target { const float a = chosen[(uint)eye.w].z; return float4(a, a, a, a); }
 float4 vs_box(uint i : SV_VertexID) : SV_Position { return float4((i & 1) * 4.0 - 1, (i >> 1) * -4.0 + 1, 0.999, 1); }
 float4 ps_box(float4 p : SV_Position) : SV_Target {
     const float r = size.y * 0.06; const float2 q = abs(p.xy - size.xy * 0.5) - size.xy * 0.5 + r;
@@ -170,17 +200,17 @@ float4 ps_box(float4 p : SV_Position) : SV_Target {
     return float4(0, 0, 0, a);
 }
 // A soft halo over and around what is pressed.
-struct H { float4 pos : SV_Position; float2 q : TEXCOORD0; nointerpolation float a : TEXCOORD1; };
+struct H { float4 pos : SV_Position; float2 q : TEXCOORD0; nointerpolation float a : TEXCOORD1; nointerpolation float3 c : COLOR0; };
 H vs_halo(uint v : SV_VertexID, uint n : SV_InstanceID) {
     H o; const float2 q = float2(v & 1, v >> 1) * 2 - 1; const uint b = n + 1;
-    o.a = held[b].y * fx.y; o.q = q;
+    o.a = held[b].y * fx.y; o.q = q; o.c = press[b > 8 && b < 13 ? 5 : b > 4 && b < 9 ? 4 : b == 13 || b == 14 ? 3 : 2].rgb;
     const float4 m = mul(float4(mul(bone[0], float4(held[b].z, held[b].w, 0.34, 1)), 1), view);
     o.pos = o.a > 0.01 ? float4(m.xy + q * float2(0.155, 0.155 * size.x / size.y) * m.w, 0.0 * m.w, m.w) : float4(0, 0, 0, 0);
     return o;
 }
 float4 ps_halo(H i) : SV_Target {
     const float d = length(i.q); const float a = pow(saturate(1 - d), 2.2) * i.a * 0.75 * lit.w;
-    return float4(lit.rgb * a, a * 0.35);
+    return float4(i.c * a, a * 0.35);
 }
 )HLSL";
 
@@ -188,8 +218,10 @@ float4 ps_halo(H i) : SV_Target {
 struct PadLook {
     static constexpr int SLOTS = 12;
     uint32_t color[SLOTS]{};
-    uint32_t paint = 0xFF5A26, lit = 0xFF5A26;
-    int pattern = 0;
+    uint32_t lit = 0xFF5A26;
+    struct Finish { float rough = 0, metal = 0, neon = 0, size = 1; int pattern = 0; uint32_t paint = 0xFF5A26; } finish[SLOTS];
+    uint32_t press[SLOTS]{}, one[20]{}; bool has_one[20]{};
+    float chosen[2][4]{}, zoom = 1, at_x = 0, at_y = 0; // only for the editor
     bool gloss = false, wave = false, glow = false, trail = false, box = false;
     float tilt = 18, turn = 0;
     static constexpr int PICS = 7; // the parts that can have a picture of their own
@@ -219,6 +251,11 @@ struct PadLook {
         const uint32_t ps[SLOTS] = { 0xE9EAEE, 0x17181B, 0xDFE1E7, 0x1B1C20, 0xDFE1E7, 0x1D1E22, 0x1F2125, 0x5A5F6B, 0xF4F2EE, 0xFF5A26, 0x08090A, 0xFF5A26 };
         PadLook p; p.lit = lit; p.box = box;
         std::copy_n(sony ? ps : xb, SLOTS, p.color);
+        std::fill_n(p.press, SLOTS, lit);
+        static const char* const pieces[20] = { "", "a", "b", "x", "y", "up", "down", "left", "right", "lb", "rb", "lt", "rt", "ls", "rs", "view", "menu", "", "", "" };
+        auto split = [](const std::string& s) { std::vector<std::string> o; std::istringstream i(s); std::string t; while (std::getline(i, t, ',')) o.push_back(t); return o; };
+        auto kind = [](const std::string& s) { for (int i = 1; i < int(std::size(kinds)); ++i) if (s == kinds[i]) return i; return 0; };
+        std::string finishes[SLOTS];
         std::istringstream in(text); std::string w;
         while (in >> w) {
             const size_t eq = w.find('=');
@@ -229,8 +266,19 @@ struct PadLook {
                 continue;
             }
             for (int i = 0; i < 10; ++i) if (k == names[i]) p.color[i] = hex(v, p.color[i]);
-            if (k == "paint") p.paint = hex(v, p.paint);
-            else if (k == "pattern") { for (int i = 1; i < int(std::size(kinds)); ++i) if (v == kinds[i]) p.pattern = i; }
+            const size_t dash = k.find('-');
+            int part = -1; // of words such as fin-shell
+            if (dash != std::string::npos) for (int i = 0; i < 10; ++i) if (k.substr(dash + 1) == names[i]) part = i;
+            if (k == "paint") p.finish[0].paint = hex(v, p.finish[0].paint);
+            else if (k == "pattern") p.finish[0].pattern = kind(v);
+            else if (k.rfind("one-", 0) == 0) { for (int i = 1; i < 17; ++i) if (k.substr(4) == pieces[i] && v.size() == 7) { p.one[i] = hex(v, p.one[i]); p.has_one[i] = true; } }
+            else if (part >= 0 && k.rfind("fin-", 0) == 0) finishes[part] = v;
+            else if (part >= 0 && k.rfind("neon-", 0) == 0) p.finish[part].neon = number(v, 0, 1, 0);
+            else if (part >= 0 && k.rfind("lit-", 0) == 0) p.press[part] = hex(v, p.press[part]);
+            else if (part >= 0 && k.rfind("pat-", 0) == 0) { const auto n = split(v); if (n.size() >= 2) {
+                auto& f = p.finish[part]; f.pattern = kind(n[0]); f.paint = hex(n[1], f.paint); if (n.size() > 2) f.size = number(n[2], 0.25f, 4, 1); } }
+            else if (k == "chosen" || k == "over") { const auto n = split(v); float* c = p.chosen[k == "over"]; for (size_t i = 0; i < n.size() && i < 4; ++i) c[i] = number(n[i], -1, 30, 0); }
+            else if (k == "zoom") { const auto n = split(v); if (n.size() == 3) { p.zoom = number(n[0], 1, 8, 1); p.at_x = number(n[1], -1, 1, 0); p.at_y = number(n[2], -1, 1, 0); } }
             else if (k == "tilt") p.tilt = number(v, -20, 70, p.tilt);
             else if (k == "turn") p.turn = number(v, -60, 60, 0);
             else if (k.rfind("pic-", 0) == 0) { for (int i = 0; i < PICS; ++i) if (k.substr(4) == names[i]) p.pic[i].path = plain(v); }
@@ -240,6 +288,13 @@ struct PadLook {
                 auto ok = [](float f, float lo, float hi, float other) { return std::isfinite(f) ? std::clamp(f, lo, hi) : other; };
                 p.pic[i].zoom = ok(n[0], 0.2f, 5, 1); p.pic[i].x = ok(n[1], -3, 3, 0); p.pic[i].y = ok(n[2], -3, 3, 0); p.pic[i].turn = ok(n[3], -180, 180, 0);
             } }
+        }
+        for (int i = 0; i < SLOTS; ++i) {
+            auto& f = p.finish[i]; const std::string& s = finishes[i];
+            if (s.empty() ? p.gloss && i != 3 && i != 10 : s == "glossy") f.rough = 0.10f;
+            else if (s == "satin") f.rough = 0.30f;
+            else if (s == "metal") { f.rough = 0.34f; f.metal = 1; }
+            else if (s == "chrome") { f.rough = 0.08f; f.metal = 1; }
         }
         return p;
     }
@@ -341,7 +396,8 @@ class PadModel {
     struct Point { int16_t p[4], n[4]; uint16_t uv[2]; uint8_t slot, bone, pad[2]; };
     struct Cb {
         float bone[BONES][12], view[16], color[PadLook::SLOTS][4], held[BONES][4], pulse[8][4], stick[2][4], lit[4], contrast[4],
-            paint[4], fx[4], eye[4], size[4], place[BONES + PadLook::PICS][4], pic[PadLook::PICS][4], pic2[PadLook::PICS][4];
+            paint[4], fx[4], eye[4], size[4], place[BONES + PadLook::PICS][4], pic[PadLook::PICS][4], pic2[PadLook::PICS][4],
+            finish[PadLook::SLOTS][4], pattern[PadLook::PICS][4], press[PadLook::SLOTS][4], one[BONES][4], chosen[2][4];
     };
     using M = std::array<float, 12>;
     struct V3 { float x, y, z; };
@@ -351,16 +407,16 @@ class PadModel {
     V3 center[BONES]{}, facing[BONES]{};
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11Buffer> vb, ib, cb;
-    ComPtr<ID3D11VertexShader> vs, vs_box, vs_halo; ComPtr<ID3D11PixelShader> ps, ps_box, ps_halo;
+    ComPtr<ID3D11VertexShader> vs, vs_box, vs_halo, vs_mark, vs_line; ComPtr<ID3D11PixelShader> ps, ps_box, ps_halo, ps_line;
     ComPtr<ID3D11InputLayout> layout;
-    ComPtr<ID3D11RasterizerState> rast; ComPtr<ID3D11DepthStencilState> depth_on, depth_off;
+    ComPtr<ID3D11RasterizerState> rast; ComPtr<ID3D11DepthStencilState> depth_on, depth_off, marking, beside;
     ComPtr<ID3D11BlendState> over; ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Texture2D> many, depth; ComPtr<ID3D11RenderTargetView> rtv; ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> shade; uint32_t shade_size = 0;
     PadPicture pics[PadLook::PICS];
     float place[BONES + PadLook::PICS][4]{};
     uint32_t w = 0, h = 0, samples = 0;
-    float fit = 1, off_x = 0, off_y = 0, fit_for[3] = { 999, 0, 0 }; // so it fills the picture however it is turned
+    float fit = 1, off_x = 0, off_y = 0, fit_for[6] = { 999, 0, 0, 1, 0, 0 }; // so it fills the picture however it is turned
     float held[BONES]{}; // eased
     float pulse[8][4]; int next = 0; uint32_t before = 0; int64_t at = 0;
 
@@ -389,7 +445,8 @@ class PadModel {
         return mul(turn({ 1, 0, 0 }, l.tilt * d), turn({ 0, 1, 0 }, l.turn * d));
     }
     void frame(const PadLook& l) {
-        if (fit_for[0] == l.tilt && fit_for[1] == l.turn && fit_for[2] == float(w)) return;
+        if (fit_for[0] == l.tilt && fit_for[1] == l.turn && fit_for[2] == float(w) && fit_for[3] == l.zoom && fit_for[4] == l.at_x && fit_for[5] == l.at_y) return;
+        fit_for[3] = l.zoom; fit_for[4] = l.at_x; fit_for[5] = l.at_y;
         fit_for[0] = l.tilt; fit_for[1] = l.turn; fit_for[2] = float(w);
         const M m = body(l); const float aspect = float(w) / h, sx = EYE / WIDE;
         float x0 = 9, x1 = -9, y0 = 9, y1 = -9;
@@ -400,6 +457,7 @@ class PadModel {
         }
         fit = 1.9f / std::max({ x1 - x0, (y1 - y0) * 1.02f, 1.2f });
         off_x = -(x0 + x1) / 2 * fit; off_y = -(y0 + y1) / 2 * fit;
+        fit *= l.zoom; off_x = (off_x - l.at_x) * l.zoom; off_y = (off_y - l.at_y) * l.zoom;
     }
     void bones(const PadLook& l, const PadPose& s, M* out) const {
         const M b = body(l);
@@ -417,7 +475,7 @@ class PadModel {
         for (int i : { LS, RS }) {
             const float x = s.stick[(i - LS) * 2], y = s.stick[(i - LS) * 2 + 1], reach = std::min(1.0f, std::sqrt(x * x + y * y));
             M m = in(i, 0.03f);
-            if (reach > 0.001f) m = mul(around(center[i], turn({ -y / std::sqrt(x * x + y * y), x / std::sqrt(x * x + y * y), 0 }, reach * 0.36f)), m);
+            if (reach > 0.001f) m = mul(around(center[i], turn({ -y / std::sqrt(x * x + y * y), x / std::sqrt(x * x + y * y), 0 }, reach * (sony ? 0.36f : 0.17f))), m);
             out[i] = mul(b, m);
         }
     }
@@ -492,6 +550,9 @@ class PadModel {
         hr_check(d->CreateInputLayout(in, 4, blob->GetBufferPointer(), blob->GetBufferSize(), &layout), "pad layout");
         blob = compile("vs_box", "vs_5_0"); hr_check(d->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vs_box), "vs_box");
         blob = compile("vs_halo", "vs_5_0"); hr_check(d->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vs_halo), "vs_halo");
+        blob = compile("vs_mark", "vs_5_0"); hr_check(d->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vs_mark), "vs_mark");
+        blob = compile("vs_line", "vs_5_0"); hr_check(d->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vs_line), "vs_line");
+        blob = compile("ps_line", "ps_5_0"); hr_check(d->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps_line), "ps_line");
         blob = compile("ps_pad", "ps_5_0"); hr_check(d->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps), "ps_pad");
         blob = compile("ps_box", "ps_5_0"); hr_check(d->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps_box), "ps_box");
         blob = compile("ps_halo", "ps_5_0"); hr_check(d->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps_halo), "ps_halo");
@@ -501,7 +562,12 @@ class PadModel {
         hr_check(d->CreateRasterizerState(&rd, &rast), "pad raster");
         D3D11_DEPTH_STENCIL_DESC dd{}; dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS;
         hr_check(d->CreateDepthStencilState(&dd, &depth_on), "pad depth");
-        dd.DepthEnable = FALSE; hr_check(d->CreateDepthStencilState(&dd, &depth_off), "pad depth off");
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO; dd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL; dd.StencilEnable = TRUE; dd.StencilReadMask = dd.StencilWriteMask = 255;
+        dd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS }; dd.BackFace = dd.FrontFace;
+        hr_check(d->CreateDepthStencilState(&dd, &marking), "pad mark");
+        dd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_NOT_EQUAL }; dd.BackFace = dd.FrontFace;
+        hr_check(d->CreateDepthStencilState(&dd, &beside), "pad line");
+        dd.StencilEnable = FALSE; dd.DepthEnable = FALSE; hr_check(d->CreateDepthStencilState(&dd, &depth_off), "pad depth off");
         D3D11_BLEND_DESC b{}; auto& t = b.RenderTarget[0]; t.BlendEnable = TRUE; t.SrcBlend = t.SrcBlendAlpha = D3D11_BLEND_ONE;
         t.DestBlend = t.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA; t.BlendOp = t.BlendOpAlpha = D3D11_BLEND_OP_ADD; t.RenderTargetWriteMask = 15;
         hr_check(d->CreateBlendState(&b, &over), "pad blend");
@@ -577,18 +643,24 @@ public:
         for (int i = 0; i < 2; ++i) { c.stick[i][0] = center[LS + i].x; c.stick[i][1] = center[LS + i].y; c.stick[i][2] = s.stick[i * 2]; c.stick[i][3] = s.stick[i * 2 + 1]; }
         rgba(c.lit, l.lit, opacity);
         rgba(c.contrast, 0.299f * c.lit[0] + 0.587f * c.lit[1] + 0.114f * c.lit[2] > 0.55f ? 0x101216 : 0xFFFFFF, 1);
-        rgba(c.paint, l.paint, float(l.pattern));
-        c.fx[0] = l.wave; c.fx[1] = l.glow; c.fx[2] = l.trail; c.fx[3] = l.gloss;
+        for (int i = 0; i < PadLook::SLOTS; ++i) {
+            const auto& f = l.finish[i]; c.finish[i][0] = f.rough; c.finish[i][1] = f.metal; c.finish[i][2] = f.neon; c.finish[i][3] = f.size;
+            if (i < PadLook::PICS) rgba(c.pattern[i], f.paint, float(f.pattern));
+            rgba(c.press[i], l.press[i], 1);
+        }
+        for (int i = 0; i < BONES; ++i) rgba(c.one[i], l.one[i], l.has_one[i] ? 1.0f : 0.0f);
+        memcpy(c.chosen, l.chosen, sizeof(c.chosen));
+        c.fx[0] = l.wave; c.fx[1] = l.glow; c.fx[2] = l.trail;
         c.eye[2] = EYE;
         memcpy(c.place, place, sizeof(place));
         for (int i = 0; i < PadLook::PICS; ++i) {
             const auto& p = l.pic[i]; c.pic2[i][0] = pics[i].srv ? pics[i].shape : 0;
             c.pic[i][0] = p.zoom; c.pic[i][1] = p.x; c.pic[i][2] = p.y; c.pic[i][3] = p.turn * 3.14159265f / 180;
         }
-        c.size[0] = float(w); c.size[1] = float(h); c.size[2] = l.box ? 0.62f : 0;
+        c.size[0] = float(w); c.size[1] = float(h); c.size[2] = l.box ? 0.62f : 0; c.size[3] = std::max(1.5f, w / 420.0f);
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
 
-        const float none[4]{}; ctx->ClearRenderTargetView(rtv.Get(), none); ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+        const float none[4]{}; ctx->ClearRenderTargetView(rtv.Get(), none); ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
         ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
         const D3D11_VIEWPORT vp{ 0, 0, float(w), float(h), 0, 1 }; ctx->RSSetViewports(1, &vp); ctx->RSSetState(rast.Get());
         ctx->VSSetConstantBuffers(0, 1, cb.GetAddressOf()); ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
@@ -607,6 +679,11 @@ public:
         ctx->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &zero); ctx->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
         ctx->OMSetDepthStencilState(depth_on.Get(), 0);
         ctx->VSSetShader(vs.Get(), nullptr, 0); ctx->PSSetShader(ps.Get(), nullptr, 0); ctx->DrawIndexed(n_corners, 0, 0);
+        for (int i = 0; i < 2; ++i) if (l.chosen[i][2] > 0) {
+            c.eye[3] = float(i); ctx->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
+            ctx->OMSetDepthStencilState(marking.Get(), UINT(i + 1)); ctx->VSSetShader(vs_mark.Get(), nullptr, 0); ctx->PSSetShader(nullptr, nullptr, 0); ctx->DrawIndexed(n_corners, 0, 0);
+            ctx->OMSetDepthStencilState(beside.Get(), UINT(i + 1)); ctx->VSSetShader(vs_line.Get(), nullptr, 0); ctx->PSSetShader(ps_line.Get(), nullptr, 0); ctx->DrawIndexed(n_corners, 0, 0);
+        }
         if (l.glow) {
             ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); ctx->OMSetDepthStencilState(depth_off.Get(), 0);
             ctx->VSSetShader(vs_halo.Get(), nullptr, 0); ctx->PSSetShader(ps_halo.Get(), nullptr, 0); ctx->DrawInstanced(4, HOME, 0, 0);
@@ -618,7 +695,7 @@ public:
         ctx->OMSetRenderTargets(1, &no_rt, nullptr); ctx->OMSetDepthStencilState(nullptr, 0); ctx->PSSetShaderResources(0, UINT(std::size(no_sr)), no_sr);
         ctx->IASetVertexBuffers(0, 1, &no_vb, &zero, &zero); ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0); ctx->IASetInputLayout(nullptr);
     }
-    /// The part at a place of the picture, both from 0 to 1; -1 beside the controller.
+    /// The part and, 256 times, the piece at a place of the picture, both from 0 to 1; -1 beside the controller.
     int pick(const PadLook& l, float px, float py) const {
         if (!points) return -1;
         const M m = body(l); const float aspect = float(w) / h, sx = EYE / WIDE;
@@ -628,7 +705,7 @@ public:
             const V3 q = put(m, { points[i].p[0] / 30000.0f, points[i].p[1] / 30000.0f, points[i].p[2] / 30000.0f });
             p[i] = { q.x * sx / (EYE - q.z), q.y * sx * aspect / (EYE - q.z), q.z };
         }
-        float best = -1e9f; int slot = -1;
+        float best = -1e9f; int slot = -1, piece = 0;
         for (uint32_t i = 0; i + 2 < n_corners; i += 3) {
             const V3 &a = p[corners[i]], &b = p[corners[i + 1]], &c = p[corners[i + 2]];
             const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -636,9 +713,11 @@ public:
             const float u = ((b.x - tx) * (c.y - ty) - (c.x - tx) * (b.y - ty)) / area, v = ((c.x - tx) * (a.y - ty) - (a.x - tx) * (c.y - ty)) / area;
             if (u < 0 || v < 0 || u + v > 1) continue;
             const float z = u * a.z + v * b.z + (1 - u - v) * c.z;
-            if (z > best) { best = z; slot = points[corners[i]].slot; }
+            if (z > best) { best = z; slot = points[corners[i]].slot; piece = points[corners[i]].bone; }
         }
-        return slot == 11 ? 8 : slot == 10 ? 1 : slot;
+        if (slot < 0) return -1;
+        if (slot == 7) slot = piece >= UP && piece <= RIGHT ? 4 : 2; // a mark belongs to its button
+        return (slot == 11 ? 8 : slot == 10 ? 1 : slot) + piece * 256;
     }
 };
 

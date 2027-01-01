@@ -52,7 +52,7 @@ To test, build with `--features desktop-ui,package,update-test`. `REPLAY_TEST_VE
 
 The program runs twice. The first copy owns the tray, shortcuts and recorder and never opens a window. It starts the second with `--window`, and they talk over private pipes (`src/compositor_remote.rs`, `examples/support/window_link.rs`). Closing the window ends the second copy.
 
-- `native/engine-src`: the recorder in C++ (Windows Graphics Capture, Direct3D 11, Media Foundation, WASAPI). `build.bat`, then `python install.py`, which updates the pinned hash.
+- `native/engine-src`: the recorder in C++ (Windows Graphics Capture, Direct3D 11, Media Foundation, WASAPI). `build.bat`, then `python install.py`, which updates the pinned hash. `camera` in it is the virtual camera, a DirectShow source with its own `build.bat`; run that one first.
 - `crates/checked-engine`: loads the recorder. `src/compositor_runtime.rs`: its worker.
 - `examples/rust_desktop.rs` and `examples/support/`: the app. `page_*.rs` are the pages, `live_studio.rs` scenes and sources, `games.rs` the chosen game and keeping replay on.
 - `src/game_finder.rs`: the game list and which programs belong to it. Add a game there.

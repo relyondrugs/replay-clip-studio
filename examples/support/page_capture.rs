@@ -2,6 +2,7 @@
 //! sources, sound and the replay buffer along the bottom.
 use super::*;
 use pad_studio::PadStudio;
+use camera_setup::CameraSetup;
 use live_studio::{Row, Shape, display_label, kind_title, list_windows};
 use replay_clip_core::{
     audio_devices::{AudioDevice, AudioFlow},
@@ -69,6 +70,10 @@ impl Lists {
     fn cameras(&mut self) -> Vec<CameraTarget> {
         if self.due(2, 8) {
             self.cameras = camera_targets::list().unwrap_or_default();
+            #[cfg(feature = "ui-script")]
+            if std::env::var_os("REPLAY_STUDIO_FAKE_CAMERA").is_some() {
+                self.cameras = vec![CameraTarget { id: "test".into(), name: "Test camera".into() }];
+            }
         }
         self.cameras.clone()
     }
@@ -97,6 +102,13 @@ enum Dialog {
         marked: bool,
         pads: Box<PadStudio>,
     },
+    Camera {
+        key: u64,
+        marked: bool,
+        ask: Box<CameraSetup>,
+    },
+    /// Before the virtual camera is added to Windows for the first time.
+    FirstCamera,
     Web {
         key: u64,
         url: String,
@@ -1557,9 +1569,14 @@ impl App {
             Kind::Display => submenu(ui, "Choose screen", Item::default(), |ui| {
                 self.screen_items(ui, bind)
             }),
-            Kind::Camera => submenu(ui, "Choose camera", Item::default(), |ui| {
-                self.camera_items(ui, bind)
-            }),
+            Kind::Camera => {
+                submenu(ui, "Choose camera", Item::default(), |ui| {
+                    self.camera_items(ui, bind)
+                });
+                if pick(ui, "Camera settings…") {
+                    self.open_source_settings(row.key);
+                }
+            }
             Kind::Image | Kind::Media => {
                 if pick(ui, "Choose file…") {
                     self.studio.pick_file(self.hwnd, row.key);
@@ -1595,6 +1612,7 @@ impl App {
         self.stage.dialog = match r.layer.kind {
             Kind::Text => Some(Dialog::Text { key, marked: false }),
             Kind::Pad => Some(Dialog::Pad { key, marked: false, pads: Default::default() }),
+            Kind::Camera => Some(Dialog::Camera { key, marked: false, ask: Default::default() }),
             Kind::Browser => Some(Dialog::Web {
                 key,
                 url: r.url.clone(),
@@ -1607,15 +1625,23 @@ impl App {
     }
 
     // ---------------------------------------------------------------- dialogs
-    fn capture_dialog(&mut self, ctx: &egui::Context) {
+    pub(crate) fn capture_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.stage.dialog.take() else {
             return;
         };
+        if let Dialog::FirstCamera = d {
+            if !self.first_camera(ctx) {
+                self.stage.dialog = Some(d);
+            }
+            return;
+        }
         let key = match &d {
+            Dialog::FirstCamera => return,
             Dialog::Place { key, .. }
             | Dialog::Color { key, .. }
             | Dialog::Text { key, .. }
             | Dialog::Pad { key, .. }
+            | Dialog::Camera { key, .. }
             | Dialog::Web { key, .. } => *key,
         };
         let Some(row) = self.studio.row(key).cloned() else {
@@ -1824,6 +1850,26 @@ impl App {
                     if let Some(r) = studio.row_mut(key) {
                         r.layer = l;
                         r.bind(Source::Text, String::new());
+                    }
+                    studio.changed();
+                }
+                close
+            }
+            Dialog::FirstCamera => true,
+            Dialog::Camera { marked, ask, .. } => {
+                let mut l = row.layer.clone();
+                let link = match &row.source {
+                    Some(Source::Camera(c)) => Some(c.id.clone()),
+                    _ => None,
+                };
+                let problem = studio.problems.iter().find(|p| p.0 == key).map(|p| p.1.clone());
+                let close = ask.show(ctx, &mut l, link.as_deref(), problem.as_deref(), studio.texture.as_ref());
+                if l != row.layer {
+                    if !std::mem::replace(marked, true) {
+                        studio.mark();
+                    }
+                    if let Some(r) = studio.row_mut(key) {
+                        r.layer = l;
                     }
                     studio.changed();
                 }
@@ -2922,7 +2968,68 @@ impl App {
         if b.clicked() {
             self.toggle_recording();
         }
+        if ui.available_height() >= 34.0 {
+            let on = self.studio.camera;
+            let b = button(
+                ui,
+                if on { "Stop virtual camera" } else { "Start virtual camera" },
+                Look { icon: "cam", on, height: 34.0, width: w, ..Default::default() },
+            );
+            if b.clicked() {
+                self.toggle_camera();
+            }
+            b.on_hover_text(self.camera_about());
+        }
     }
+    /// What the virtual camera does at this moment.
+    pub(crate) fn camera_about(&self) -> &'static str {
+        match self.studio.status().filter(|_| self.studio.camera).map(|s| s.camera.1) {
+            Some(true) => "On. A program is showing your scene",
+            Some(false) => "On. Pick Replay Clip Studio Camera in Discord, Zoom or your browser",
+            None => "Shows your scene as a webcam in Discord, Zoom or your browser",
+        }
+    }
+    pub(crate) fn toggle_camera(&mut self) {
+        if self.studio.camera {
+            self.studio.camera = false;
+        } else if desktop_shell::camera::installed().is_none() {
+            self.stage.dialog = Some(Dialog::FirstCamera);
+        } else {
+            self.start_camera();
+        }
+        wake();
+    }
+    fn start_camera(&mut self) {
+        // Again each time, so that a new version of the app brings its own.
+        match desktop_shell::camera::add(&camera_home()) {
+            Ok(()) => self.studio.camera = true,
+            Err(e) => self.note = Some(format!("Virtual camera not added: {e}")),
+        }
+    }
+    /// True when it is answered.
+    fn first_camera(&mut self, ctx: &egui::Context) -> bool {
+        let mut hit = None;
+        let close = dialog(ctx, "first-camera", "Virtual camera", 420.0, |ui| {
+            let text = "Discord, Zoom, browsers and most other 64-bit programs can show your scene as a webcam.\n\nThis adds \u{201c}Replay Clip Studio Camera\u{201d} to your Windows account. You can take it away again in Settings, Recording.\n\nA program that is already open may need a restart to see it.";
+            ui.add(egui::Label::new(egui::RichText::new(text).size(14.0).color(MUTED)).wrap());
+            hit = dialog_buttons(ui, &[("Cancel", false), ("Add and start", true)]);
+            hit.is_some()
+        });
+        if hit == Some(1) {
+            self.start_camera();
+            wake();
+        }
+        close
+    }
+}
+/// Beside the recorder that the app unpacked.
+pub(crate) fn camera_home() -> std::path::PathBuf {
+    #[cfg(feature = "ui-script")]
+    if let Some(p) = std::env::var_os("REPLAY_STUDIO_HOME") {
+        return std::path::PathBuf::from(p).join("app");
+    }
+    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    base.join("Replay Clip Studio Native").join("app")
 }
 
 /// The eight resize handles and the turn handle, on screen.

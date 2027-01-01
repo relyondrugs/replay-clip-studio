@@ -11,3 +11,4 @@ s = re.sub(r"const SHA256: \[u8;32\] = \[[^\]]*\]", f"const SHA256: [u8;32] = [{
 pin.write_bytes(s.encode())
 shutil.copyfile(new, root / "native/abi-v2/replay_compositor_v2.dll")
 print(len(data), hashlib.sha256(data).hexdigest())
+shutil.copyfile(root / "native/engine-src/out/replay_camera.dll", root / "native/abi-v2/replay_camera.dll")

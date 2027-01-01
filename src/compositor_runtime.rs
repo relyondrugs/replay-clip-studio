@@ -37,6 +37,7 @@ use std::{
 };
 
 pub use replay_release_engine::{
+    camera_info,
     gate::{Blend, FitMode, Layer, LayerKind as Kind, Profile, Transition},
     native_ui::{PreviewFrame, RecordingPhase, ReplayPhase},
 };
@@ -135,6 +136,8 @@ enum Command {
     Meters(bool),
     /// The person asked to hear-check the chosen devices without recording.
     Listen(bool),
+    /// The virtual camera that other programs can show.
+    CameraOut(bool),
     Arm(Profile),
     Record(Profile),
     RecordStop,
@@ -184,6 +187,8 @@ pub struct Status {
     pub sources: Vec<(String, u32, u32, String)>,
     /// Graphics cards in this computer: id and name.
     pub cards: Vec<(String, String)>,
+    /// The virtual camera is on, and a program is showing it.
+    pub camera: (bool, bool),
 }
 impl Status {
     pub fn busy(&self) -> bool {
@@ -234,6 +239,7 @@ impl Shared {
         Self {
             state: Mutex::new(State {
                 status: Status {
+                    camera: (false, false),
                     replay: ReplayPhase::Idle,
                     recording: RecordingPhase::Idle,
                     can_save: false,
@@ -389,6 +395,10 @@ impl Session {
     /// button press, never by itself. Off closes them unless something records.
     pub fn listen(&self, on: bool) {
         self.send(Command::Listen(on));
+    }
+    /// Only for a button press: the picture can then be shown by other programs.
+    pub fn camera_out(&self, on: bool) {
+        self.send(Command::CameraOut(on));
     }
     /// Reads sound levels about 60 times a second while on, once a second while off.
     pub fn meters(&self, on: bool) {
@@ -977,6 +987,10 @@ impl Worker<'_> {
                 self.engine
                     .command(self.ui.gate_mut(), EngineCommand::Watch(on))?;
             }
+            Command::CameraOut(on) => {
+                self.engine
+                    .command(self.ui.gate_mut(), EngineCommand::CameraOut(on))?;
+            }
             Command::Meters(on) => {
                 self.meters = on;
             }
@@ -1394,6 +1408,7 @@ impl Worker<'_> {
                         recorded_ms: n("recMs"),
                     };
                 }
+                s.status.camera = (v["cameraOut"] == true, v["cameraSeen"] == true);
                 let mut sources = read_sources(&v["sources"]);
                 for (id, _, _, why) in &mut sources {
                     *why = plain_reason(why);

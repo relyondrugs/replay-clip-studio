@@ -190,6 +190,32 @@ pub struct PadShare{
 impl PadShare{pub const THERE:u64=1<<48;pub const SONY:u64=1<<49;}
 /// Lives as long as the program, so the recorder may always look at it.
 pub static PAD:PadShare=PadShare{keys:std::sync::atomic::AtomicU64::new(0),sticks:std::sync::atomic::AtomicU64::new(0),asked:std::sync::atomic::AtomicU64::new(0)};
+/// What a camera offers, as JSON: `modes` [width, height, frames, per seconds, format] and
+/// `knobs`. Opens the camera for a moment, so only for a person who asked. May block.
+pub fn camera_info(link:&str)->R<String>{
+ type Info=unsafe extern "C" fn(*const c_char,u32,*mut *mut c_char)->i32;
+ let path=shim_path()?;
+ let pinned=shim_integrity::pin_checked_shim(&path)?;
+ let lib=unsafe{Library::load_with_flags(&path,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32)}.map_err(|e|e.to_string())?;
+ drop(pinned);
+ let why=|e:libloading::Error|e.to_string();
+ // SAFETY: the pinned library exports these with exactly these types.
+ unsafe{
+  let info:Info=*lib.get(b"rc_v2_camera_info\0").map_err(why)?;
+  let free:Free=*lib.get(b"rc_v2_free_string\0").map_err(why)?;
+  let error:ErrorCopy=*lib.get(b"rc_v2_copy_last_error\0").map_err(why)?;
+  let mut raw=std::ptr::null_mut();
+  let code=info(link.as_ptr().cast(),link.len() as u32,&mut raw);
+  if code==0&&!raw.is_null(){
+   let text=std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+   free(raw);
+   return Ok(text)
+  }
+  let mut b=[0u8;1024];
+  error(b.as_mut_ptr().cast(),b.len() as u32);
+  Err(String::from_utf8_lossy(b.split(|c|*c==0).next().unwrap_or_default()).into_owned())
+ }
+}
 /// One controller by itself, drawn by the recorder's own code, for the window where it
 /// is customized. No recorder runs for it. Keep it on one thread.
 pub struct PadView{
@@ -222,10 +248,11 @@ impl PadView{
   unsafe{(self.error)(b.as_mut_ptr().cast(),b.len() as u32)};
   Err(String::from_utf8_lossy(b.split(|c|*c==0).next().unwrap_or_default()).into_owned())
  }
- /// The part at a place from 0 to 1 of the last picture, and whether it is the PlayStation one.
- pub fn part(&self,x:f32,y:f32)->Option<(usize,bool)>{
+ /// The part at a place from 0 to 1 of the last picture, the single piece of it, and
+ /// whether it is the PlayStation one.
+ pub fn part(&self,x:f32,y:f32)->Option<(usize,usize,bool)>{
   let n=unsafe{(self.pick)(x,y)};
-  (n>=0).then(||(n as usize%100,n>=100))
+  (n>=0).then(||(n as usize&255,(n as usize>>8)&255,n>=65536))
  }
 }
 impl Drop for PadView{fn drop(&mut self){unsafe{(self.close)()}}}

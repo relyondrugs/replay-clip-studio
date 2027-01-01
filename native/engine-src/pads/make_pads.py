@@ -140,8 +140,41 @@ for bone in (LS, RS):  # the way the stick stands, and the point it turns around
     top = [v for v in vs if v.z > hi - (hi - lo) * 0.12]
     low = [v for v in vs if v.z < lo + (hi - lo) * 0.12]
     t, l = sum(top, Vector()) / len(top), sum(low, Vector()) / len(low)
-    way = (t - l).normalized() if KIND == "xb" else Vector((0, 0, 1))
-    CENTER[bone], FACING[bone] = tuple(l - way * 0.03), tuple(way)
+    way, turns_at = Vector((0, 0, 1)), l - Vector((0, 0, 0.03))
+    if KIND == "xb":
+        # It is round, so the way it stands is the one direction that differs from the others.
+        pts = np.array([tuple(v) for v in vs])
+        pts = np.unique(pts.round(4), axis=0)
+        mid = (pts.max(0) + pts.min(0)) / 2
+        for _ in range(4):  # the middle of its rings, whatever number of points they have
+            sizes, axes = np.linalg.eigh(np.cov((pts - mid).T))
+            best = 0 if sizes[1] - sizes[0] > sizes[2] - sizes[1] else 2
+            d = axes[:, best] * np.sign(axes[2, best])
+            side = (pts - mid) - np.outer((pts - mid) @ d, d)
+            far = side[(pts - mid) @ d > 0.03]  # the cap is whole all around
+            mid = mid + (far.max(0) + far.min(0)) / 2
+        way = Vector(d).normalized()
+        mid = Vector(mid)
+        along = lambda v: (v - mid).dot(way)
+        off = lambda v: (v - mid) - way * along(v)
+        # The skirt becomes part of a ball around the point it turns on, so it slides under
+        # the rim instead of coming out of it, and the stem gets shorter.
+        foot = max(along(v) for v in vs if off(v).length > 0.12 and along(v) < 0)
+        print("STICK", bone, tuple(way), "foot", foot, "top", max(along(v) for v in vs))
+        ball, high = 0.2, foot + 0.004
+        turns_at = mid + way * (high - math.sqrt(ball ** 2 - 0.116 ** 2))
+        for o in by_bone[bone]:
+            for v in o.data.vertices:
+                a, s = along(v.co), off(v.co)
+                if a < foot + 0.0225 and s.length > 0.03:
+                    r = min(s.length * 1.1, 0.17)
+                    s = s.normalized() * r
+                    v.co = turns_at + s + way * math.sqrt(ball ** 2 - r * r)
+                else:
+                    # Low in its well and a little narrower, so it stays inside when it is pushed over.
+                    v.co = mid + s * 0.94 + way * (a - 0.058)
+            o.data.update()
+    CENTER[bone], FACING[bone] = tuple(turns_at), tuple(way)
 for bone in (LT, RT, LB, RB):  # they swing around their upper front edge
     vs = [v.co for o in by_bone[bone] for v in o.data.vertices]
     CENTER[bone] = (sum(v.x for v in vs) / len(vs), max(v.y for v in vs) - 0.05, max(v.z for v in vs))

@@ -111,9 +111,9 @@ __declspec(dllexport) int32_t __cdecl rc_v2_pad_view(const char* text,uint32_t l
         return OK;
     });
 }
-/// The part at a place of the last live picture, or -1; 100 is added for the PlayStation one.
+/// The part at a place of the last live picture, or -1. Its piece is added 256 times, 65536 for the PlayStation one.
 __declspec(dllexport) int32_t __cdecl rc_v2_pad_pick(float x,float y) noexcept {
-    try { auto& v=pad_view(); if(!v||!v->live) return -1; const int p=v->live->pick(x,y); return p<0?-1:p+(v->live->play()?100:0); } catch(...) { return -1; }
+    try { auto& v=pad_view(); if(!v||!v->live) return -1; const int p=v->live->pick(x,y); return p<0?-1:p+(v->live->play()?65536:0); } catch(...) { return -1; }
 }
 __declspec(dllexport) void __cdecl rc_v2_pad_close() noexcept { pad_view().reset(); }
 
@@ -196,6 +196,20 @@ __declspec(dllexport) int32_t __cdecl rc_v2_list_cameras_json(void* raw,char** o
         *out=nullptr;
         Handle* h=nullptr;if(auto err=checked_handle(raw,h);err!=OK)return err;
         return checked_text(out,rc::list_cameras_json());
+    });
+}
+
+// What a camera offers: its sizes, frame rates, formats and picture controls. This opens
+// the camera for a moment, so it is only for a person who asked for its settings.
+__declspec(dllexport) int32_t __cdecl rc_v2_camera_info(const char* link,uint32_t len,char** out) noexcept {
+    return boundary([&]()->int32_t {
+        if(!out||!link||!len||len>8192) return fail(INVALID_ARGUMENT,"Invalid camera");
+        *out=nullptr;
+        struct Scope { HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED), mf=MFStartup(MF_VERSION);
+            ~Scope(){ if(SUCCEEDED(mf))MFShutdown(); if(SUCCEEDED(co))CoUninitialize(); } } scope;
+        auto camera=rc::open_camera(rc::utf8_to_wide(std::string(link,len)));
+        struct Off { IMFMediaSource* s; ~Off(){ s->Shutdown(); } } off{camera.Get()};
+        return checked_text(out,rc::camera_info_json(camera.Get()));
     });
 }
 

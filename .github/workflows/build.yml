@@ -55,6 +55,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cmd /c native\engine-src\build.bat
+          cmd /c native\engine-src\camera\build.bat
           if ($LASTEXITCODE) { throw 'The recorder was not built' }
           python native\engine-src\install.py
           if ($LASTEXITCODE) { throw 'The recorder was not put in place' }

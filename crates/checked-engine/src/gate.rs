@@ -75,12 +75,13 @@ impl Transition {
 /// Geometry is per-scene and can legitimately differ; texture-producing settings cannot.
 #[derive(Debug,Clone,PartialEq)]pub(crate) enum FadeSource {
  Text(String,u32,String,bool), Window(LayerKind,bool,bool), Media(bool,bool,bool),
- Browser(u32,u32), Fixed(LayerKind),
+ Browser(u32,u32), Camera(String), Fixed(LayerKind),
 }
 impl FadeSource {fn of(l:&Layer)->Self{match l.kind{
  LayerKind::Text|LayerKind::Pad=>Self::Text(l.text.clone(),l.font_size.to_bits(),l.color.to_ascii_lowercase(),l.bg),
  LayerKind::Window|LayerKind::Game=>Self::Window(l.kind,l.capture_cursor,l.show_border),
  LayerKind::Media=>Self::Media(l.loop_media,l.playing,l.muted),
+ LayerKind::Camera=>Self::Camera(l.text.clone()),
  LayerKind::Browser=>Self::Browser(l.browser_w,l.browser_h),k=>Self::Fixed(k),
 }}}
 #[derive(Clone,Debug)]
@@ -105,7 +106,8 @@ pub struct Part { /// Only the last moments; 0 is all.
 #[derive(Clone,Debug)]
 pub enum EngineCommand {
  EncoderOptions,Status,/// Meters for the chosen sound devices while nothing records.
- Watch(bool),Scene(Scene),Audio(Vec<AudioRoute>),
+ Watch(bool),/// The virtual camera that other programs can show.
+ CameraOut(bool),Scene(Scene),Audio(Vec<AudioRoute>),
  Preview {enabled:bool,max_w:u32,max_h:u32,fps:u32},
  Arm(Profile),RecordStart(Profile),RecordStop,Save(Part),Stop,
  /// Ends replay only; a running recording continues.
@@ -334,6 +336,7 @@ impl CaptureGate {
    EngineCommand::EncoderOptions=>json!({"cmd":"encoder_options"}),
    EngineCommand::Status=>json!({"cmd":"status"}),
    EngineCommand::Watch(on)=>json!({"cmd":"watch","on":on}),
+   EngineCommand::CameraOut(on)=>json!({"cmd":"camera_out","on":on}),
    EngineCommand::Scene(scene)=>return self.scene(scene),
    EngineCommand::Audio(routes)=>return self.audio_plan(routes),
    EngineCommand::Preview{enabled,max_w,max_h,fps}=>{

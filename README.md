@@ -35,6 +35,7 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - Starts with any game, or only the ones you choose, each with its own quality and length
 - Clips that also get the next seconds, shortcuts for short and long clips, and saving with a controller
 - Scenes and sources: games, windows, screens, cameras, pictures, text and web pages
+- A virtual camera that shows your scene in Discord, Zoom or your browser, and settings for each camera: resolution, frame rate, format, exposure, focus and more
 - A 3D controller for your clips that lights up with what you press: color each part, add your own pictures, or play a GIF on the touchpad
 - A separate sound track for each device or program, with meters, levels and a noise filter for your microphone
 - Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added

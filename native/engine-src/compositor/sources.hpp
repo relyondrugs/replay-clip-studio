@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_compositor.hpp"
+#include "camera_setup.hpp"
 
 namespace rc {
 
@@ -569,8 +570,12 @@ class MediaReaderSource : public SourceInstance, public std::enable_shared_from_
     std::string cam_name;
     std::string cam_symbolic_link;
     int cam_index = 0;
+    std::mutex setup_mu;
+    std::string setup; // the person's choices for this camera, see camera_setup.hpp
+    std::atomic<bool> setup_new{false};
     LayerTex tex;
 
+    ComPtr<IMFMediaSource> camera_now() { std::lock_guard<std::mutex> lk(end_mu); return camera; }
     void run_loop() {
         HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         try {
@@ -618,6 +623,12 @@ class MediaReaderSource : public SourceInstance, public std::enable_shared_from_
                 hr_check(MFCreateSourceReaderFromURL(utf8_to_wide(path).c_str(), attr.Get(), &reader), "Media reader");
             }
 
+            std::string set_up;
+            if (is_camera) {
+                std::lock_guard<std::mutex> lk(setup_mu);
+                if (auto mode = camera_mode(setup); mode && !use_camera_mode(reader.Get(), *mode))
+                    set_error("This camera does not offer the chosen resolution, so it uses its own.");
+            }
             ComPtr<IMFMediaType> type;
             hr_check(MFCreateMediaType(&type), "MediaType");
             hr_check(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "Video");
@@ -639,6 +650,12 @@ class MediaReaderSource : public SourceInstance, public std::enable_shared_from_
             int64_t first_ts = -1;
 
             while (running.load()) {
+                if (is_camera && setup_new.exchange(false)) {
+                    std::string now;
+                    { std::lock_guard<std::mutex> lk(setup_mu); now = setup; }
+                    if (now != set_up) CameraKnobs(camera_now().Get()).apply(now, set_up);
+                    set_up = now;
+                }
                 if (!is_camera && !playing.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     continue;
@@ -709,6 +726,7 @@ public:
         id = l.id; kind = l.kind;
         loop.store(l.loop);
         playing.store(l.playing);
+        if (is_camera) { setup = l.text; setup_new.store(!setup.empty()); }
         if (!is_camera && path.empty()) throw std::runtime_error("No media file selected.");
     }
     // The thread keeps this object alive, so it can be left behind if it never returns.
@@ -726,6 +744,9 @@ public:
     void update_plan(const LayerPlan& l) override {
         loop.store(l.loop);
         playing.store(l.playing);
+        if (!is_camera) return;
+        std::lock_guard<std::mutex> lk(setup_mu);
+        if (setup != l.text) { setup = l.text; setup_new.store(true); }
     }
     const LayerTex* poll_texture(GpuDevice& gpu) override {
         std::lock_guard<std::mutex> lk(frame_mu);
@@ -825,7 +846,7 @@ class SourceRegistry {
     static std::string binding_key(const LayerPlan& l) {
         if (l.kind == "display") return "display:" + std::to_string(l.hmonitor) + ":" + l.monitor_device;
         if (l.kind == "game" || l.kind == "window") return "win:" + std::to_string(l.hwnd) + ":" + std::to_string(l.pid) + ":" + std::to_string(l.process_birth_filetime);
-        if (l.kind == "camera") return "cam:" + (l.camera_symbolic_link.empty() ? l.camera_name + ":" + std::to_string(l.camera_index) : l.camera_symbolic_link);
+        if (l.kind == "camera") return "cam:" + (l.camera_symbolic_link.empty() ? l.camera_name + ":" + std::to_string(l.camera_index) : l.camera_symbolic_link) + ":" + camera_word(l.text, "mode");
         if (l.kind == "image") return "img:" + l.file_path;
         if (l.kind == "media") return "media:" + l.file_path;
         if (l.kind == "text") return "text:" + l.id;

@@ -67,7 +67,7 @@ fn free_gb() -> f64 {
 
 const REPLAY: &str = "Replay";
 const EDITOR: &str = "Editor";
-const SHORTCUTS: [(&str, &str, &str); 33] = [
+const SHORTCUTS: [(&str, &str, &str); 34] = [
     (REPLAY, "action:save", "Save clip"),
     (REPLAY, "save:15", "Save only the last 15 seconds"),
     (REPLAY, "save:30", "Save only the last 30 seconds"),
@@ -85,6 +85,7 @@ const SHORTCUTS: [(&str, &str, &str); 33] = [
         "Bookmark this moment in a recording",
     ),
     (REPLAY, "action:screenshot", "Take a screenshot"),
+    (REPLAY, "action:camera", "Start or stop the virtual camera"),
     ("Sound", "audio:mic", "Mute or unmute microphone"),
     ("Sound", "action:mute_all", "Mute or unmute all sound"),
     ("Sound", "audio:ptt", "Push to talk (hold)"),
@@ -147,6 +148,10 @@ impl App {
             }
             ui.add_space(40.0);
         });
+        // The virtual camera explains itself before it is added.
+        if self.stage.dialog_open() {
+            self.capture_dialog(ui.ctx());
+        }
     }
     /// A row with a switch for one saved yes-or-no option. True when it changed.
     fn flag_row(&mut self, ui: &mut Ui, name: &str, about: &str, flag: &str) -> bool {
@@ -661,6 +666,24 @@ impl App {
         heading(ui, "Capture");
         self.flag_row(ui, "Show the mouse", "", "cursor");
         self.flag_row(ui, "Show the yellow Windows border", "", "border");
+        heading(ui, "Virtual camera");
+        let about = self.camera_about();
+        option(ui, "Show my scene as a webcam", about, |ui| {
+            let mut on = self.studio.camera;
+            if switch(ui, &mut on, "Show my scene as a webcam").changed() {
+                self.toggle_camera();
+            }
+        });
+        if desktop_shell::camera::installed().is_some() {
+            option(ui, "Remove it from Windows", "Programs stop listing Replay Clip Studio Camera", |ui| {
+                if button(ui, "Remove", Look::default()).clicked() {
+                    self.studio.camera = false;
+                    if let Err(e) = desktop_shell::camera::remove(&page_capture::camera_home()) {
+                        self.note = Some(format!("Virtual camera not removed: {e}"));
+                    }
+                }
+            });
+        }
         if changed {
             self.save_all_preferences();
         }

@@ -27,6 +27,7 @@ use windows::{
 };
 
 mod program_icon;
+pub mod camera;
 pub mod setup;
 pub use program_icon::program_icon;
 

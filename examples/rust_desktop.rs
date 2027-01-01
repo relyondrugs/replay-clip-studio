@@ -16,6 +16,8 @@ mod live_studio;
 mod look;
 #[path = "support/pad_studio.rs"]
 mod pad_studio;
+#[path = "support/camera_setup.rs"]
+mod camera_setup;
 #[path = "support/page_capture.rs"]
 mod page_capture;
 #[path = "support/page_editor.rs"]

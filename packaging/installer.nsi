@@ -163,6 +163,11 @@ Section "un.${NAME} (your clips are kept)" UnApp
   Delete "$DESKTOP\${TITLE}.lnk"
   DeleteRegKey HKCU "${UNINST}"
   ; The unpacked video tools; the program makes them again when it needs them.
+  ; The virtual camera, if it was added in the app.
+  SetRegView 64
+  DeleteRegKey HKCU "Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{5B1C6E0A-7D0F-4B57-9C0E-6A1D2F83B7C4}"
+  DeleteRegKey HKCU "Software\Classes\CLSID\{5B1C6E0A-7D0F-4B57-9C0E-6A1D2F83B7C4}"
+  SetRegView lastused
   RMDir /r "${DATA}\app"
   RMDir /r "${DATA}\update"
 SectionEnd
