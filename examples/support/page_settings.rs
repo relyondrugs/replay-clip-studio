@@ -250,6 +250,28 @@ impl App {
                 desktop_shell::play_clip_sound(&self.extras.clip_tone);
             }
         });
+        let about = "A small sign over your game. It never shows up in your clips. Games in exclusive full screen hide it, so use borderless there";
+        option(ui, "Sign when you clip", about, |ui| {
+            let all = desktop_shell::sign::PLACES;
+            let now = all.iter().find(|s| s.0 == self.extras.sign).map_or("Off", |s| s.1);
+            let b = button(ui, now, Look { after: "down", ..Default::default() });
+            drop_menu(&b, |ui| {
+                if tick(ui, "Off", self.extras.sign.is_empty()) {
+                    self.extras.sign.clear();
+                    changed = true;
+                }
+                for (key, name) in all {
+                    if tick(ui, name, now == name) {
+                        self.extras.sign = key.into();
+                        self.sign("Clip saved");
+                        changed = true;
+                    }
+                }
+            });
+            if !self.extras.sign.is_empty() && button(ui, "Show", Look::default()).clicked() {
+                self.sign("Clip saved");
+            }
+        });
         let used: u64 = self.clips.iter().map(|c| c.bytes).sum();
         let about = format!(
             "Moves the oldest clips to the Recycle Bin. Favorites are never touched. Now {}",

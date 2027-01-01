@@ -36,6 +36,8 @@ pub struct StudioExtras {
     pub clip_sound: bool,
     /// Which one, by its name in `desktop_shell::CLIP_SOUNDS`.
     pub clip_tone: String,
+    /// Where the "Clip saved" sign shows over the game; empty is off.
+    pub sign: String,
     pub clip_folder: Option<PathBuf>,
     pub mixer_vertical: bool,
     /// Recorder's own id for the hardware encoder, or empty for automatic.
@@ -135,6 +137,7 @@ impl Default for StudioExtras {
             close_to_tray: true,
             clip_sound: true,
             clip_tone: "original".into(),
+            sign: "top-left".into(),
             clip_folder: None,
             mixer_vertical: true,
             encoder: String::new(),
@@ -355,6 +358,7 @@ impl StudioExtras {
         })?;
         // Made before this choice existed: replay stays in memory as it was.
         out.drive = false;
+        out.sign.clear();
         let mut custom_binds = BTreeMap::new();
         let mut known = 1;
         for line in body.lines() {
@@ -378,6 +382,10 @@ impl StudioExtras {
                 // A name from a newer version keeps the default.
                 if replay_clip_core::desktop_shell::CLIP_SOUNDS.iter().any(|s| s.0 == v) {
                     out.clip_tone = v.to_owned();
+                }
+            } else if let Some(v) = line.strip_prefix("sign=") {
+                if replay_clip_core::desktop_shell::sign::PLACES.iter().any(|s| s.0 == v) {
+                    out.sign = v.to_owned();
                 }
             } else if let Some(v) = line.strip_prefix("clip_folder=") {
                 out.clip_folder = Some(PathBuf::from(v)).filter(|p| p.is_absolute());
@@ -502,6 +510,7 @@ impl StudioExtras {
             if self.close_to_tray { 1 } else { 0 }
         )?;
         writeln!(w, "clip_sound={}", if self.clip_sound { 1 } else { 0 })?;
+        writeln!(w, "sign={}", self.sign)?;
         writeln!(w, "clip_tone={}", self.clip_tone)?;
         if let Some(p) = self.clip_folder.as_ref().and_then(|p| p.to_str()) {
             writeln!(w, "clip_folder={p}")?;
@@ -650,6 +659,11 @@ mod tests {
     }
     #[test]
     fn clip_sound_is_kept_and_an_unknown_one_plays_the_default() {
+        // The sign is new: people who already use the app turn it on themselves.
+        let old = StudioExtras::from_text(MAGIC).unwrap();
+        assert!(old.sign.is_empty() && !StudioExtras::default().sign.is_empty());
+        let got = |s: &str| StudioExtras::from_text(&format!("{MAGIC}sign={s}\n")).unwrap().sign;
+        assert_eq!((got("bottom").as_str(), got("moon").as_str(), got("").as_str()), ("bottom", "", ""));
         let old = StudioExtras::from_text(&format!("{MAGIC}clip_sound=0\n")).unwrap();
         assert_eq!((old.clip_sound, old.clip_tone.as_str()), (false, "original"));
         for (key, _) in replay_clip_core::desktop_shell::CLIP_SOUNDS {

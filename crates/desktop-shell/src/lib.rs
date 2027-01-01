@@ -29,6 +29,7 @@ use windows::{
 mod program_icon;
 pub mod camera;
 pub mod setup;
+pub mod sign;
 pub use program_icon::program_icon;
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {

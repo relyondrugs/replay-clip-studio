@@ -2,6 +2,11 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.7.1 (January 1, 2027)
+
+- A small "Clip saved" sign over your game, so you know it worked. It also tells you when a recording is saved or a clip could not be saved. Turn it on in Settings, General, under Sign when you clip, and choose where it goes. New installs start with it on.
+- It never shows up in your clips, clicks go through it, and nothing is put inside the game. Games in exclusive full screen hide it, so use borderless there. It needs Windows 10 version 2004 or newer.
+
 ## 0.7.0 (January 1, 2027)
 
 Cameras

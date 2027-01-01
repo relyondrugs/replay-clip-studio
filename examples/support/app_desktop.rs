@@ -353,6 +353,7 @@ impl App {
                     }
                     self.name_clip(&p);
                     self.saved(&p);
+                    self.sign("Recording saved");
                 }
                 Notice::Picture(_) => {
                     self.note = Some("Screenshot saved in your clips folder".into())
@@ -443,6 +444,17 @@ impl App {
         }
         self.keep_to_limit(clip);
     }
+    /// A short sign over the game, when the person wants one.
+    pub(crate) fn sign(&self, text: &str) {
+        if self.extras.sign.is_empty() || !self.desktop.enabled {
+            return;
+        }
+        #[cfg(feature = "ui-script")]
+        if std::env::var_os("REPLAY_STUDIO_SIGN_SEEN").is_some() {
+            desktop_shell::sign::IN_RECORDINGS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        desktop_shell::sign::show(text, &self.extras.sign, look::app_icon().rgba.clone(), self.extras.animations);
+    }
     /// Oldest clips go to the Recycle Bin once the folder is over its limit.
     fn keep_to_limit(&mut self, newest: &std::path::Path) {
         let max = u64::from(self.extras.limit_gb) * 1_000_000_000;
@@ -531,6 +543,7 @@ impl App {
                         self.latest = Some((report.path.clone(), Instant::now()));
                     }
                     self.saved(&report.path);
+                    self.sign("Clip saved");
                     match report.warnings.is_empty() {
                         true => "Clip saved".into(),
                         false => format!("Clip saved. {}", report.warnings.join(". ")),
@@ -538,6 +551,7 @@ impl App {
                 }
                 Err(e) => {
                     trouble::note(&format!("Clip not saved: {e}"));
+                    self.sign("Clip not saved");
                     // Nobody sees a note while the window is closed.
                     self.desktop.tell("Clip not saved", &e.to_string());
                     format!("Clip not saved: {e}")

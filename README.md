@@ -40,6 +40,7 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - A separate sound track for each device or program, with meters, levels and a noise filter for your microphone
 - Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added
 - A sound when you clip: choose from five, or turn it off
+- A small "Clip saved" sign over your game that never shows up in your clips
 - A library with folders and favorites that also takes videos from other folders, joins clips and lets you drag them into a chat
 - An editor with a trimmer per sound track, speed for each part, looks, and vertical or square clips with blurred sides
 - Runs in the tray with the window fully closed, to use less memory
