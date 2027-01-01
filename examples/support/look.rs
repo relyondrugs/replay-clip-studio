@@ -368,6 +368,8 @@ pub(crate) fn icon_button_sized(
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Look<'a> {
     pub(crate) icon: &'a str,
+    /// Shown in place of the icon.
+    pub(crate) logo: Option<egui::TextureId>,
     pub(crate) key: &'a str,
     /// White, for the one main action.
     pub(crate) main: bool,
@@ -434,7 +436,10 @@ pub(crate) fn button(ui: &mut Ui, text: &str, l: Look) -> Response {
     let mut x = (rect.center().x - inner / 2.0).max(rect.left() + 6.0);
     let y = rect.center().y;
     if iw > 0.0 {
-        icon(&p, pos2(x + 8.0, y), 16.0, l.icon, ink);
+        match l.logo {
+            Some(t) => logo_at(&p, pos2(x + 8.0, y), 18.0, t),
+            None => icon(&p, pos2(x + 8.0, y), 16.0, l.icon, ink),
+        }
         x += iw + 8.0;
     }
     if tw > 0.0 {
@@ -739,8 +744,25 @@ pub(crate) fn search(ui: &mut Ui, v: &mut String, hint: &str, w: f32) -> Respons
 }
 
 // --------------------------------------------------------------------- menus
+/// A game's own logo, or its letters while there is none.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark<'a>(pub(crate) Option<egui::TextureId>, pub(crate) &'a str);
+fn logo_at(p: &egui::Painter, at: Pos2, size: f32, t: egui::TextureId) {
+    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.image(t, Rect::from_center_size(at, Vec2::splat(size)), whole, Color32::WHITE);
+}
+fn mark_at(p: &egui::Painter, at: Pos2, m: Mark) {
+    if let Some(t) = m.0 {
+        return logo_at(p, at, 20.0, t);
+    }
+    p.rect_filled(Rect::from_center_size(at, Vec2::splat(20.0)), 5.0, HOVER);
+    let words = m.1.split([' ', '-']).filter_map(|w| w.chars().next());
+    let two: String = words.filter(|c| c.is_alphanumeric()).take(2).flat_map(char::to_uppercase).collect();
+    p.text(at, Align2::CENTER_CENTER, two, bold(10.0), MUTED);
+}
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Item<'a> {
+    pub(crate) mark: Option<Mark<'a>>,
     pub(crate) icon: &'a str,
     pub(crate) on: bool,
     pub(crate) key: &'a str,
@@ -776,7 +798,14 @@ fn item_row(ui: &mut Ui, text: &str, o: Item) -> Response {
         _ => TEXT,
     };
     let y = rect.center().y;
-    let ico = if o.on { "ok" } else { o.icon };
+    if let Some(m) = o.mark {
+        mark_at(p, pos2(rect.left() + 17.0, y), m);
+    }
+    let ico = match o.mark {
+        Some(_) => "",
+        None if o.on => "ok",
+        None => o.icon,
+    };
     if !ico.is_empty() {
         let shade = if o.off { c } else { MUTED };
         icon(p, pos2(rect.left() + 16.0, y), 15.0, ico, shade);
@@ -793,6 +822,8 @@ fn item_row(ui: &mut Ui, text: &str, o: Item) -> Response {
     let right = rect.right() - 8.0;
     if o.sub {
         icon(p, pos2(right - 6.0, y), 14.0, "right", MUTED);
+    } else if o.mark.is_some() && o.on {
+        icon(p, pos2(right - 8.0, y), 15.0, "ok", TEXT);
     } else if !o.key.is_empty() {
         p.text(pos2(right, y), Align2::RIGHT_CENTER, o.key, num(13.0), DIM);
     }

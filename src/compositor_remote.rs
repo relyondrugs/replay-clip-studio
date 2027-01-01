@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-const KINDS: [(Kind, &str); 8] = [
+const KINDS: [(Kind, &str); 9] = [
     (Kind::Game, "game"),
     (Kind::Window, "window"),
     (Kind::Display, "display"),
@@ -17,6 +17,7 @@ const KINDS: [(Kind, &str); 8] = [
     (Kind::Image, "image"),
     (Kind::Media, "media"),
     (Kind::Browser, "browser"),
+    (Kind::Pad, "pad"),
 ];
 const REPLAY: [(ReplayPhase, &str); 5] = [
     (ReplayPhase::Idle, "idle"),

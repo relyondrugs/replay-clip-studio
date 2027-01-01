@@ -35,6 +35,7 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - Starts with any game, or only the ones you choose, each with its own quality and length
 - Clips that also get the next seconds, shortcuts for short and long clips, and saving with a controller
 - Scenes and sources: games, windows, screens, cameras, pictures, text and web pages
+- A 3D controller for your clips that lights up with what you press: color each part, add your own pictures, or play a GIF on the touchpad
 - A separate sound track for each device or program, with meters, levels and a noise filter for your microphone
 - Switch scenes and add sources or sound devices while replay is on. A device added later is silent in the part of the clip from before it was added
 - A sound when you clip: choose from five, or turn it off
@@ -72,5 +73,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 Replay Clip Studio is free software under the [GNU General Public License, version 3 or later](LICENSE). It comes without any warranty.
 
 ## Other people's work inside
+
+The 3D controllers are changed versions of "Xbox Elite Controller" by Rusfort and "Playstation 5 Dualsense" by AHarmlessPotato, both CC BY 4.0 ([links and changes](native/engine-src/pads/CREDITS.txt)). This project is not connected to Microsoft or Sony.
 
 The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The original clip sound was made for this project with ElevenLabs and the other four with [packaging/make_sounds.py](packaging/make_sounds.py). All are shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.

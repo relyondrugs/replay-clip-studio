@@ -44,6 +44,7 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Image => "image",
         Kind::Media => "media",
         Kind::Browser => "browser",
+        Kind::Pad => "pad",
     }
 }
 pub(crate) fn kind_title(k: Kind) -> &'static str {
@@ -56,9 +57,10 @@ pub(crate) fn kind_title(k: Kind) -> &'static str {
         Kind::Image => "Image",
         Kind::Media => "Video",
         Kind::Browser => "Web page",
+        Kind::Pad => "Controller",
     }
 }
-const KINDS: [Kind; 8] = [
+const KINDS: [Kind; 9] = [
     Kind::Game,
     Kind::Window,
     Kind::Display,
@@ -67,6 +69,7 @@ const KINDS: [Kind; 8] = [
     Kind::Media,
     Kind::Text,
     Kind::Browser,
+    Kind::Pad,
 ];
 
 /// Numbers every pick, across both copies of the program.
@@ -97,12 +100,19 @@ impl Row {
             layer.text = "Your text".into();
             layer.bg = false;
         }
+        if kind == Kind::Pad {
+            // Small, in the lower left corner.
+            (layer.scale, layer.pos_x, layer.pos_y) = (30.0, -34.0, 31.0);
+            layer.text = String::new();
+            layer.color = "#ff5a26".into();
+            layer.bg = false;
+        }
         Self {
             key,
             rev: 0,
             name: kind_title(kind).into(),
             hint: String::new(),
-            source: (kind == Kind::Text).then_some(Source::Text),
+            source: kind.is_drawn().then_some(Source::Text),
             url: "https://".into(),
             css: String::new(),
             web_fps: 15,
@@ -1257,13 +1267,13 @@ impl Studio {
     /// Everything this scene films has closed.
     pub(crate) fn all_closed(&mut self) -> bool {
         let rows = &mut self.scenes[self.current].rows;
-        let filmed = rows.iter_mut().filter(|r| r.layer.visible && r.layer.kind != Kind::Text);
+        let filmed = rows.iter_mut().filter(|r| r.layer.visible && !r.layer.kind.is_drawn());
         !filmed.fold(false, |any, r| r.ready() | any)
     }
-    /// An empty or text-only scene has nothing that could close.
+    /// An empty scene, or one with only text or a controller, has nothing that could close.
     pub(crate) fn films_nothing(&self) -> bool {
         let rows = &self.scene().rows;
-        !rows.iter().any(|r| r.layer.visible && r.layer.kind != Kind::Text)
+        !rows.iter().any(|r| r.layer.visible && !r.layer.kind.is_drawn())
     }
     /// Turns visible whole-screen sources off, so only the game is filmed.
     pub(crate) fn hide_screens(&mut self) {
@@ -1790,6 +1800,8 @@ mod tests {
         s.add(Kind::Text, None);
         s.scenes[0].rows[0].layer.rotation = 90.0;
         s.scenes[0].rows[0].layer.blend = Blend::Screen;
+        s.add(Kind::Pad, None);
+        s.scenes[0].rows[0].layer.text = "playstation pic-middle=C:/a%20b.gif fit-middle=1.5,0,0,0".into();
         s.new_scene("Second", true).unwrap();
         s.scenes[1].fade_ms = Some(500);
         assert!(s.new_scene("second", false).is_err());
@@ -1800,6 +1812,8 @@ mod tests {
         assert_eq!(t.scenes.len(), 2);
         assert!(t.scenes[0].rows[0].source.is_none());
         assert!(t.scenes[0].rows[1].source.is_some());
+        assert!(t.scenes[0].rows[2].source.is_some());
+        assert_eq!(t.scenes[0].rows[0].layer.text, s.scenes[0].rows[0].layer.text);
         assert!(t.session.is_none());
         let mut bad = v.clone();
         bad["scenes"][0]["sources"][0]["key"] = json!(1);

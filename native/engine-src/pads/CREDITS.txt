@@ -1,0 +1,15 @@
+The 3D controllers are changed versions of these models:
+
+xbox.pad  "Xbox Elite Controller" by Rusfort
+          https://sketchfab.com/3d-models/xbox-elite-controller-32aad0ff25f7446b8afe649ea3cc9e43
+play.pad  "Playstation 5 Dualsense" by AHarmlessPotato
+          https://sketchfab.com/3d-models/playstation-5-dualsense-878c1f882808477ab81c2fe86d5a3936
+
+Both are licensed under Creative Commons Attribution 4.0
+(https://creativecommons.org/licenses/by/4.0/).
+
+Changes: company logos and all pictures were removed, the Replay Clip Studio logo and new
+button symbols were added, hidden and some other pieces were left out, the pieces were sorted
+into parts and soft shadows were calculated. make_pads.py does all of it.
+
+Replay Clip Studio is not connected to Microsoft or Sony.

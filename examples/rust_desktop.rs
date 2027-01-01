@@ -6,12 +6,16 @@ mod app_desktop;
 mod bookmarks;
 #[path = "support/clip_player.rs"]
 mod clip_player;
+#[path = "support/game_art.rs"]
+mod game_art;
 #[path = "support/games.rs"]
 mod games;
 #[path = "support/live_studio.rs"]
 mod live_studio;
 #[path = "support/look.rs"]
 mod look;
+#[path = "support/pad_studio.rs"]
+mod pad_studio;
 #[path = "support/page_capture.rs"]
 mod page_capture;
 #[path = "support/page_editor.rs"]
@@ -430,6 +434,7 @@ struct App {
     rec_clock: Option<(Instant, u64)>,
     games: games::Games,
     stage: page_capture::Stage,
+    game_art: game_art::GameArt,
     library: page_library::Shelf,
     editor: Option<page_editor::Editor>,
     settings: page_settings::Panel,
@@ -776,11 +781,15 @@ impl App {
             true => format!("{}…", game.chars().take(most - 1).collect::<String>().trim_end()),
             false => game,
         };
+        let logo = (!self.extras.preset.is_empty())
+            .then(|| self.game_art.of(ui.ctx(), &self.extras.preset))
+            .flatten();
         let b = button(
             ui,
             &game,
             Look {
                 after: "down",
+                logo,
                 ..small("pad")
             },
         );
@@ -1748,6 +1757,7 @@ fn main() -> eframe::Result {
         rec_clock: None,
         games: Default::default(),
         stage: Default::default(),
+        game_art: Default::default(),
         library: Default::default(),
         editor: None,
         settings: Default::default(),

@@ -508,6 +508,7 @@ class CompositorEngine {
             };
             {
                 std::lock_guard<std::mutex> gmlk(gpu_draw_mu);
+                for (const auto* l : vis_ptrs) if (auto* s = sources.get(l->id)) s->prepare(gpu);
                 renderer.render_program(
                     sc_curr.layers,
                     is_fading ? &sc_prev.layers : nullptr,

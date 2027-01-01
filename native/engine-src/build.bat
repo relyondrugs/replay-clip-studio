@@ -6,4 +6,7 @@ if not defined VS echo Visual Studio Build Tools not found& exit /b 1
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
 cd /d "%~dp0"
 if not exist out mkdir out
-cl /LD /EHsc /std:c++20 /O2 /W3 /nologo /Brepro /Foout\engine.obj abi-v2\dll_api_v2.cpp /Fe:out\replay_compositor_v2.dll /link /Brepro
+cd pads
+rc /nologo /fo ..\out\pads.res pads.rc || exit /b 1
+cd ..
+cl /LD /EHsc /std:c++20 /O2 /W3 /nologo /Brepro /Foout\engine.obj abi-v2\dll_api_v2.cpp out\pads.res /Fe:out\replay_compositor_v2.dll /link /Brepro

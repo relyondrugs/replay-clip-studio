@@ -2,6 +2,21 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.6.0 (January 1, 2027)
+
+Your controller, in your clips
+
+- New source: Controller. A 3D Xbox or PlayStation controller that shows what you press. Sticks tilt, triggers move and buttons light up. Add it with + under Sources.
+- Make it yours: click a part and give it a color. There are 14 ready designs, 8 patterns, matte or glossy, and Surprise me for a random one. Keep the looks you like.
+- Put a GIF or picture on the PlayStation touchpad, or your own picture on the shell, buttons, sticks, D-pad or triggers. Move, zoom and turn it. GIFs play in your clips.
+- Lights in any color: a wave with every press, a glow around it, and light around the sticks.
+- Turn and tilt the controller by dragging it. It can also hide itself when you don't touch it.
+- It added 6 to 11 MB of memory in our test, depending on its size and picture. It has not been tried with every controller yet, so tell us if yours shows something wrong.
+
+Games
+
+- The game list shows the real logos of the games on your PC.
+
 ## 0.5.0 (January 1, 2027)
 
 The biggest update so far. Everything new starts switched off if you already use the app, so nothing changes until you choose it.

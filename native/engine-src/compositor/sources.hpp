@@ -64,6 +64,8 @@ public:
     // Returns pointer to up-to-date GPU texture or nullptr if not yet ready.
     virtual const LayerTex* poll_texture(GpuDevice& gpu) = 0;
     virtual void stop() = 0;
+    // For a source that draws its picture itself; called before the canvas is begun.
+    virtual void prepare(GpuDevice&) {}
     // Optional live property updates without reopening capture session
     virtual void update_plan(const LayerPlan&) {}
 
@@ -805,6 +807,10 @@ public:
     void stop() override { tex = {}; }
 };
 
+} // namespace rc
+#include "pad_source.hpp"
+namespace rc {
+
 // ---------------- Source Registry (deduplicates across scenes, enforces lease-only!) ----------------
 class SourceRegistry {
     // Only the render thread mutates the registry. Host callbacks take shared
@@ -872,6 +878,7 @@ public:
                 if (is_wgc) inst = std::make_shared<WgcSource>(l, target_fps, gpu);
                 else if (l.kind == "image") inst = std::make_shared<ImageSource>(l);
                 else if (l.kind == "text") inst = std::make_shared<TextSource>(l, canvas_h);
+                else if (l.kind == "pad") inst = std::make_shared<PadSource>(l, canvas_h);
                 else if (l.kind == "media" || is_cam) {
                     auto media = std::make_shared<MediaReaderSource>(l);
                     media->begin();

@@ -21,8 +21,11 @@ pub struct CameraDeviceLease {pub name:String,pub index:u32,pub symbolic_link:St
 pub enum Flow { Render,Capture }
 impl Flow { fn as_str(self)->&'static str { match self {Self::Render=>"render",Self::Capture=>"capture"} } }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum LayerKind { Game,Window,Display,Camera,Text,Image,Media,Browser }
-impl LayerKind { fn as_str(self)->&'static str { match self {Self::Game=>"game",Self::Window=>"window",Self::Display=>"display",Self::Camera=>"camera",Self::Text=>"text",Self::Image=>"image",Self::Media=>"media",Self::Browser=>"browser"} } }
+pub enum LayerKind { Game,Window,Display,Camera,Text,Image,Media,Browser,/// A game controller, drawn by the recorder. `text` says how, `color` what lights up.
+ Pad }
+impl LayerKind { fn as_str(self)->&'static str { match self {Self::Game=>"game",Self::Window=>"window",Self::Display=>"display",Self::Camera=>"camera",Self::Text=>"text",Self::Image=>"image",Self::Media=>"media",Self::Browser=>"browser",Self::Pad=>"pad"} }
+ /// Drawn by the recorder itself, so there is nothing to allow.
+ pub fn is_drawn(self)->bool{matches!(self,Self::Text|Self::Pad)} }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum FitMode { Contain,Cover,Fill }
 impl FitMode { fn as_str(self)->&'static str { match self {Self::Contain=>"contain",Self::Cover=>"cover",Self::Fill=>"fill"} } }
@@ -75,7 +78,7 @@ impl Transition {
  Browser(u32,u32), Fixed(LayerKind),
 }
 impl FadeSource {fn of(l:&Layer)->Self{match l.kind{
- LayerKind::Text=>Self::Text(l.text.clone(),l.font_size.to_bits(),l.color.to_ascii_lowercase(),l.bg),
+ LayerKind::Text|LayerKind::Pad=>Self::Text(l.text.clone(),l.font_size.to_bits(),l.color.to_ascii_lowercase(),l.bg),
  LayerKind::Window|LayerKind::Game=>Self::Window(l.kind,l.capture_cursor,l.show_border),
  LayerKind::Media=>Self::Media(l.loop_media,l.playing,l.muted),
  LayerKind::Browser=>Self::Browser(l.browser_w,l.browser_h),k=>Self::Fixed(k),
@@ -275,7 +278,7 @@ impl CaptureGate {
     "brightness":l.brightness,"contrast":l.contrast,"saturation":l.saturation});
    if l.visible {
     crossfade.push(FadeSource::of(l));
-    if l.kind==LayerKind::Text { active.push((l.id.clone(),0)); }
+    if l.kind.is_drawn() { active.push((l.id.clone(),0)); }
     else {
      let lease=self.layers.get(&l.id).ok_or("visible source requires a fresh trusted picker lease")?;
      match (&lease.value,l.kind){
@@ -396,6 +399,13 @@ mod tests{
   assert!(gate.prepare(&EngineCommand::Arm(Profile::default())).is_err());
   scene.layers[0].visible=false;scene.preview_generation=2;
   let p=gate.prepare(&EngineCommand::Scene(scene)).unwrap();assert!(p.value["plan"]["layers"][0].get("hwnd").is_none());
+ }
+ #[test] fn a_controller_needs_no_device(){
+  let mut gate=temp_gate();
+  let mut l=Layer::new("p",LayerKind::Pad);l.visible=true;l.text="xbox shell=#112233".into();
+  let scene=|l:&Layer|EngineCommand::Scene(Scene{id:"x".into(),preview_generation:1,transition:Transition::Cut,layers:vec![l.clone()]});
+  let p=gate.prepare(&scene(&l)).unwrap();assert_eq!(p.value["plan"]["layers"][0]["kind"],"pad");
+  l.text="a".repeat(8193);assert!(gate.prepare(&scene(&l)).is_err());
  }
  #[test] fn mock_audio_and_encoder_selection(){
   let mut gate=temp_gate();let r=AudioRoute{id:"a".into(),label:"Game".into(),gain_db:0.,muted:false,enabled:true,filter:0};

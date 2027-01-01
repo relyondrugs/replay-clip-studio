@@ -134,7 +134,7 @@ impl NativeUiRuntime {
         for layer in &mut layout.layers{
             let key=Key::new(&layout.id,&layer.id)?;
             if !seen.insert(key.clone()){return Err("Duplicate source ID".into())}
-            if !layer.visible || layer.kind==LayerKind::Text{
+            if !layer.visible || layer.kind.is_drawn(){
                 layer.id=format!("{}/{}/draft",key.scene,key.row);
             }else{
                 let b=self.bindings.get(&key).filter(|b|b.kind==layer.kind).ok_or("Select this source explicitly first")?;

@@ -68,6 +68,7 @@ const PAGE_WAIT: Duration = Duration::from_millis(12);
 /// The exact thing the person picked for one layer.
 #[derive(Clone)]
 pub enum Source {
+    /// Drawn by the recorder itself: text or a game controller.
     Text,
     Window(Arc<PinnedWindowIdentity>),
     Display(DisplayTarget),
@@ -1101,7 +1102,7 @@ impl Worker<'_> {
         let mut good = vec![];
         for (layer, source) in std::mem::take(&mut spec.layers) {
             let key = (spec.id.clone(), layer.id.clone());
-            if layer.visible && layer.kind != LayerKind::Text && !self.granted.contains(&key) {
+            if layer.visible && !layer.kind.is_drawn() && !self.granted.contains(&key) {
                 if let Err(e) = self.permit(&spec.id, &layer, &source) {
                     self.refuse(key, e);
                     continue;
@@ -1119,6 +1120,7 @@ impl Worker<'_> {
             spec.transition = Transition::Cut;
         }
         let visible = spec.layers.iter().any(|(l, _)| l.visible);
+        crate::pad::feed(spec.layers.iter().any(|(l, _)| l.visible && l.kind == LayerKind::Pad));
         let scene_id = spec.id.clone();
         let rows: Vec<_> = spec
             .layers

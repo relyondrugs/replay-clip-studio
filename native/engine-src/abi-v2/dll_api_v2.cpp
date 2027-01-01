@@ -71,6 +71,52 @@ __declspec(dllexport) int32_t __cdecl rc_v2_set_adapter(const char* id,uint32_t 
     });
 }
 
+// Optional: where the program writes what the game controller does. It must stay valid
+// for as long as the library is loaded.
+__declspec(dllexport) void __cdecl rc_v2_set_pad(void* share) noexcept {
+    rc::pad_share().store(static_cast<rc::PadShare*>(share),std::memory_order_release);
+}
+
+// A controller by itself, for the window where it is customized. It is the same one the
+// recorder draws. Call all three from one thread; `still` is a design nobody touches.
+struct PadView {
+    rc::GpuDevice gpu;
+    std::unique_ptr<rc::PadSource> live, still;
+    rc::ComPtr<ID3D11Texture2D> back; uint32_t w=0,h=0;
+};
+std::unique_ptr<PadView>& pad_view() { static std::unique_ptr<PadView> v; return v; }
+__declspec(dllexport) int32_t __cdecl rc_v2_pad_view(const char* text,uint32_t len,uint32_t lit,int32_t box,
+    int32_t still,uint32_t width,uint8_t* out,uint32_t bytes) noexcept {
+    return boundary([&]()->int32_t {
+        if(!text||len>8192||width%96||width<192||width>1440||!out||bytes!=width*(width*2/3)*4) return fail(INVALID_ARGUMENT,"Bad controller picture");
+        auto& v=pad_view(); if(!v) v=std::make_unique<PadView>();
+        rc::LayerPlan l; l.id="view"; l.kind="pad"; l.text.assign(text,len); l.color_rgb=lit&0xFFFFFF; l.bg_box=box!=0; l.scale=100;
+        const uint32_t tall=width*9/16; // as wide as the whole canvas
+        auto& src=still?v->still:v->live;
+        if(!src||src->nat_w.load()!=width) src=std::make_unique<rc::PadSource>(l,tall,still!=0); else src->update_plan(l);
+        src->prepare(v->gpu);
+        const rc::LayerTex* t=src->poll_texture(v->gpu);
+        if(!t||!t->tex) return fail(NATIVE_FAILURE,src->get_error().c_str());
+        if(v->w!=t->width||v->h!=t->height||!v->back) {
+            D3D11_TEXTURE2D_DESC d{}; t->tex->GetDesc(&d); d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.MiscFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            rc::hr_check(v->gpu.dev->CreateTexture2D(&d,nullptr,v->back.ReleaseAndGetAddressOf()),"pad copy"); v->w=t->width; v->h=t->height;
+        }
+        v->gpu.ctx->CopyResource(v->back.Get(),t->tex.Get());
+        D3D11_MAPPED_SUBRESOURCE m{}; rc::hr_check(v->gpu.ctx->Map(v->back.Get(),0,D3D11_MAP_READ,0,&m),"pad read");
+        for(uint32_t y=0;y<v->h;++y) {
+            const auto* s=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch; auto* o=out+size_t(y)*v->w*4;
+            for(uint32_t x=0;x<v->w;++x,s+=4,o+=4) { o[0]=s[2]; o[1]=s[1]; o[2]=s[0]; o[3]=s[3]; }
+        }
+        v->gpu.ctx->Unmap(v->back.Get(),0);
+        return OK;
+    });
+}
+/// The part at a place of the last live picture, or -1; 100 is added for the PlayStation one.
+__declspec(dllexport) int32_t __cdecl rc_v2_pad_pick(float x,float y) noexcept {
+    try { auto& v=pad_view(); if(!v||!v->live) return -1; const int p=v->live->pick(x,y); return p<0?-1:p+(v->live->play()?100:0); } catch(...) { return -1; }
+}
+__declspec(dllexport) void __cdecl rc_v2_pad_close() noexcept { pad_view().reset(); }
+
 __declspec(dllexport) int32_t __cdecl rc_v2_create(
     rc::EventCallback ev, rc::PreviewReadyCallback pv, void* user, void** out) noexcept {
     return boundary([&]()->int32_t {

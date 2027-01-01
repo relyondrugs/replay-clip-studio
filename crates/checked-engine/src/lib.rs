@@ -27,6 +27,7 @@ const MAX_BUFFER:usize=1920*1080*4;
 type EventCallback=unsafe extern "C" fn(*const c_char,*mut c_void);
 type PreviewCallback=unsafe extern "C" fn(u32,u32,u64,i64,*mut c_void);
 type Version=unsafe extern "C" fn()->u32;
+type SetPad=unsafe extern "C" fn(*const PadShare);
 type SetAdapter=unsafe extern "C" fn(*const c_char,u32)->i32;
 type Create=unsafe extern "C" fn(EventCallback,PreviewCallback,*mut c_void,*mut *mut c_void)->i32;
 type Send=unsafe extern "C" fn(*mut c_void,*const c_char,u32)->i32;
@@ -176,6 +177,58 @@ pub struct NativeEngine{
  fatal_seen:bool,exact_camera_identity:bool,session_profile:Option<gate::Profile>,delivery:preview::Delivery,
  _thread_affine:PhantomData<Rc<()>>,
 }
+/// What the game controller does, for the recorder to draw. Plain numbers only.
+#[repr(C)]
+pub struct PadShare{
+ /// Buttons, then the two triggers from bit 32, then `THERE` and `SONY`.
+ pub keys:std::sync::atomic::AtomicU64,
+ /// Left x, left y, right x, right y, 16 bits each.
+ pub sticks:std::sync::atomic::AtomicU64,
+ /// Goes up each time the recorder looks.
+ pub asked:std::sync::atomic::AtomicU64,
+}
+impl PadShare{pub const THERE:u64=1<<48;pub const SONY:u64=1<<49;}
+/// Lives as long as the program, so the recorder may always look at it.
+pub static PAD:PadShare=PadShare{keys:std::sync::atomic::AtomicU64::new(0),sticks:std::sync::atomic::AtomicU64::new(0),asked:std::sync::atomic::AtomicU64::new(0)};
+/// One controller by itself, drawn by the recorder's own code, for the window where it
+/// is customized. No recorder runs for it. Keep it on one thread.
+pub struct PadView{
+ draw:unsafe extern "C" fn(*const c_char,u32,u32,i32,i32,u32,*mut u8,u32)->i32,
+ pick:unsafe extern "C" fn(f32,f32)->i32,close:unsafe extern "C" fn(),error:ErrorCopy,_lib:Library,_one_thread:PhantomData<Rc<()>>,
+}
+impl PadView{
+ pub fn open()->R<Self>{
+  let path=shim_path()?;
+  let pinned=shim_integrity::pin_checked_shim(&path)?;
+  let lib=unsafe{Library::load_with_flags(&path,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32)}.map_err(|e|e.to_string())?;
+  drop(pinned);
+  let why=|e:libloading::Error|e.to_string();
+  // SAFETY: the pinned library exports these with exactly these types.
+  unsafe{
+   (*lib.get::<SetPad>(b"rc_v2_set_pad\0").map_err(why)?)(&PAD);
+   Ok(Self{draw:*lib.get(b"rc_v2_pad_view\0").map_err(why)?,pick:*lib.get(b"rc_v2_pad_pick\0").map_err(why)?,
+    close:*lib.get(b"rc_v2_pad_close\0").map_err(why)?,error:*lib.get(b"rc_v2_copy_last_error\0").map_err(why)?,_lib:lib,_one_thread:PhantomData})
+  }
+ }
+ /// `width` in steps of 96; two thirds as high. Pixels are RGBA with the color already
+ /// multiplied by alpha. A `still` one shows a design that nobody touches.
+ pub fn draw(&self,text:&str,lit:[u8;3],back:bool,still:bool,width:u32)->R<Vec<u8>>{
+  let mut px=vec![0u8;(width*(width*2/3)*4) as usize];
+  let lit=u32::from(lit[0])<<16|u32::from(lit[1])<<8|u32::from(lit[2]);
+  // SAFETY: the buffer has the size that is passed along.
+  let code=unsafe{(self.draw)(text.as_ptr().cast(),text.len() as u32,lit,back.into(),still.into(),width,px.as_mut_ptr(),px.len() as u32)};
+  if code==0{return Ok(px)}
+  let mut b=[0u8;1024];
+  unsafe{(self.error)(b.as_mut_ptr().cast(),b.len() as u32)};
+  Err(String::from_utf8_lossy(b.split(|c|*c==0).next().unwrap_or_default()).into_owned())
+ }
+ /// The part at a place from 0 to 1 of the last picture, and whether it is the PlayStation one.
+ pub fn part(&self,x:f32,y:f32)->Option<(usize,bool)>{
+  let n=unsafe{(self.pick)(x,y)};
+  (n>=0).then(||(n as usize%100,n>=100))
+ }
+}
+impl Drop for PadView{fn drop(&mut self){unsafe{(self.close)()}}}
 /// Same encoder settings; only the replay length may differ.
 fn joins(running:&gate::Profile,wanted:&gate::Profile)->bool{gate::Profile{replay_ms:running.replay_ms,on_drive:running.on_drive,with_replay:running.with_replay,..wanted.clone()}==*running}
 impl NativeEngine{
@@ -201,6 +254,7 @@ impl NativeEngine{
    free:*lib.get(b"rc_v2_free_string\0").map_err(|e|e.to_string())?,
   }};
   let pick=unsafe{*lib.get::<SetAdapter>(b"rc_v2_set_adapter\0").map_err(|e|e.to_string())?};
+  unsafe{(*lib.get::<SetPad>(b"rc_v2_set_pad\0").map_err(|e|e.to_string())?)(&PAD)};
   api.checked(unsafe{pick(adapter.as_ptr().cast(),adapter.len() as u32)})?;
   let mut ctx=Box::new(CallbackContext::default());let mut native=std::ptr::null_mut();
   let code=unsafe{(api.create)(native_event,native_preview,(&mut *ctx as *mut CallbackContext).cast(),&mut native)};

@@ -86,6 +86,8 @@ pub struct StudioExtras {
     /// Replay turns on by itself with every recognised game, except these.
     pub any_game: bool,
     pub skip: Vec<String>,
+    /// Controller looks the person made and kept: the light color, a space, the words.
+    pub pads: Vec<String>,
     /// Button combination on a controller that saves a clip; empty is off.
     pub pad: String,
     /// Games with their own quality and length. "" keeps what all others use while
@@ -166,6 +168,7 @@ impl Default for StudioExtras {
             after_s: 0,
             any_game: false,
             skip: vec![],
+            pads: vec![],
             pad: String::new(),
             own: BTreeMap::new(),
             own_now: String::new(),
@@ -405,6 +408,10 @@ impl StudioExtras {
                 if replay_clip_core::pad::COMBOS.iter().any(|c| c.0 == v) {
                     out.pad = v.to_owned();
                 }
+            } else if let Some(v) = line.strip_prefix("pad_look=") {
+                if !v.is_empty() && v.len() < 8000 && out.pads.len() < 60 {
+                    out.pads.push(v.to_owned());
+                }
             } else if let Some(v) = line.strip_prefix("skip=") {
                 if !v.is_empty() && out.skip.len() < 200 {
                     out.skip.push(v.to_owned());
@@ -516,6 +523,9 @@ impl StudioExtras {
         writeln!(w, "snap_px={}", self.snap_px)?;
         writeln!(w, "after_s={}", self.after_s)?;
         writeln!(w, "pad={}", self.pad)?;
+        for p in self.pads.iter().filter(|p| !p.contains(['\n', '\r'])) {
+            writeln!(w, "pad_look={p}")?;
+        }
         for g in self.skip.iter().filter(|g| !g.contains(['\n', '\r'])) {
             writeln!(w, "skip={g}")?;
         }
@@ -622,13 +632,14 @@ mod tests {
         assert!(old.pad.is_empty() && old.after_s == 0 && old.own.is_empty());
         assert!(StudioExtras::default().drive);
         let all = Own { resolution: OutputResolution::P1080, bitrate_mbps: 16, fps: 60, replay_ms: 30_000 };
-        let mut e = StudioExtras { pad: "sticks".into(), after_s: 5, any_game: true, skip: vec!["Puck".into()], ..Default::default() };
+        let mut e = StudioExtras { pad: "sticks".into(), after_s: 5, any_game: true, skip: vec!["Puck".into()], pads: vec!["#ff5a26 shell=#112233".into()], ..Default::default() };
         assert_eq!(e.set_own("Fortnite", true, all), Some(all));
         let long = Own { replay_ms: 600_000, ..all };
         assert_eq!(e.change_own("Roblox", long), Some(all));
         let mut e = StudioExtras::from_text(&e.to_text().unwrap()).unwrap();
         assert!(e.drive && e.any_game);
         assert_eq!((e.pad.as_str(), e.after_s, e.skip.len()), ("sticks", 5, 1));
+        assert_eq!(e.pads, ["#ff5a26 shell=#112233"]);
         assert_eq!(e.change_own("Roblox", all), None);
         assert_eq!(e.change_own("Fortnite", all), Some(long));
         assert_eq!(e.set_own("Fortnite", false, long), Some(all));

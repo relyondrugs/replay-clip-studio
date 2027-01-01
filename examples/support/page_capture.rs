@@ -1,6 +1,7 @@
 //! Capture: the preview with its editing tools, Latest clips beside it, and scenes,
 //! sources, sound and the replay buffer along the bottom.
 use super::*;
+use pad_studio::PadStudio;
 use live_studio::{Row, Shape, display_label, kind_title, list_windows};
 use replay_clip_core::{
     audio_devices::{AudioDevice, AudioFlow},
@@ -90,6 +91,11 @@ enum Dialog {
     Text {
         key: u64,
         marked: bool,
+    },
+    Pad {
+        key: u64,
+        marked: bool,
+        pads: Box<PadStudio>,
     },
     Web {
         key: u64,
@@ -266,7 +272,7 @@ pub(crate) fn sound_icon(s: &audio_plan::PlannedSource) -> &'static str {
 }
 fn kind_icon(k: Kind) -> &'static str {
     match k {
-        Kind::Game => "pad",
+        Kind::Game | Kind::Pad => "pad",
         Kind::Window => "win",
         Kind::Display => "cap",
         Kind::Camera => "cam",
@@ -1020,8 +1026,15 @@ impl App {
         let all = PRESETS.iter().map(|n| (n.to_string(), n.to_string()));
         let mut chosen = None;
         for (id, name) in all.chain(own.clone()) {
-            let open = list.iter().any(|w| self.is_preset(&id, w));
+            let window = list.iter().find(|w| self.is_preset(&id, w));
+            let open = window.is_some();
+            let mut logo = self.game_art.of(ui.ctx(), &id);
+            if let Some(w) = window.filter(|_| logo.is_none()) {
+                self.game_art.open(ui.ctx(), &id, || window_targets::program_of(w.pid));
+                logo = self.game_art.of(ui.ctx(), &id);
+            }
             let o = Item {
+                mark: Some(Mark(logo, &name)),
                 on: self.extras.preset == id,
                 key: if open { "Open" } else { "" },
                 ..Default::default()
@@ -1164,6 +1177,11 @@ impl App {
             && let Some(key) = self.studio.add(Kind::Text, None)
         {
             self.stage.dialog = Some(Dialog::Text { key, marked: true });
+        }
+        if item(ui, "Controller", ico(Kind::Pad))
+            && let Some(key) = self.studio.add(Kind::Pad, None)
+        {
+            self.stage.dialog = Some(Dialog::Pad { key, marked: true, pads: Default::default() });
         }
         for (name, kind) in [("Image", Kind::Image), ("Video", Kind::Media)] {
             if item(ui, name, ico(kind))
@@ -1558,6 +1576,11 @@ impl App {
                     self.open_source_settings(row.key);
                 }
             }
+            Kind::Pad => {
+                if pick(ui, "Change controller…") {
+                    self.open_source_settings(row.key);
+                }
+            }
             _ => {
                 if pick(ui, "Edit web page…") {
                     self.open_source_settings(row.key);
@@ -1571,6 +1594,7 @@ impl App {
         };
         self.stage.dialog = match r.layer.kind {
             Kind::Text => Some(Dialog::Text { key, marked: false }),
+            Kind::Pad => Some(Dialog::Pad { key, marked: false, pads: Default::default() }),
             Kind::Browser => Some(Dialog::Web {
                 key,
                 url: r.url.clone(),
@@ -1591,11 +1615,13 @@ impl App {
             Dialog::Place { key, .. }
             | Dialog::Color { key, .. }
             | Dialog::Text { key, .. }
+            | Dialog::Pad { key, .. }
             | Dialog::Web { key, .. } => *key,
         };
         let Some(row) = self.studio.row(key).cloned() else {
             return;
         };
+        let mut looks_changed = false;
         let studio = &mut self.studio;
         let close = match &mut d {
             Dialog::Place { marked, .. } => {
@@ -1785,6 +1811,24 @@ impl App {
                 }
                 dialog_buttons(ui, &[("Done", true)]).is_some()
             }),
+            Dialog::Pad { marked, pads, .. } => {
+                let mut l = row.layer.clone();
+                let kept = self.extras.pads.len();
+                let close = pads.show(ctx, &mut l, &mut self.extras.pads, self.hwnd);
+                looks_changed = self.extras.pads.len() != kept;
+                // While something is dragged only the window shows it.
+                if l != row.layer && (close || !ctx.input(|i| i.pointer.any_down())) {
+                    if !std::mem::replace(marked, true) {
+                        studio.mark();
+                    }
+                    if let Some(r) = studio.row_mut(key) {
+                        r.layer = l;
+                        r.bind(Source::Text, String::new());
+                    }
+                    studio.changed();
+                }
+                close
+            }
             Dialog::Web {
                 url,
                 css,
@@ -1831,6 +1875,9 @@ impl App {
                 }
             }),
         };
+        if looks_changed {
+            self.save_all_preferences();
+        }
         if !close && self.stage.dialog.is_none() {
             self.stage.dialog = Some(d);
         }

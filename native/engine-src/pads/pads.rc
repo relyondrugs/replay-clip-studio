@@ -1,0 +1,4 @@
+xbox.pad RCDATA "xbox.pad"
+play.pad RCDATA "play.pad"
+xbox.jpg RCDATA "xbox.jpg"
+play.jpg RCDATA "play.jpg"

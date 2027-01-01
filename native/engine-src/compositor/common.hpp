@@ -383,7 +383,7 @@ inline uint32_t parse_hex_color(const std::string& hex, uint32_t fallback = 0xFF
 // ---------------- Shared Scene & Audio Plan Types ----------------
 struct LayerPlan {
     std::string id;
-    std::string kind; // game, window, display, camera, image, text, media, browser
+    std::string kind; // game, window, display, camera, image, text, pad, media, browser
     bool visible = true;
     bool locked = false;
     uint64_t hwnd = 0;

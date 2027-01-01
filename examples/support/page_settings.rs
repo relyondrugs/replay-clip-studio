@@ -538,7 +538,8 @@ impl App {
                     all.dedup();
                     for n in all {
                         let on = self.extras.skip.contains(&n);
-                        if tick(ui, &n.chars().take(40).collect::<String>(), on) {
+                        let mark = Some(Mark(self.game_art.of(ui.ctx(), &n), &n));
+                        if item(ui, &n.chars().take(40).collect::<String>(), Item { on, mark, ..Default::default() }) {
                             match on {
                                 true => self.extras.skip.retain(|s| *s != n),
                                 false => self.extras.skip.push(n),

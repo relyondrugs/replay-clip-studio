@@ -1,17 +1,21 @@
 //! Looks at game controllers, for saving a clip with a button combination. Xbox style
 //! controllers through Windows' own library, PlayStation ones from their plain reports.
 //! It only looks: every press still reaches the game, and nothing is kept or sent.
+//! A Controller source in the scene shows the same thing in the picture.
 use std::{
     ffi::c_void,
     io,
     ptr::null_mut,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+pub use replay_release_engine::PadView;
+use replay_release_engine::{PAD, PadShare};
 
 pub const UP: u32 = 0x1;
 pub const DOWN: u32 = 0x2;
@@ -335,6 +339,115 @@ impl Pads {
     }
 }
 
+/// The recorder's own way of writing a controller down.
+fn packed(p: Option<&Pad>) -> (u64, u64) {
+    let Some(p) = p else { return (0, 0) };
+    let mut keys = u64::from(p.buttons) | PadShare::THERE;
+    keys |= u64::from(p.triggers[0]) << 32 | u64::from(p.triggers[1]) << 40;
+    if p.sony {
+        keys |= PadShare::SONY;
+    }
+    let sticks = p.sticks.iter().rev().fold(0, |all, v| all << 16 | u64::from(*v as u16));
+    (keys, sticks)
+}
+/// With several controllers, the one somebody uses is shown.
+#[derive(Default)]
+struct InUse {
+    at: usize,
+    before: Vec<Pad>,
+}
+impl InUse {
+    fn pick(&mut self, now: &[Pad]) -> Option<Pad> {
+        let used = |i: usize| {
+            let Some((a, b)) = self.before.get(i).zip(now.get(i)) else { return false };
+            let far = |x: i16, y: i16| (i32::from(x) - i32::from(y)).abs() > 6000;
+            a.buttons != b.buttons
+                || a.sticks.iter().zip(&b.sticks).any(|(x, y)| far(*x, *y))
+                || a.triggers.iter().zip(&b.triggers).any(|(x, y)| x.abs_diff(*y) > 24)
+        };
+        if now.len() != self.before.len() {
+            self.at = self.at.min(now.len().saturating_sub(1));
+            self.before = now.to_vec();
+        } else if let Some(i) = (0..now.len()).find(|i| used(*i)) {
+            // Moving slowly still adds up, so the others are compared with where they were.
+            if !used(self.at) {
+                self.at = i;
+            }
+            self.before = now.to_vec();
+        }
+        now.get(self.at).copied()
+    }
+}
+/// Turns showing a controller in the picture on or off. Controllers are read only
+/// while the recorder really draws one.
+pub fn feed(on: bool) {
+    want(1, on);
+}
+/// The same for the window where a controller is customized.
+pub fn watch(on: bool) {
+    want(2, on);
+}
+fn want(who: u8, on: bool) {
+    static WANT: AtomicU8 = AtomicU8::new(0);
+    static RUNS: Mutex<bool> = Mutex::new(false);
+    match on {
+        true => WANT.fetch_or(who, Ordering::AcqRel),
+        false => WANT.fetch_and(!who, Ordering::AcqRel),
+    };
+    let mut runs = RUNS.lock().unwrap();
+    if !on || *runs {
+        return;
+    }
+    let work = || {
+        let (mut pads, mut used, mut asked) = (Pads::default(), InUse::default(), 0);
+        let mut quiet = Instant::now();
+        loop {
+            {
+                let mut runs = RUNS.lock().unwrap();
+                if WANT.load(Ordering::Acquire) == 0 {
+                    *runs = false;
+                    PAD.keys.store(0, Ordering::Relaxed);
+                    return;
+                }
+            }
+            let now = PAD.asked.load(Ordering::Relaxed);
+            if now != std::mem::replace(&mut asked, now) {
+                quiet = Instant::now();
+            }
+            if quiet.elapsed() > Duration::from_millis(500) {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            #[allow(unused_mut)]
+            let mut list = pads.look();
+            #[cfg(feature = "ui-script")]
+            list.extend(pretend());
+            let (keys, sticks) = packed(used.pick(&list).as_ref());
+            PAD.sticks.store(sticks, Ordering::Relaxed);
+            PAD.keys.store(keys, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(if list.is_empty() { 250 } else { 6 }));
+        }
+    };
+    *runs = thread::Builder::new().name("controller picture".into()).stack_size(128 << 10).spawn(work).is_ok();
+}
+/// Made-up presses for trying the picture without a controller.
+#[cfg(feature = "ui-script")]
+fn pretend() -> Option<Pad> {
+    let kind = std::env::var("REPLAY_STUDIO_FAKE_PAD").ok()?;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let mut p = Pad { sony: kind.contains("sony"), ..Default::default() };
+    if kind.contains("idle") {
+        return Some(p);
+    }
+    let all = [A, B, X, Y, UP, RIGHT, DOWN, LEFT, LB, RB, VIEW, MENU, HOME, L3, R3];
+    p.buttons = all[(t / 400) as usize % all.len()] | all[(t / 1100) as usize % all.len()];
+    let turn = (t % 2000) as f32 / 2000.0 * std::f32::consts::TAU;
+    let (s, c) = turn.sin_cos();
+    p.sticks = [c, s, s, c].map(|v| (v * 32000.0) as i16);
+    p.triggers = [((s + 1.0) * 127.0) as u8, ((c + 1.0) * 127.0) as u8];
+    Some(p)
+}
+
 /// Calls back once each time the combination is pressed, until dropped.
 pub struct PadKey {
     combo: String,
@@ -423,6 +536,27 @@ mod tests {
             let any = [L3 | R3, VIEW | RB, VIEW | DOWN].iter().any(|b| Watch::default().hit(c, *b, t));
             assert!(any || c == "view_hold", "{c}");
         }
+    }
+    #[test]
+    fn the_recorder_gets_the_controller_in_use() {
+        let p = Pad { sony: true, buttons: A | UP, triggers: [3, 250], sticks: [-1, 2, -32768, 32767] };
+        let (keys, sticks) = packed(Some(&p));
+        assert_eq!(keys as u32, A | UP);
+        assert_eq!((keys >> 32) as u16, 3 | 250 << 8);
+        assert!(keys & PadShare::THERE != 0 && keys & PadShare::SONY != 0);
+        let back: Vec<i16> = (0..4).map(|i| (sticks >> (16 * i)) as i16).collect();
+        assert_eq!(back, p.sticks);
+        assert_eq!(packed(None), (0, 0));
+
+        let (rest, press) = (Pad::default(), Pad { buttons: B, ..Default::default() });
+        let mut u = InUse::default();
+        assert_eq!(u.pick(&[]), None);
+        assert_eq!(u.pick(&[rest, p]), Some(rest));
+        assert_eq!(u.pick(&[rest, press]), Some(press));
+        assert_eq!(u.pick(&[rest, press]), Some(press)); // stays there while nothing moves
+        assert_eq!(u.pick(&[rest, rest]), Some(rest));
+        assert_eq!(u.pick(&[press, rest]), Some(press));
+        assert_eq!(u.pick(&[rest]), Some(rest)); // the other one was unplugged
     }
     #[test]
     fn looking_without_a_controller_is_harmless() {
