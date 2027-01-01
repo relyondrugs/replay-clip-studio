@@ -490,6 +490,7 @@ impl Studio {
                 l.id = r.layer_id();
                 l.capture_cursor &= self.cursor;
                 l.show_border = self.border;
+                l.name = r.name.clone();
                 layers.push((l, r.source.clone().unwrap()));
             }
         }

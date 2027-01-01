@@ -4,6 +4,8 @@
 use eframe::egui::Color32;
 use replay_clip_core::{
     clip_edit::{self, Cut},
+    clip_layers,
+    clip_style::Tone,
     desktop_shell,
 };
 use std::{
@@ -19,15 +21,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One picture, and next to it the sources that were moved, to be drawn on top.
+pub(super) struct Shot {
+    pub main: Vec<Color32>,
+    pub moved: Option<Vec<Color32>>,
+}
+fn colors(raw: &[u8]) -> Vec<Color32> {
+    raw.chunks_exact(4)
+        .map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]))
+        .collect()
+}
 pub(super) struct Player {
     fps: u64,
     end: u64,
     stop: Arc<AtomicBool>,
     heard: Option<Arc<AtomicU64>>,
     broken: Arc<AtomicBool>,
-    frames: Receiver<Vec<Color32>>,
+    frames: Receiver<Shot>,
     taken: u64,
-    held: Option<Vec<Color32>>,
+    held: Option<Shot>,
     /// The window ran out of pictures and wants to hear about the next one.
     hungry: Arc<AtomicBool>,
     clock: Cell<Clock>,
@@ -113,15 +125,32 @@ impl Player {
         let done = ended.clone();
         let hungry = Arc::new(AtomicBool::new(true));
         let wanted = hungry.clone();
+        let parts = cut.second().cloned();
+        let cut2 = cut.clone();
         std::thread::spawn(move || {
-            let mut raw = vec![0; w * h * 4];
+            let one = w * h * 4;
+            let mut raw = vec![0; if parts.is_some() { one * 2 } else { one }];
+            let tone = Tone::new(cut2.look, cut2.strength);
+            let mut n = 0;
             while pipe.read_exact(&mut raw).is_ok() {
-                // Video has no see-through parts, so nothing needs working out here.
-                let px = raw
-                    .chunks_exact(4)
-                    .map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], 255))
-                    .collect();
-                if tx.send(px).is_err() {
+                let moved = parts.as_ref().map(|p| {
+                    let (main, second) = raw.split_at_mut(one);
+                    let us = cut2.source_at_us((n * 2 + 1) * 500_000 / fps);
+                    let over = clip_layers::compose(
+                        main,
+                        second,
+                        [w, h],
+                        p,
+                        p.at_us(us),
+                        &cut2.extra.moved,
+                        tone.as_ref(),
+                        true,
+                    );
+                    colors(&over)
+                });
+                n += 1;
+                let shot = Shot { main: colors(&raw[..one]), moved };
+                if tx.send(shot).is_err() {
                     break;
                 }
                 if wanted.swap(false, Ordering::AcqRel) {
@@ -146,7 +175,7 @@ impl Player {
             children: vec![child],
             ended,
         };
-        if cut.lanes.is_empty() {
+        if !cut.has_sound() {
             return Ok(me);
         }
         let mut child = ffmpeg(clip, cut, None).spawn()?;
@@ -198,7 +227,7 @@ impl Player {
         Some(Duration::from_micros(due.saturating_sub(self.at_us())))
     }
     /// The newest picture that is due, if it has not been taken yet.
-    pub fn frame(&mut self) -> Option<Vec<Color32>> {
+    pub fn frame(&mut self) -> Option<Shot> {
         let mut due = None;
         loop {
             if self.held.is_none() {

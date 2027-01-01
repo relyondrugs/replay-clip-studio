@@ -257,7 +257,7 @@ impl PadView{
 }
 impl Drop for PadView{fn drop(&mut self){unsafe{(self.close)()}}}
 /// Same encoder settings; only the replay length may differ.
-fn joins(running:&gate::Profile,wanted:&gate::Profile)->bool{gate::Profile{replay_ms:running.replay_ms,on_drive:running.on_drive,with_replay:running.with_replay,..wanted.clone()}==*running}
+fn joins(running:&gate::Profile,wanted:&gate::Profile)->bool{gate::Profile{replay_ms:running.replay_ms,on_drive:running.on_drive,with_replay:running.with_replay,parts:running.parts,..wanted.clone()}==*running}
 impl NativeEngine{
  pub fn open_port_shim()->R<Self>{Self::open_on("")}
  /// `adapter` is an id from the engine's own `ready` event; empty is automatic.

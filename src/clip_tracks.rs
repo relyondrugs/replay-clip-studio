@@ -4,9 +4,13 @@
 use super::*;
 use crate::{
     clip_provenance::{self, Stem},
+    clip_layers::{self, Added, Extra, Layer, Parts, What},
     clip_style::{Frame, Look, Tone},
 };
-use std::{ffi::OsString, sync::atomic::AtomicBool};
+use std::{
+    ffi::OsString,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 /// Each part is one more open copy of the clip while exporting.
 pub const MAX_PARTS: usize = 20;
@@ -34,8 +38,39 @@ pub struct Cut {
     /// 0.0 to 1.0
     pub strength: f32,
     pub max_bytes: Option<u64>,
+    /// Moved sources, and added text, pictures and music.
+    pub extra: Extra,
+    /// The second video that moved sources come from.
+    pub parts: Option<Arc<Parts>>,
 }
 impl Cut {
+    /// The second video, but only when something in it was moved.
+    pub fn second(&self) -> Option<&Arc<Parts>> {
+        self.parts.as_ref().filter(|_| !self.extra.moved.is_empty())
+    }
+    pub fn has_sound(&self) -> bool {
+        !self.lanes.is_empty() || self.extra.music.is_some()
+    }
+    /// Position in the result of a moment of the clip.
+    pub fn result_at(&self, ms: u64) -> u64 {
+        let each = self.video.iter().enumerate();
+        each.map(|(i, [a, b])| (ms.clamp(*a, *b) - a) * 100 / self.pace(i)).sum()
+    }
+    /// The moment of the clip, in microseconds, that the result shows at a position.
+    pub fn source_at_us(&self, mut us: u64) -> u64 {
+        for (i, [a, _]) in self.video.iter().enumerate() {
+            let long = self.part_ms(i) * 1000;
+            if us < long || i + 1 == self.video.len() {
+                return a * 1000 + us.min(long) * self.pace(i) / 100;
+            }
+            us -= long;
+        }
+        0
+    }
+    /// When an added thing shows in the result.
+    pub fn when(&self, a: &Added) -> [u64; 2] {
+        a.span.map(|t| self.result_at(t))
+    }
     pub fn length_ms(&self) -> u64 {
         (0..self.video.len()).map(|i| self.part_ms(i)).sum()
     }
@@ -63,6 +98,7 @@ impl Cut {
         if !(self.speed.is_empty() || self.speed.len() == self.video.len())
             || self.speed.iter().any(|s| !(25..=400).contains(s))
             || !self.frame.valid()
+            || !self.extra.valid()
             || !(0.0..=1.0).contains(&self.strength)
         {
             return Err(invalid("The speed, shape or look could not be used."));
@@ -96,6 +132,11 @@ impl Cut {
                 cut.video.push([a, b]);
                 cut.speed.push(self.pace(i) as u16);
             }
+        }
+        if let Some(m) = &mut cut.extra.music {
+            m.skip_ms += at_ms.saturating_sub(m.at_ms);
+            m.begun |= at_ms > m.at_ms;
+            m.at_ms = m.at_ms.saturating_sub(at_ms);
         }
         cut
     }
@@ -163,6 +204,27 @@ fn tempo(pace: u64) -> String {
         p => format!(",atempo={:.4}", p as f64 / 100.0),
     }
 }
+/// The song over the whole result, named `[song]`.
+fn song_graph(cut: &Cut, input: usize) -> Option<String> {
+    let m = cut.extra.music.as_ref()?;
+    let len = cut.length_ms();
+    let mut g = format!("[{input}:a:0]aresample=48000:first_pts=0,{SILENT},volume={:.4}", m.gain);
+    if m.fade && !m.begun {
+        g += ",afade=t=in:d=0.8";
+    }
+    g += &format!(",adelay={}:all=1,apad,atrim=end={}", m.at_ms, secs(len));
+    if m.fade {
+        let f = (len / 4).clamp(1, 1500);
+        g += &format!(",afade=t=out:st={}:d={}", secs(len - f.min(len)), secs(f));
+    }
+    Some(g + "[song]")
+}
+fn song_input(cmd: &mut Command, cut: &Cut) {
+    if let Some(m) = &cut.extra.music {
+        cmd.args(["-protocol_whitelist", "file", "-ss", &secs(m.skip_ms), "-i"])
+            .arg(&m.path);
+    }
+}
 fn mix_graph(names: &[String]) -> String {
     const GUARD: &str = "alimiter=limit=0.95:level=0:latency=1[mix]";
     let taps: String = names.iter().map(|n| format!("[{n}]")).collect();
@@ -197,6 +259,323 @@ fn video_graph(cut: &Cut, stream: &str, fps: &str, after: &str) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------- moved and added things
+const TO_RGB: &str = "in_color_matrix=bt709:in_range=tv,format=gbrap";
+const TO_YUV: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuva420p";
+/// Opens the second video for the same parts as the clip.
+fn second_inputs(cmd: &mut Command, cut: &Cut, parts: &Parts) {
+    for [a, b] in &cut.video {
+        let from = (*a as i64 - parts.offset_us / 1000).max(0) as u64;
+        cmd.args(["-protocol_whitelist", "file", "-f", "mov"])
+            .args(["-ss", &secs(from), "-t", &secs(b - a), "-i"])
+            .arg(&parts.file);
+    }
+}
+/// The second video as `[2v0]`, `[2v1]` and so on, on the same pictures as the clip.
+fn second_graph(cut: &Cut, parts: &Parts, first: usize, fps: &str, taps: usize) -> Vec<String> {
+    let n = cut.video.len();
+    let mut out: Vec<_> = (cut.video.iter().enumerate())
+        .map(|(i, [a, _])| {
+            let pace = match cut.pace(i) {
+                100 => String::new(),
+                p => format!("*100/{p}"),
+            };
+            // It can begin a little after the clip; its first picture stands until then.
+            let late = (parts.offset_us / 1000 - *a as i64).max(0) as u64 * 100 / cut.pace(i);
+            let late = match late {
+                0 => String::new(),
+                ms => format!(",tpad=start_mode=clone:start_duration={}", secs(ms)),
+            };
+            format!(
+                "[{}:v:0]setpts='(PTS-mod(STARTPTS*TB,1/{fps})/TB){pace}',fps={fps}:start_time=0{late},tpad=stop_mode=clone:stop_duration=1,trim=end={},setsar=1,format=yuv420p[q{i}]",
+                first + i,
+                secs(cut.part_ms(i))
+            )
+        })
+        .collect();
+    let all: String = (0..n).map(|i| format!("[q{i}]")).collect();
+    let names: String = (0..taps).map(|i| format!("[2v{i}]")).collect();
+    let join = if n == 1 { String::new() } else { format!("concat=n={n}:v=1:a=0,") };
+    out.push(format!("{all}{join}split={taps}{names}"));
+    out
+}
+/// One source in one place, and when it was there.
+struct Stay<'a> {
+    layer: &'a Layer,
+    /// Seconds in the result.
+    when: Vec<[f64; 2]>,
+    /// It is only put back because it overlaps another one that was moved.
+    back: bool,
+}
+fn stays<'a>(cut: &Cut, parts: &'a Parts, fps: f64) -> io::Result<Vec<Stay<'a>>> {
+    let mut out: Vec<Stay> = vec![];
+    let mut base = 0.0;
+    for (i, [a, b]) in cut.video.iter().enumerate() {
+        let (a, b, pace) = (*a as f64 / 1000.0, *b as f64 / 1000.0, cut.pace(i) as f64 / 100.0);
+        // The first picture that is used, which moved onto the grid of the result.
+        let first = (a * fps - 1e-3).ceil() / fps;
+        for (n, l) in parts.layouts.iter().enumerate() {
+            let from = l.at_us as f64 / 1e6;
+            let to = parts.layouts.get(n + 1).map_or(f64::MAX, |l| l.at_us as f64 / 1e6);
+            if to <= a || from >= b {
+                continue;
+            }
+            let at = |t: f64| base + ((t - first) / pace).max(0.0);
+            let end = base + (b - a) / pace;
+            let when = [if from <= first { base } else { at(from) }, if to >= b { end } else { at(to) }];
+            let (off, back) = clip_layers::affected(&l.layers, &cut.extra.moved);
+            for i in off {
+                let (layer, back) = (&l.layers[i], back.contains(&i));
+                match out.iter_mut().find(|s| s.layer == layer && s.back == back) {
+                    Some(s) => match s.when.last_mut() {
+                        Some(w) if (w[1] - when[0]).abs() < 1e-4 => w[1] = when[1],
+                        _ => s.when.push(when),
+                    },
+                    None => out.push(Stay { layer, when: vec![when], back }),
+                }
+            }
+        }
+        base += (b - a) / pace;
+    }
+    if out.len() > 48 {
+        return Err(invalid(
+            "The sources moved around too often in this clip. Cut it into a shorter piece first.",
+        ));
+    }
+    Ok(out)
+}
+/// Filters between the joined parts `from` and the finished picture, which gets no name:
+/// takes out moved sources, colours and shapes the picture, and lays everything on top.
+struct Over<'a> {
+    cut: &'a Cut,
+    size: [u32; 2],
+    fps: &'a str,
+    /// Number of the first input for added things.
+    first: usize,
+}
+impl Over<'_> {
+    fn graph(&self, tone: &str, stays: &[Stay]) -> String {
+        let (cut, mut g, mut n) = (self.cut, String::new(), 0);
+        let half = 0.5 / self.fps.parse::<f64>().unwrap_or(60.0);
+        let enable = |when: &[[f64; 2]]| {
+            let all: Vec<_> = when
+                .iter()
+                .map(|[a, b]| format!("gte(t,{:.5})*lt(t,{:.5})", a - half, b - half))
+                .collect();
+            format!("enable='{}'", all.join("+"))
+        };
+        let mut tap = 0;
+        let mut take = || {
+            tap += 1;
+            format!("[2v{}]", tap - 1)
+        };
+        let crop = |[x, y, w, h]: clip_layers::Area| format!("crop={w}:{h}:{x}:{y}");
+        if !stays.is_empty() {
+            g += "[on0]";
+        }
+        for s in stays {
+            let l = s.layer;
+            let [x, y, w, h] = l.area;
+            g += &format!(";{}{},scale={w}:{h}", take(), crop(l.back));
+            if let Some(c) = l.cover {
+                g += &format!(
+                    "[b{n}];{}{},scale={w}:{h},format=yuv420p,extractplanes=y,lut=c0='if(gt(val,23),255,0)',dilation,dilation,dilation[c{n}];[b{n}][c{n}]alphamerge",
+                    take(),
+                    crop(c)
+                );
+            }
+            g += &format!("[p{n}];[on{n}][p{n}]overlay={x}:{y}:{}[on{}]", enable(&s.when), n + 1);
+            n += 1;
+        }
+        // A source in its own colours at a size, without the black it was drawn on.
+        let mut source = |l: &Layer, [w, h]: [i32; 2], tone: &str, n: usize| {
+            let (_, look, cover) = clip_layers::shown(l);
+            let mut g = format!(";{}{}", take(), crop(look));
+            match cover {
+                Some(c) => {
+                    g += &format!(
+                        "[b{n}];{}{},format=yuv420p,extractplanes=y,lut=c0='clip((val-21)*255/208,0,255)'[c{n}];[b{n}][c{n}]alphamerge,scale={w}:{h}:{TO_RGB},setparams=alpha_mode=premultiplied,unpremultiply=inplace=1,setparams=alpha_mode=straight",
+                        take(),
+                        crop(c)
+                    );
+                }
+                None => g += &format!(",format=yuva420p,scale={w}:{h}:{TO_RGB}"),
+            }
+            g + &format!("{tone},{TO_YUV}[p{n}]")
+        };
+        for s in stays.iter().filter(|s| s.back) {
+            let [x, y, w, h] = s.layer.pic;
+            g += &source(s.layer, [w, h], "", n);
+            g += &format!(";[on{n}][p{n}]overlay={x}:{y}:{}[on{}]", enable(&s.when), n + 1);
+            n += 1;
+        }
+        if !stays.is_empty() {
+            g += &format!(";[on{n}]null");
+            n += 1;
+        }
+        if !tone.is_empty() {
+            g += &format!(
+                ",format=gbrp{tone},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+            );
+        }
+        g += &cut.frame.graph(self.size);
+        let on_top: Vec<_> = (stays.iter().filter(|s| !s.back))
+            .filter_map(|s| {
+                let m = cut.extra.moved.iter().find(|m| m.id == s.layer.id)?;
+                Some((s, m.to?))
+            })
+            .collect();
+        if on_top.is_empty() && cut.extra.added.is_empty() {
+            return g;
+        }
+        g += &format!("[on{n}]");
+        let canvas = cut.frame.canvas(self.size);
+        for (s, to) in on_top {
+            let r = clip_layers::moved_rect(s.layer, to, canvas.map(|n| n as f32));
+            let [x, y, w, h] = r.map(|v| v.round() as i32);
+            g += &source(s.layer, [w.max(2), h.max(2)], tone, n);
+            g += &format!(";[on{n}][p{n}]overlay={x}:{y}:{}[on{}]", enable(&s.when), n + 1);
+            n += 1;
+        }
+        let len = cut.length_ms();
+        for (k, a) in cut.extra.added.iter().enumerate() {
+            let [from, to] = cut.when(a);
+            if from >= to {
+                // Cut out of the clip; its input still has to go somewhere.
+                g += &format!(";[{}:v:0]nullsink", self.first + k);
+                continue;
+            }
+            let [w, h] = clip_layers::pixels(a, canvas);
+            let [x, y, ..] = a.rect(canvas.map(|n| n as f32)).map(|v| v.round() as i32);
+            let fps = self.fps;
+            g += &format!(";[{}:v:0]", self.first + k);
+            g += &match gif(a) {
+                true => format!("fps={fps},setpts=PTS-STARTPTS+{}/TB", secs(from)),
+                false => format!("loop=loop=-1:size=1,setpts=N/{fps}/TB,trim=end={}", secs(len)),
+            };
+            g += &format!(",format=rgba,scale={w}:{h}:flags=lanczos");
+            if a.fade {
+                let f = clip_layers::fade_ms([from, to]);
+                g += &format!(
+                    ",fade=t=in:st={}:d={}:alpha=1,fade=t=out:st={}:d={}:alpha=1",
+                    secs(from), secs(f), secs(to - f), secs(f)
+                );
+            }
+            let when = [[from as f64 / 1000.0, to as f64 / 1000.0]];
+            g += &format!(
+                ",{TO_YUV}[p{n}];[on{n}][p{n}]overlay={x}:{y}:eof_action=pass:{}[on{}]",
+                enable(&when),
+                n + 1
+            );
+            n += 1;
+        }
+        g + &format!(";[on{n}]null")
+    }
+    /// How many times the second video is used.
+    fn taps(&self, stays: &[Stay]) -> usize {
+        let twice = |s: &Stay| 1 + usize::from(s.layer.cover.is_some());
+        let drawn = |s: &&Stay| {
+            s.back || self.cut.extra.moved.iter().any(|m| m.id == s.layer.id && m.to.is_some())
+        };
+        stays.iter().map(twice).sum::<usize>() + stays.iter().filter(drawn).map(twice).sum::<usize>()
+    }
+}
+fn gif(a: &Added) -> bool {
+    matches!(&a.what, What::Picture(p, _) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")))
+}
+/// Opens every added picture; text is drawn here, at the size it gets in the file.
+fn added_inputs(cmd: &mut Command, cut: &Cut, size: [u32; 2], fps: &str, work: &Path) -> io::Result<()> {
+    let canvas = cut.frame.canvas(size);
+    for (k, a) in cut.extra.added.iter().enumerate() {
+        cmd.args(["-protocol_whitelist", "file"]);
+        match &a.what {
+            What::Words(t) => {
+                let [w, h] = clip_layers::pixels(a, canvas);
+                let file = work.join(format!("text{k}.rgba"));
+                fs::write(&file, clip_layers::draw(t, [w, h]))?;
+                cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-framerate", fps])
+                    .args(["-video_size", &format!("{w}x{h}"), "-i"])
+                    .arg(file);
+            }
+            What::Picture(p, _) => {
+                if !p.is_file() {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    return Err(invalid(&format!("The picture {name} is not there any more.")));
+                }
+                if gif(a) {
+                    cmd.args(["-ignore_loop", "0", "-t", &secs(cut.length_ms())]);
+                }
+                cmd.arg("-i").arg(p);
+            }
+        }
+    }
+    Ok(())
+}
+/// A picture from a file for the window: width, height and every frame of it, at most
+/// `side` pixels wide and high. Only GIFs have more than one frame, 15 a second.
+pub fn load_picture(path: &Path, side: u32) -> io::Result<(usize, usize, Vec<Vec<u8>>)> {
+    let moving = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let mut ask = crate::tools::command("ffprobe");
+    ask.args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
+        .arg(path);
+    let text = String::from_utf8_lossy(&run(&mut ask, Duration::from_secs(10))?).into_owned();
+    let mut n = text.trim().split(',').filter_map(|n| n.trim().parse::<u32>().ok());
+    let (Some(w), Some(h)) = (n.next(), n.next()) else {
+        return Err(io::Error::other("this file has no picture"));
+    };
+    if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+        return Err(io::Error::other("this picture is too large"));
+    }
+    let k = (f64::from(side) / f64::from(w.max(h))).min(1.0);
+    let [w, h] = [w, h].map(|n| ((f64::from(n) * k).round() as usize).max(1));
+    let mut cmd = crate::tools::command("ffmpeg");
+    cmd.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i"]).arg(path);
+    cmd.args(["-frames:v", if moving { "150" } else { "1" }, "-vf"]);
+    cmd.arg(format!("{}scale={w}:{h},format=rgba", if moving { "fps=15," } else { "" }));
+    cmd.args(["-f", "rawvideo", "pipe:1"]);
+    let px = run_up_to(&mut cmd, Duration::from_secs(20), 150 * w * h * 4)?;
+    let frames: Vec<_> = px.chunks_exact(w * h * 4).map(<[u8]>::to_vec).collect();
+    match frames.is_empty() {
+        true => Err(io::Error::other("this picture could not be read")),
+        false => Ok((w, h, frames)),
+    }
+}
+/// How long a song is, in milliseconds.
+pub fn song_length(path: &Path) -> io::Result<u64> {
+    let mut ask = crate::tools::command("ffprobe");
+    ask.args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=index:format=duration", "-of", "csv=p=0"])
+        .arg(path);
+    let text = String::from_utf8_lossy(&run(&mut ask, Duration::from_secs(10))?).into_owned();
+    let mut lines = text.lines();
+    let sound = lines.next().is_some_and(|l| l.trim().parse::<u32>().is_ok());
+    let long = lines.next().and_then(|l| l.trim().parse::<f64>().ok());
+    match long.filter(|l| sound && *l > 0.1) {
+        Some(l) => Ok((l * 1000.0) as u64),
+        None => Err(io::Error::other("this file has no sound")),
+    }
+}
+/// One picture of the second video for the paused Editor, RGBA, scaled to this size.
+pub fn second_still(parts: &Parts, at_ms: u64, [w, h]: [usize; 2]) -> io::Result<Vec<u8>> {
+    let at = (at_ms as i64 - parts.offset_us / 1000).max(0) as u64;
+    // Near the very end there may be no later picture.
+    for back in [0, 20, 200] {
+        let mut cmd = crate::tools::command("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-threads", "2"])
+            .args(["-protocol_whitelist", "file,pipe", "-f", "mov"])
+            .args(["-ss", &secs(at.saturating_sub(back)), "-i"])
+            .arg(&parts.file)
+            .args(["-an", "-frames:v", "1", "-vf", &format!("scale={w}:{h}")])
+            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+        let px = run_up_to(&mut cmd, Duration::from_secs(10), w * h * 4)?;
+        if px.len() == w * h * 4 {
+            return Ok(px);
+        }
+    }
+    Err(io::Error::other("no picture"))
+}
+
 /// Arguments that play an edit as raw pictures (`Some(size)`) or as 48 kHz stereo.
 pub fn play_args(clip: &Path, cut: &Cut, picture: Option<(usize, usize, u64)>) -> Vec<OsString> {
     let mut cmd = crate::tools::command("ffmpeg");
@@ -211,7 +590,20 @@ pub fn play_args(clip: &Path, cut: &Cut, picture: Option<(usize, usize, u64)>) -
         cmd.args(["-threads", "2"]);
     }
     inputs(&mut cmd, clip, cut);
-    if let Some((w, h, fps)) = picture {
+    if let (Some((w, h, fps)), Some(parts)) = (picture, cut.second()) {
+        second_inputs(&mut cmd, cut, parts);
+        let fps = fps.to_string();
+        let mut graph = video_graph(cut, "v:0", &fps, &format!(",scale={w}:{h}[one];[one]null"));
+        let last = graph.pop().unwrap();
+        // The look comes here, where several cores share it; only the spots that change
+        // get it later.
+        let look = Tone::new(cut.look, cut.strength).map_or(String::new(), |t| t.graph());
+        graph.push(format!("{},format=rgba{look}[top]", last.strip_suffix("[vout]").unwrap()));
+        graph.extend(second_graph(cut, parts, cut.video.len(), &fps, 1));
+        graph.push(format!("[2v0]scale={w}:{h},format=rgba[low];[top][low]vstack[vout]"));
+        cmd.args(["-filter_complex", &graph.join(";"), "-map", "[vout]", "-an"]);
+        cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    } else if let Some((w, h, fps)) = picture {
         // The shape is drawn by the window itself, so it can be moved while playing.
         let look = Tone::new(cut.look, cut.strength).map_or(String::new(), |t| t.graph());
         let fit = format!(
@@ -222,7 +614,12 @@ pub fn play_args(clip: &Path, cut: &Cut, picture: Option<(usize, usize, u64)>) -
         cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
     } else {
         let mut graph = lane_graph(cut);
-        let names: Vec<_> = (0..cut.lanes.len()).map(|k| format!("t{k}")).collect();
+        let mut names: Vec<_> = (0..cut.lanes.len()).map(|k| format!("t{k}")).collect();
+        song_input(&mut cmd, cut);
+        if let Some(song) = song_graph(cut, cut.video.len()) {
+            graph.push(song);
+            names.push("song".into());
+        }
         graph.push(mix_graph(&names));
         cmd.args(["-filter_complex", &graph.join(";"), "-map", "[mix]"]);
         cmd.args(["-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]);
@@ -386,7 +783,7 @@ fn fit_size(cut: &Cut, max: u64, height: u64) -> io::Result<(u64, u64)> {
 }
 fn audio_count(cut: &Cut) -> usize {
     match cut.lanes.len() {
-        0 => 0,
+        0 => usize::from(cut.extra.music.is_some()),
         n if cut.separate && n > 1 => n + 1,
         _ => 1,
     }
@@ -418,14 +815,20 @@ pub(super) fn render(
             None => None,
             Some(max) => Some(fit_size(cut, (max as f64 * squeeze) as u64, 1080)?),
         };
-        let mut after = String::new();
-        if let Some(t) = Tone::new(cut.look, cut.strength) {
-            after += &format!(
-                ",format=gbrp{},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-                t.graph()
-            );
-        }
-        after += &cut.frame.graph(input.size);
+        let parts = match &cut.parts {
+            _ if cut.extra.moved.is_empty() => None,
+            Some(p) if p.size == input.size => Some(p),
+            _ => return Err(invalid("The sources of this clip can not be moved any more.")),
+        };
+        let n = cut.video.len();
+        let (second, added) = (parts.map_or(0, |_| n), cut.extra.added.len());
+        let stays = match parts {
+            Some(p) => stays(cut, p, fps.parse().unwrap_or(60.0))?,
+            None => vec![],
+        };
+        let over = Over { cut, size: input.size, fps: &fps, first: n + second };
+        let tone = Tone::new(cut.look, cut.strength).map_or(String::new(), |t| t.graph());
+        let mut after = over.graph(&tone, &stays);
         if let Some((short, _)) = size {
             // The short side, so an upright video keeps its sharpness too.
             after += &format!(
@@ -433,9 +836,12 @@ pub(super) fn render(
             );
         }
         let mut graph = video_graph(cut, &input.video_index.to_string(), &fps, &after);
+        if let (Some(p), false) = (parts, stays.is_empty()) {
+            graph.extend(second_graph(cut, p, n, &fps, over.taps(&stays)));
+        }
         graph.extend(lane_graph(cut));
         let several = audio_count(cut) > 1;
-        let names: Vec<_> = (0..cut.lanes.len())
+        let mut names: Vec<_> = (0..cut.lanes.len())
             .map(|k| match several {
                 true => {
                     graph.push(format!("[t{k}]asplit=2[m{k}][s{k}]"));
@@ -444,6 +850,10 @@ pub(super) fn render(
                 false => format!("t{k}"),
             })
             .collect();
+        if let Some(song) = song_graph(cut, n + second + added) {
+            graph.push(song);
+            names.push("song".into());
+        }
         if !names.is_empty() {
             graph.push(mix_graph(&names));
         }
@@ -461,6 +871,12 @@ pub(super) fn render(
             "mov,matroska",
         ]);
         inputs(&mut cmd, source, cut);
+        if let Some(p) = parts {
+            second_inputs(&mut cmd, cut, p);
+        }
+        let work = part.parent().ok_or_else(|| invalid("clip folder missing"))?;
+        added_inputs(&mut cmd, cut, input.size, &fps, work)?;
+        song_input(&mut cmd, cut);
         cmd.args(["-filter_complex", &graph.join(";"), "-map", "[vout]"]);
         if !names.is_empty() {
             cmd.args(["-map", "[mix]"]);
@@ -472,7 +888,7 @@ pub(super) fn render(
         }
         cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
         cmd.args(["-c:v", "libx264", "-threads:v", "4", "-pix_fmt", "yuv420p"]);
-        if Tone::new(cut.look, cut.strength).is_some() {
+        if !tone.is_empty() || !cut.extra.moved.is_empty() || added > 0 {
             cmd.args(["-colorspace", "bt709", "-color_range", "tv"]);
         }
         match size {
@@ -495,7 +911,7 @@ pub(super) fn render(
             let title = match (several, cut.lanes.len()) {
                 (true, _) if n == 0 => "Stereo mix",
                 (true, _) => label(tracks, cut.lanes[n - 1].stream),
-                (_, 1) => label(tracks, cut.lanes[0].stream),
+                (_, 1) if cut.extra.music.is_none() => label(tracks, cut.lanes[0].stream),
                 _ => "Stereo mix",
             };
             cmd.args([
@@ -784,6 +1200,162 @@ mod tests {
         assert!(bad.validate(5000).is_err());
         bad.speed = vec![100, 10, 100];
         assert!(bad.validate(5000).is_err());
+    }
+    /// A clip with a camera that moves after 2 s and a see-through disc, and its second
+    /// video, made the way the recorder makes them. Also the same clip without them.
+    fn apart(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+        let (clip, clean) = (dir.join("apart.mp4"), dir.join("clean.mp4"));
+        let second = clip_layers::parts_file(&clip).unwrap();
+        fs::create_dir_all(second.parent().unwrap())?;
+        let made = dir.join("second.mp4");
+        let disc = "color=white:s=80x80:r=60:d=4,format=gbrap,geq=r=40:g=220:b=60:a='if(lt(hypot(X-40,Y-40),38),160,0)'";
+        let graph = format!(
+            "testsrc2=s=640x360:r=60:d=4,format=yuv444p,split=5[g][g1][g2][g3][g4];[g4]scale=out_color_matrix=bt709:out_range=tv[clean];\
+             color=0xC03050:s=120x80:r=60:d=4,format=gbrp,split=3[k1][k2][k3];{disc},split=3[d1][d2][d3];\
+             [g][k1]overlay=20:20:format=rgb:enable='lt(t,1.995)'[a];[a][k2]overlay=400:200:format=rgb:enable='gte(t,1.995)'[b];\
+             [b][d1]overlay=100:60:format=rgb,scale=out_color_matrix=bt709:out_range=tv[clip];\
+             color=black:s=640x360:r=60:d=4,format=gbrp[e];[e][k3]overlay=6:6:format=rgb[e1];\
+             [g1]crop=132:92:14:14[b1];[g2]crop=132:92:394:194[b2];[e1][b1]overlay=160:0:format=rgb:enable='lt(t,1.995)'[e2];\
+             [e2][b2]overlay=160:0:format=rgb:enable='gte(t,1.995)'[e3];[e3][d2]overlay=326:6:format=rgb[e4];\
+             [g3]crop=92:92:94:54[b3];[e4][b3]overlay=432:0:format=rgb[e5];\
+             [d3]alphaextract,format=gbrp,pad=92:92:6:6[m];[e5][m]overlay=536:0:format=rgb,scale=out_color_matrix=bt709:out_range=tv[second]"
+        );
+        let mut c = crate::tools::command("ffmpeg");
+        c.args(["-nostdin", "-v", "error", "-filter_complex", &graph]);
+        for (name, to) in [("clip", &clip), ("second", &made), ("clean", &clean)] {
+            c.args(["-map", &format!("[{name}]")]);
+            c.args(["-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+            c.args(["-colorspace", "bt709", "-color_range", "tv"]).arg(to);
+        }
+        run(&mut c, Duration::from_secs(60))?;
+        let camera = |x: i32, y: i32| {
+            format!(r#"{{"id":"c","kind":"camera","name":"","box":[{},{},132,92],"pic":[{x},{y},120,80],"look":[0,0,132,92],"back":[160,0,132,92]}}"#, x - 6, y - 6)
+        };
+        let disc = r#"{"id":"d","kind":"image","name":"","box":[94,54,92,92],"pic":[100,60,80,80],"look":[320,0,92,92],"back":[432,0,92,92],"cover":[536,0,92,92]}"#;
+        let list = format!(
+            r#"{{"v":1,"clip":{},"w":640,"h":360,"offsetUs":0,"layouts":[{{"atUs":0,"layers":[{},{disc}]}},{{"atUs":2000000,"layers":[{},{disc}]}}]}}"#,
+            fs::metadata(&clip)?.len(), camera(20, 20), camera(400, 200)
+        );
+        let mut all = fs::read(&made)?;
+        all.extend((list.len() as u32 + 20).to_be_bytes());
+        all.extend(b"free");
+        all.extend(list.as_bytes());
+        all.extend((list.len() as u32).to_le_bytes());
+        all.extend(b"RCSPART1");
+        fs::write(second, all)?;
+        Ok((clip, clean))
+    }
+    fn picture(clip: &Path, at: f64) -> Vec<u8> {
+        let mut c = crate::tools::command("ffmpeg");
+        c.args(["-nostdin", "-v", "error", "-ss", &format!("{at:.4}"), "-i"]).arg(clip);
+        c.args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+        run_up_to(&mut c, Duration::from_secs(20), 1 << 24).unwrap()
+    }
+    /// How far two pictures are apart on average inside one area.
+    fn off(a: &[u8], b: &[u8], wide: usize, [x, y, w, h]: [usize; 4]) -> f64 {
+        let mut sum = 0u64;
+        for y in y..y + h {
+            for i in (y * wide + x) * 3..(y * wide + x + w) * 3 {
+                sum += u64::from(a[i].abs_diff(b[i]));
+            }
+        }
+        sum as f64 / (w * h * 3) as f64
+    }
+    #[test]
+    #[cfg(feature = "desktop-ui")]
+    #[ignore = "synthetic FFmpeg integration; run with --ignored"]
+    fn sources_move_or_go_and_text_pictures_and_music_arrive() -> io::Result<()> {
+        use crate::clip_layers::{Edge, Font, Moved, Music, Place, Words};
+        use crate::clip_style::Shape;
+        let stage = Stage::create(&std::env::temp_dir())?;
+        let dir = stage.0.canonicalize()?;
+        let store = dir.join("store");
+        let (clip, clean) = apart(&dir)?;
+        let parts = Parts::of(&clip).expect("its second video");
+        let gone = |id: &str| Moved { id: id.into(), to: None };
+        let base = Cut { video: vec![[0, 4000]], parts: Some(parts.clone()), ..Default::default() };
+        // Both gone: the same as if they had never been there, on both sides of the change.
+        let mut cut = base.clone();
+        cut.extra.moved = vec![gone("c"), gone("d")];
+        let out = dir.join("gone.mp4");
+        export_cut(&clip, &out, &store, &cut)?;
+        for n in [30, 118, 119, 120, 121, 210] {
+            let t = f64::from(n) / 60.0 - 0.004; // just before, so exactly this picture
+            let (a, b) = (picture(&out, t), picture(&clean, t));
+            assert!(off(&a, &b, 640, [0, 0, 640, 360]) < 2.0, "{t}");
+            assert!(off(&a, &b, 640, [14, 14, 170, 130]) < 6.0, "{t}");
+            // Random dots, which never compress twice the same way.
+            assert!(off(&a, &b, 640, [394, 194, 132, 92]) < 9.0, "{t}");
+            let place = if n < 120 { [14, 14, 132, 92] } else { [394, 194, 132, 92] };
+            let with = off(&picture(&clip, t), &b, 640, place);
+            assert!(with > 27.0, "the camera itself is far from both limits: {with}");
+        }
+        // Only the camera: the disc that overlaps it is still whole.
+        cut.extra.moved = vec![Moved { id: "c".into(), to: Some(Place { x: 0.8, y: 0.8, size: 0.2 }) }];
+        let out = dir.join("moved.mp4");
+        export_cut(&clip, &out, &store, &cut)?;
+        for t in [1.0, 3.0] {
+            let (a, b, was) = (picture(&out, t), picture(&clean, t), picture(&clip, t));
+            assert!(off(&a, &b, 640, [20, 20, 74, 30]) < 6.0, "{t}");
+            assert!(off(&a, &was, 640, [145, 65, 30, 70]) < 6.0, "{t}");
+            let mid = (288 * 640 + 512) * 3;
+            for (v, want) in a[mid..mid + 3].iter().zip([0xC0, 0x30, 0x50]) {
+                assert!(v.abs_diff(want) < 12, "{t} {:?}", &a[mid..mid + 3]);
+            }
+        }
+        // Parts, speed, shape, look, text, picture and music in one. What plays is the same.
+        cut.video = vec![[500, 1500], [1700, 2500]];
+        cut.speed = vec![100, 50];
+        cut.frame.shape = Shape::Tall;
+        cut.look = Look::Warm;
+        cut.strength = 1.0;
+        let mut png = crate::tools::command("ffmpeg");
+        png.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=0x2040F0:s=50x50", "-frames:v", "1"]);
+        run(png.arg(dir.join("p.png")), Duration::from_secs(10))?;
+        let mut song = crate::tools::command("ffmpeg");
+        song.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=700:d=6"]);
+        run(song.arg(dir.join("s.wav")), Duration::from_secs(10))?;
+        assert!(song_length(&dir.join("s.wav"))?.abs_diff(6000) < 20 && song_length(&dir.join("p.png")).is_err());
+        assert_eq!(load_picture(&dir.join("p.png"), 25)?.2[0].len(), 25 * 25 * 4);
+        let added = |key, what, y, span, fade| Added { key, what, place: Place { x: 0.5, y, size: 0.3 }, span, fade };
+        let words = Words { text: "HI".into(), font: Font::Heavy, color: [255, 255, 255], edge: Edge::Box };
+        cut.extra.added = vec![
+            added(1, What::Picture(dir.join("p.png"), 1.0), 0.2, [0, 1000], false),
+            added(2, What::Words(words), 0.5, [1000, 4000], true),
+        ];
+        cut.extra.music = Some(Music { path: dir.join("s.wav"), gain: 0.5, skip_ms: 1000, at_ms: 1000, fade: false, len_ms: 6000, begun: false });
+        assert_eq!((cut.length_ms(), cut.when(&cut.extra.added[0]), cut.source_at_us(1_200_000)), (2600, [0, 500], 1_800_000));
+        let out = dir.join("all.mp4");
+        export_cut(&clip, &out, &store, &cut)?;
+        let v = crate::clip_inspect::inspect_clip(&out)?;
+        assert_eq!(v.video.map(|v| [v.width, v.height]), Some([360, 640]));
+        let (a, b) = (picture(&out, 0.3), picture(&out, 0.7));
+        let at = |px: &[u8], x: usize, y: usize| [0, 1, 2].map(|i| px[(y * 360 + x) * 3 + i]);
+        assert!(at(&a, 180, 128)[2] > 220 && at(&b, 180, 128)[2] != at(&a, 180, 128)[2]);
+        let white = |px: &[u8]| (270..370).flat_map(|y| (100..260).map(move |x| (x, y))).filter(|(x, y)| at(px, *x, *y).iter().all(|v| *v > 225)).count();
+        assert!(white(&picture(&out, 1.5)) > 400 && white(&a) < 50, "{} {}", white(&picture(&out, 1.5)), white(&a));
+        // The song itself is at -24 dB in stereo; half of that is 6 dB less.
+        let heard = [level(&out, 1, 700, "0.1", "0.7"), level(&out, 1, 700, "1.2", "0.6")];
+        assert!(heard[0] < -60.0 && (-32.0..-29.0).contains(&heard[1]), "{heard:?}");
+        // The player: clip and second video in one picture, then put together here.
+        let (w, h) = (320, 180);
+        let play = crate::tools::command("ffmpeg").args(play_args(&clip, &cut, Some((w, h, 60)))).output()?;
+        assert_eq!(play.stdout.len() / (w * h * 8), 156, "{}", String::from_utf8_lossy(&play.stderr));
+        let one = &play.stdout[30 * w * h * 8..31 * w * h * 8];
+        let (main, second) = one.split_at(w * h * 4);
+        let (mut main, us) = (main.to_vec(), cut.source_at_us(500_000));
+        let sheet = clip_layers::compose(&mut main, second, [w, h], &parts, parts.at_us(us), &cut.extra.moved, None, false);
+        let want = picture(&clean, us as f64 / 1e6);
+        let (x, y) = (20, 20);
+        for i in 0..3 {
+            assert!(main[(y * w + x) * 4 + i].abs_diff(want[(2 * y * 640 + 2 * x) * 3 + i]) < 20);
+            assert!(sheet[(y * w + x) * 4 + i].abs_diff([0xC0, 0x30, 0x50][i]) < 12);
+        }
+        let still = second_still(&parts, 1000, [w, h])?;
+        assert!(still[(20 * w + 20) * 4].abs_diff(0xC0) < 12);
+        drop(stage);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
     fn colour(clip: &Path, at: &str) -> [u8; 3] {
         let mut c = crate::tools::command("ffmpeg");

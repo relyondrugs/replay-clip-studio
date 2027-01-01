@@ -43,6 +43,8 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - A small "Clip saved" sign over your game that never shows up in your clips
 - A library with folders and favorites that also takes videos from other folders, joins clips and lets you drag them into a chat
 - An editor with a trimmer per sound track, speed for each part, looks, and vertical or square clips with blurred sides
+- Text, pictures, GIFs and music in the editor
+- Move your camera and other sources, or take them out, after the clip is made (a switch in Settings, Recording)
 - Runs in the tray with the window fully closed, to use less memory
 
 ## Beta

@@ -153,7 +153,7 @@ fn layer_to_json(l: &Layer) -> Value {
         "loop": l.loop_media, "muted": l.muted, "playing": l.playing,
         "w": l.browser_w, "h": l.browser_h, "sy": l.scale_y, "turn": l.rotation, "fx": l.flip_h,
         "fy": l.flip_v, "sharp": l.sharp, "blend": word(&BLENDS, l.blend), "bri": l.brightness,
-        "con": l.contrast, "sat": l.saturation})
+        "con": l.contrast, "sat": l.saturation, "name": l.name})
 }
 fn layer_from_json(v: &Value) -> Option<Layer> {
     let mut l = Layer::new(text(&v["id"])?, value(&KINDS, &v["kind"])?);
@@ -180,12 +180,13 @@ fn layer_from_json(v: &Value) -> Option<Layer> {
     l.sharp = v["sharp"].as_bool()?;
     l.blend = value(&BLENDS, &v["blend"])?;
     (l.brightness, l.contrast, l.saturation) = (real(&v["bri"])?, real(&v["con"])?, real(&v["sat"])?);
+    l.name = text(&v["name"])?;
     Some(l)
 }
 fn profile_to_json(p: &Profile) -> Value {
     json!({"native": p.native_size, "w": p.width, "h": p.height, "fps": p.fps,
         "mbps": p.bitrate_mbps, "ms": p.replay_ms, "encoder": p.encoder_id,
-        "drive": p.on_drive, "lead": p.with_replay})
+        "drive": p.on_drive, "lead": p.with_replay, "parts": p.parts})
 }
 fn profile_from_json(v: &Value) -> Option<Profile> {
     Some(Profile {
@@ -198,6 +199,7 @@ fn profile_from_json(v: &Value) -> Option<Profile> {
         encoder_id: text(&v["encoder"])?,
         on_drive: v["drive"] == true,
         with_replay: v["lead"] == true,
+        parts: v["parts"] == true,
     })
 }
 fn command_to_json(c: &Command) -> Value {

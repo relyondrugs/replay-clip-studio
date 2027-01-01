@@ -84,6 +84,9 @@ float4 ps_layer(VSOut i) : SV_Target {
     return float4(rgb, a);
 }
 
+// How much each place of a layer covers, as a grey picture.
+float4 ps_cover(VSOut i) : SV_Target { return ps_layer(i).aaaa; }
+
 VSOut vs_fs(uint id : SV_VertexID) {
     VSOut o;
     float2 p = float2((id << 1) & 2, id & 2);
@@ -91,6 +94,8 @@ VSOut vs_fs(uint id : SV_VertexID) {
     o.uv = p;
     return o;
 }
+
+float4 ps_plain(VSOut i) : SV_Target { return float4(srcTex.SampleLevel(linSamp, i.uv, 0).rgb, 1.0); }
 
 // Converts BGRA shader view (actually RGBA sampled in HLSL) -> swapped BGRA so raw readback is RGBA8
 float4 ps_rgba_copy(VSOut i) : SV_Target {

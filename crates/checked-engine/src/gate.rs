@@ -50,13 +50,15 @@ pub struct Layer {
  pub rotation:f32,pub flip_h:bool,pub flip_v:bool,pub sharp:bool,pub blend:Blend,
  /// Each -100 to 100, 0 leaves the picture as it is.
  pub brightness:f32,pub contrast:f32,pub saturation:f32,
+ /// What the person calls it; only kept with clips, for the editor.
+ pub name:String,
 }
 impl Layer {
  pub fn new(id:impl Into<String>,kind:LayerKind)->Self {
   Self {id:id.into(),kind,visible:false,locked:false,capture_cursor:true,show_border:false,
         opacity:100.,pos_x:0.,pos_y:0.,scale:100.,crop:[0.;4],fit:FitMode::Contain,text:String::new(),
         font_size:34.,color:"#ffffff".into(),bg:true,loop_media:true,muted:true,playing:true,browser_w:800,browser_h:600,
-        scale_y:0.,rotation:0.,flip_h:false,flip_v:false,sharp:false,blend:Blend::Normal,brightness:0.,contrast:0.,saturation:0.}
+        scale_y:0.,rotation:0.,flip_h:false,flip_v:false,sharp:false,blend:Blend::Normal,brightness:0.,contrast:0.,saturation:0.,name:String::new()}
  }
 }
 impl Transition {
@@ -94,8 +96,10 @@ pub struct Profile { pub native_size:bool,pub width:u32,pub height:u32,pub fps:u
  /// Keeps the replay in a private temporary file instead of memory.
  pub on_drive:bool,
  /// A recording begins with what the replay holds.
- pub with_replay:bool }
-impl Default for Profile { fn default()->Self {Self{native_size:false,width:1920,height:1080,fps:60,bitrate_mbps:16,replay_ms:30000,encoder_id:"auto".into(),on_drive:false,with_replay:false}} }
+ pub with_replay:bool,
+ /// Also keeps what lies over the game apart, so it can be moved later.
+ pub parts:bool }
+impl Default for Profile { fn default()->Self {Self{native_size:false,width:1920,height:1080,fps:60,bitrate_mbps:16,replay_ms:30000,encoder_id:"auto".into(),on_drive:false,with_replay:false,parts:false}} }
 
 /// Which part of the replay a clip gets. The default is everything that is kept.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -254,7 +258,7 @@ impl CaptureGate {
     ||!matches!(p.fps,30|60)||!(2..=80).contains(&p.bitrate_mbps)||!(5000..=1_860_000).contains(&p.replay_ms){return Err("This size, frame rate, bitrate or replay length cannot be recorded. Choose another in Settings, Recording.".into())}
   if !self.encoders.contains(&p.encoder_id){return Err("No video encoder is ready on this PC. Check Settings, Recording.".into())}
   Ok(json!({"cmd":cmd,"nativeSize":p.native_size,"width":p.width,"height":p.height,"fps":p.fps,
-   "bitrateMbps":p.bitrate_mbps,"replayMs":p.replay_ms,"encoderId":p.encoder_id,"onDrive":p.on_drive,"withReplay":p.with_replay,
+   "bitrateMbps":p.bitrate_mbps,"replayMs":p.replay_ms,"encoderId":p.encoder_id,"onDrive":p.on_drive,"withReplay":p.with_replay,"parts":p.parts,
    "outDir":unchanged(&self.output_dir,true)?}))
  }
  fn scene(&self,scene:&Scene)->R<Prepared>{
@@ -277,7 +281,7 @@ impl CaptureGate {
     "text":l.text,"fontSize":l.font_size,"color":l.color,"bg":l.bg,"loop":l.loop_media,"muted":l.muted,"playing":l.playing,
     "browserW":l.browser_w,"browserH":l.browser_h,
     "scaleY":l.scale_y,"rotation":l.rotation,"flipH":l.flip_h,"flipV":l.flip_v,"sharp":l.sharp,"blend":l.blend as u8,
-    "brightness":l.brightness,"contrast":l.contrast,"saturation":l.saturation});
+    "brightness":l.brightness,"contrast":l.contrast,"saturation":l.saturation,"name":l.name.chars().filter(|c|!c.is_control()).take(60).collect::<String>()});
    if l.visible {
     crossfade.push(FadeSource::of(l));
     if l.kind.is_drawn() { active.push((l.id.clone(),0)); }

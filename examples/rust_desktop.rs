@@ -650,6 +650,7 @@ impl App {
                     self.desktop.selecting = false;
                     self.desktop.marked.clear();
                 }
+                View::Editor if self.editor.as_mut().is_some_and(|e| e.let_go()) => (),
                 View::Editor => {
                     if self.editor.as_ref().is_some_and(|e| e.full) {
                         self.set_full(ctx, false);

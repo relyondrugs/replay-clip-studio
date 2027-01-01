@@ -60,7 +60,8 @@ pub use clip_rewrite::{Rewrite, rewrite_clip};
 mod clip_tracks;
 #[cfg(windows)]
 pub use clip_tracks::{
-    Cut, FILM, Lane, MAX_JOIN, MAX_PARTS, export_cut, film, join, small_copy, play_args, save_frame, waveform,
+    Cut, FILM, Lane, MAX_JOIN, MAX_PARTS, export_cut, film, join, load_picture, play_args, save_frame,
+    second_still, small_copy, song_length, waveform,
 };
 
 /// Filter text for listening to a clip in the Editor; ends in `[aout]`.
@@ -90,6 +91,10 @@ fn drain(mut pipe: impl Read, cap: usize) -> io::Result<(Vec<u8>, bool)> {
 }
 
 fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    run_up_to(cmd, timeout, 256 * 1024)
+}
+/// The same when pictures come back, which are larger than any text.
+fn run_up_to(cmd: &mut Command, timeout: Duration, cap: usize) -> io::Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -102,7 +107,7 @@ fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
         .spawn()?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let out = thread::spawn(move || drain(out, 256 * 1024));
+    let out = thread::spawn(move || drain(out, cap));
     let err = thread::spawn(move || drain(err, 4096));
     let start = Instant::now();
     let status = loop {
@@ -383,6 +388,9 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0.join("candidate.mp4"));
+        for i in 0..crate::clip_layers::MAX_ADDED {
+            let _ = fs::remove_file(self.0.join(format!("text{i}.rgba")));
+        }
         let _ = fs::remove_dir(&self.0);
     }
 }

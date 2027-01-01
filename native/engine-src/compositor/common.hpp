@@ -423,6 +423,7 @@ struct LayerPlan {
     int blend = 0;          // normal, add, screen, multiply, lighten, darken
     float brightness = 0.0f, contrast = 0.0f, saturation = 0.0f; // -100..100
     std::string browser_url;
+    std::string name; // what the person calls it
 };
 
 struct ScenePlan {
@@ -473,6 +474,7 @@ struct EncodeProfile {
     uint32_t replay_ms = 30000;
     bool on_drive = false; // the replay waits in a temporary file instead of memory
     bool native_size = false;
+    bool parts = false; // also keep the camera, texts and so on apart, so they can be moved later
 };
 
 inline ScenePlan parse_scene_plan(const Json& j, uint64_t version) {
@@ -531,6 +533,7 @@ inline ScenePlan parse_scene_plan(const Json& j, uint64_t version) {
             l.capture_cursor = item.flag("captureCursor", true);
             l.show_border = item.flag("showBorder", false);
             l.browser_url = item.str("url");
+            l.name = item.str("name");
             l.scale_y = static_cast<float>(std::clamp(item.num("scaleY", 0.0), 0.0, 400.0));
             l.rotation = static_cast<float>(std::clamp(item.num("rotation", 0.0), -360.0, 360.0));
             l.flip_h = item.flag("flipH", false);

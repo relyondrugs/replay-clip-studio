@@ -248,6 +248,7 @@ struct SaveResult {
     uint64_t save_ms = 0;
     uint64_t frames = 0;
     bool has_audio = false;
+    int64_t start_qpc = 0, end_qpc = 0;
 };
 
 inline bool is_annex_b_idr(const uint8_t* p, size_t n) {
@@ -367,7 +368,8 @@ template<class Bytes> void write_compressed_sample(
     hr_check(writer->WriteSample(stream_idx, sample.Get()), "WriteSample");
 }
 
-inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string& out_dir) {
+// `exact` names the file; otherwise it gets the name of the moment inside out_dir.
+inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string& out_dir, const std::string& exact = {}) {
     SaveResult res;
     auto t0 = std::chrono::steady_clock::now();
     if (snap.video.empty() || !snap.video_type) {
@@ -376,7 +378,7 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
     }
     std::string final_path, tmp_path;
     try {
-        final_path = unique_mp4_path(out_dir, "Replay");
+        final_path = exact.empty() ? unique_mp4_path(out_dir, "Replay") : exact;
         tmp_path = final_path + ".saving.mp4";
         DWORD v_idx = 0, a_idx = DWORD(-1);
         bool has_audio = false;
@@ -421,6 +423,7 @@ inline SaveResult save_snapshot_mp4(const RingSnapshot& snap, const std::string&
         }
         res.ok = true;
         res.path = final_path;
+        res.start_qpc = snap.start_qpc; res.end_qpc = snap.end_qpc;
         res.name = wide_to_utf8(std::filesystem::path(utf8_to_wide(final_path)).filename().wstring());
         res.duration_ms = uint64_t(std::max<int64_t>(0, (snap.end_qpc - snap.start_qpc) / 10000));
         res.frames = snap.video.size();
@@ -623,6 +626,24 @@ public:
         return s;
     }
 
+    // The pictures that go with a clip from `from` to `to`, from the key frame before it on.
+    RingSnapshot between(int64_t from, int64_t to) {
+        std::lock_guard<std::mutex> lk(mu);
+        RingSnapshot s;
+        size_t start = video.size();
+        for (size_t i = 0; i < video.size(); ++i) {
+            if (!video[i].is_idr) continue;
+            if (start < video.size() && video[i].qpc_100ns > from + 50000) break;
+            start = i;
+        }
+        if (start >= video.size() || video[start].qpc_100ns >= to) return s;
+        for (size_t i = start; i < video.size() && video[i].qpc_100ns < to; ++i) s.video.push_back(video[i]);
+        s.start_qpc = s.video.front().qpc_100ns;
+        s.end_qpc = s.video.back().qpc_100ns + s.video.back().duration_100ns;
+        s.video_type = video_type;
+        return s;
+    }
+
 private:
     // A device added while replay ran has no sound from before that. Its track still
     // covers the whole clip, so it stays in step: silent, or, for what was the only
@@ -754,6 +775,8 @@ public:
     bool is_recording() const { return active; }
     uint64_t duration_ms() const { return rec_ms.load(); }
     std::string failure() { std::lock_guard<std::mutex> lk(mu); return last_err; }
+    // When the recording's first picture was taken, or 0 before there is one.
+    int64_t began() { std::lock_guard<std::mutex> lk(mu); return active ? base_qpc : 0; }
 
     // Deferred open: waits for the first IDR packet so MF_MT_MPEG_SEQUENCE_HEADER (SPS/PPS) is guaranteed populated!
     void request_start(const std::string& out_dir) {
@@ -860,6 +883,7 @@ public:
             res.path = final_path;
             res.name = wide_to_utf8(std::filesystem::path(utf8_to_wide(final_path)).filename().wstring());
             res.duration_ms = rec_ms.load();
+            res.start_qpc = base_qpc; res.end_qpc = base_qpc + int64_t(rec_ms.load()) * 10000;
             res.frames = v_frames;
             res.has_audio = has_audio;
             res.save_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -939,6 +963,7 @@ class VideoEncoder {
     std::map<LONGLONG, std::pair<int64_t, int64_t>> in_meta;
     int permits = 0;
     int64_t epoch_qpc = 0;
+    bool begun = false;
     int64_t next_idr_ts = 10000000;
     uint32_t W = 0, H = 0, FPS = 60, bitrate_bps = 16000000;
     std::atomic<uint64_t> encoded_count{0};
@@ -1245,6 +1270,9 @@ public:
         }
     }
 
+    // Two encoders with the same epoch put their key frames at the same moments.
+    int64_t epoch() const { return epoch_qpc; }
+    void same_epoch(int64_t t) { if (!epoch_qpc) epoch_qpc = t; }
     bool submit_canvas(ProgramRenderer& ren, int64_t frame_qpc, int64_t dur_100ns) {
         if (permits <= 0) {
             ++dropped_count;
@@ -1260,7 +1288,8 @@ public:
             ren.blit_to_nv12(vp_out[slot].Get());
             if (!epoch_qpc) epoch_qpc = frame_qpc;
             LONGLONG ts = frame_qpc - epoch_qpc;
-            if (ts == 0 || ts >= next_idr_ts) {
+            if (!begun || ts >= next_idr_ts) {
+                begun = true;
                 set_u32_opt(codec.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
                 next_idr_ts = (ts / 10000000LL + 1) * 10000000LL;
             }

@@ -81,6 +81,8 @@ pub struct StudioExtras {
     pub drive: bool,
     /// A recording also has what the replay already held.
     pub lead: bool,
+    /// Cameras, texts and other sources are also kept apart, so they can be moved later.
+    pub apart: bool,
     /// A clip never repeats what an earlier one already has.
     pub fresh: bool,
     /// Seconds after the press that still belong to the clip.
@@ -167,6 +169,7 @@ impl Default for StudioExtras {
             limit_gb: 0,
             drive: true,
             lead: false,
+            apart: false,
             fresh: false,
             after_s: 0,
             any_game: false,
@@ -180,8 +183,9 @@ impl Default for StudioExtras {
     }
 }
 
-const FLAGS: [&str; 22] = [
+const FLAGS: [&str; 23] = [
     "drive",
+    "apart",
     "lead",
     "fresh",
     "any_game",
@@ -258,6 +262,7 @@ impl StudioExtras {
         Some(match key {
             "drive" => &mut self.drive,
             "lead" => &mut self.lead,
+            "apart" => &mut self.apart,
             "fresh" => &mut self.fresh,
             "any_game" => &mut self.any_game,
             "replay_at_start" => &mut self.replay_at_start,
@@ -637,16 +642,16 @@ mod tests {
     #[test]
     fn new_choices_are_kept_and_an_update_changes_nothing() {
         let old = StudioExtras::from_text(&format!("{MAGIC}limit_gb=5\n")).unwrap();
-        assert!(!old.drive && !old.lead && !old.fresh && !old.any_game);
+        assert!(!old.drive && !old.apart && !old.lead && !old.fresh && !old.any_game);
         assert!(old.pad.is_empty() && old.after_s == 0 && old.own.is_empty());
         assert!(StudioExtras::default().drive);
         let all = Own { resolution: OutputResolution::P1080, bitrate_mbps: 16, fps: 60, replay_ms: 30_000 };
-        let mut e = StudioExtras { pad: "sticks".into(), after_s: 5, any_game: true, skip: vec!["Puck".into()], pads: vec!["#ff5a26 shell=#112233".into()], ..Default::default() };
+        let mut e = StudioExtras { apart: true, pad: "sticks".into(), after_s: 5, any_game: true, skip: vec!["Puck".into()], pads: vec!["#ff5a26 shell=#112233".into()], ..Default::default() };
         assert_eq!(e.set_own("Fortnite", true, all), Some(all));
         let long = Own { replay_ms: 600_000, ..all };
         assert_eq!(e.change_own("Roblox", long), Some(all));
         let mut e = StudioExtras::from_text(&e.to_text().unwrap()).unwrap();
-        assert!(e.drive && e.any_game);
+        assert!(e.drive && e.any_game && e.apart);
         assert_eq!((e.pad.as_str(), e.after_s, e.skip.len()), ("sticks", 5, 1));
         assert_eq!(e.pads, ["#ff5a26 shell=#112233"]);
         assert_eq!(e.change_own("Roblox", all), None);

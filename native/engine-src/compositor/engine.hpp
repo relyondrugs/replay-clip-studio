@@ -1,6 +1,7 @@
 #pragma once
 #include "encoder_mux.hpp"
 #include "sources.hpp"
+#include "parts.hpp"
 #include "camera_out.hpp"
 
 #include "active_wait.hpp"
@@ -53,6 +54,7 @@ class CompositorEngine {
     std::atomic<bool> arm_pending{false};    // replay asked for while a recording runs
     bool pending_on_drive = false;           // guarded by state_mu
     uint32_t pending_replay_ms = 30000;      // guarded by state_mu
+    std::atomic<uint32_t> pending_ms{0};     // the same, for the render thread
     std::atomic<bool> recording_flag{false}; // continuous MP4 recording active
     std::atomic<bool> preview_enabled{false};
     std::atomic<bool> camera_want{false}, camera_on{false}, camera_seen{false}; // the virtual camera: asked for, running, being looked at
@@ -74,6 +76,28 @@ class CompositorEngine {
     std::deque<Shot> shots; // protected by state_mu
 
     std::unique_ptr<VideoEncoder> encoder;
+    std::mutex parts_mu;                 // held while `parts` changes or is used off the render thread
+    std::shared_ptr<PartsMaker> parts;   // only when the person wants to move sources later
+    std::shared_ptr<PartsMaker> parts_now() { std::lock_guard<std::mutex> lk(parts_mu); return parts; }
+    void set_parts(std::shared_ptr<PartsMaker> p) { std::lock_guard<std::mutex> lk(parts_mu); parts.swap(p); }
+    // Trouble with the extra video never costs the clip.
+    template<class F> void with_parts(F&& f) {
+        auto p = parts_now();
+        if (!p) return;
+        try { f(*p); } catch (const std::exception& e) {
+            set_parts(nullptr);
+            emit("{\"event\":\"error\",\"message\":" + json_escape(std::string("Sources are not kept apart right now: ") + e.what()) + "}");
+        }
+    }
+    SaveResult end_recording() {
+        auto r = recorder.stop();
+        with_parts([&](PartsMaker& p) { p.stop_recording(r); });
+        return r;
+    }
+    void abort_recording() {
+        recorder.abort();
+        with_parts([&](PartsMaker& p) { p.stop_recording({}); });
+    }
     std::atomic<double> actual_fps{0.0};
     std::atomic<uint64_t> total_encoded{0};
     std::atomic<uint64_t> total_dropped{0};
@@ -172,6 +196,10 @@ class CompositorEngine {
             }
             if (armed.load()) ring.push_video(std::move(pkt));
         };
+        const auto drain = [&] {
+            encoder->drain_events(on_video_packet);
+            with_parts([&](PartsMaker& p) { p.drain(armed.load(), recorder, [&] { return record_with_replay.load() && armed.load(); }); });
+        };
 
         try {
         while (!quit.load()) {
@@ -194,7 +222,7 @@ class CompositorEngine {
             }
             if (record_stop_pending.load()) {
                 // The render owner finalizes; the host/UI never blocks on sink I/O.
-                if (recorder.is_pending_or_recording()) emit_save_event("recorded", recorder.stop());
+                if (recorder.is_pending_or_recording()) emit_save_event("recorded", end_recording());
                 else emit(R"({"event":"record_stopped"})");
                 record_started_notified = false;
                 record_pending_since = 0;
@@ -278,6 +306,12 @@ class CompositorEngine {
                     }
                     if (!want_encoder.load()) throw std::runtime_error("Capture startup cancelled.");
                     ring.set_video_type(encoder->output_type());
+                    if (prof.parts) {
+                        try { set_parts(std::make_shared<PartsMaker>(gpu, out_w, out_h, prof, encoder->id())); }
+                        catch (const std::exception& e) {
+                            emit("{\"event\":\"error\",\"message\":" + json_escape(std::string("Sources are not kept apart: ") + e.what()) + "}");
+                        }
+                    }
                     {
                         std::lock_guard<std::mutex> lk(state_mu);
                         active_profile = prof;
@@ -310,9 +344,10 @@ class CompositorEngine {
                     recording_flag.store(false);
                     audio.stop_encoding();
                     encode_audio_requested.store(false);
-                    recorder.abort();
+                    abort_recording();
                     finish_later_save(true);
                     ring.clear();
+                    set_parts(nullptr);
                     encoder.reset();
                     record_pending_since = 0; record_started_notified = false;
                     { std::lock_guard<std::mutex> lk(state_mu);
@@ -325,7 +360,7 @@ class CompositorEngine {
                 }
             } else if (!need_enc && (enc_alive || admitted)) {
                 if (recorder.is_pending_or_recording()) {
-                    auto r = recorder.stop();
+                    auto r = end_recording();
                     emit_save_event("recorded", r);
                 }
                 encoder.reset();
@@ -334,6 +369,7 @@ class CompositorEngine {
                 encode_audio_requested.store(false);
                 finish_later_save(true);
                 ring.clear();
+                set_parts(nullptr);
                 actual_fps.store(0.0);
                 record_pending_since = 0; record_started_notified = false;
                 { std::lock_guard<std::mutex> lk(state_mu);
@@ -376,7 +412,7 @@ class CompositorEngine {
                 armed.store(false); arm_pending.store(false);
                 want_encoder.store(false);
                 recording_flag.store(false);
-                if (recorder.is_pending_or_recording()) emit_save_event("recorded", recorder.stop());
+                if (recorder.is_pending_or_recording()) emit_save_event("recorded", end_recording());
                 finish_later_save(true);
                 ring.clear();
                 emit("{\"event\":\"error\",\"message\":" + json_escape("Audio capture failed: " + audio.failure()) + "}");
@@ -388,6 +424,7 @@ class CompositorEngine {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if (arm_pending.load() && want_encoder.load()) {
                     ring.restart(pending_replay_ms, active_profile.bitrate_mbps, encode_audio_requested.load(), pending_on_drive);
+                    with_parts([&](PartsMaker& p) { p.restart(active_profile, pending_replay_ms, pending_on_drive); });
                     last_replay_ready = false;
                     armed.store(true);
                     arm_pending.store(false);
@@ -398,7 +435,7 @@ class CompositorEngine {
             // Start real recording only on the render owner; never reissue a pending writer.
             if (encoder && encoder_ready.load() && recording_flag.load()) {
                 if (auto failure = recorder.failure(); !failure.empty() && record_pending_since != 0) {
-                    recorder.abort();
+                    abort_recording();
                     recording_flag.store(false);
                     record_pending_since = 0;
                     record_started_notified = false;
@@ -408,9 +445,10 @@ class CompositorEngine {
                     std::string dir;
                     { std::lock_guard<std::mutex> lk(state_mu); dir = out_dir; }
                     recorder.request_start(dir);
+                    with_parts([&](PartsMaker& p) { p.start_recording(dir); });
                     record_pending_since = now;
                 } else if (!recorder.is_recording() && record_pending_since != 0 && now - record_pending_since > 50000000LL) {
-                    recorder.abort();
+                    abort_recording();
                     recording_flag.store(false);
                     record_pending_since = 0;
                     record_started_notified = false;
@@ -464,9 +502,7 @@ class CompositorEngine {
                 : std::max<uint32_t>(cam_out ? 30 : 10, pv_on ? pv_fps.load() : 10);
             const int64_t period = 10000000LL / int64_t(target_fps);
             if (now - last_tick_qpc < period) {
-                if (encoder) {
-                    encoder->drain_events(on_video_packet);
-                }
+                if (encoder) drain();
                 frame_wait.wait(last_tick_qpc + period - qpc_100ns());
                 continue;
             }
@@ -513,11 +549,13 @@ class CompositorEngine {
 
             // Render single unified GPU program canvas (Preview == Recording!)
             bool picture_missing = false;
+            std::unordered_map<std::string, const LayerTex*> drawn; // what the clip got; a source may have moved on since
             auto resolver = [&](const LayerPlan& l) -> const LayerTex* {
                 auto* s = sources.get(l.id);
                 auto* tex = s ? s->poll_texture(gpu) : nullptr;
                 if (!tex && l.visible && (l.kind == "window" || l.kind == "game" || l.kind == "display" || l.kind == "camera"))
                     picture_missing = true;
+                drawn[l.id] = tex;
                 return tex;
             };
             {
@@ -546,9 +584,14 @@ class CompositorEngine {
                         if (now - first_wait_from < 10000000LL) continue;
                     }
                     video_started = true;
-                    encoder->drain_events(on_video_packet);
+                    drain();
                     encoder->submit_canvas(renderer, last_tick_qpc, period); // the ideal time, so motion is even
-                    encoder->drain_events(on_video_packet);
+                    with_parts([&](PartsMaker& p) {
+                        const int64_t rec_from = recorder.began(), replay_from = last_tick_qpc - int64_t(std::max(active_profile.replay_ms, pending_ms.load())) * 10000 - 50000000;
+                        p.picture(sc_curr.layers, is_fading, [&](const LayerPlan& l) { auto it = drawn.find(l.id); return it == drawn.end() ? nullptr : it->second; },
+                            *encoder, last_tick_qpc, period, rec_from ? std::min(rec_from, replay_from) : replay_from);
+                    });
+                    drain();
                     ring.set_video_type(encoder->output_type());
                     uint64_t enc_now = encoder->encoded();
                     total_encoded.store(enc_now);
@@ -605,13 +648,14 @@ class CompositorEngine {
         capture_session_busy.store(false);
         publish_replay_readiness();
         try { if (recorder.is_pending_or_recording()) {
-            emit_save_event("recorded", recorder.stop()); // what was recorded so far is kept
+            emit_save_event("recorded", end_recording()); // what was recorded so far is kept
         } } catch (...) {}
         try { encoder.reset(); } catch (...) {}
         try { audio.stop(); } catch (...) {}
         try { sources.stop_all(); } catch (...) {}
         finish_later_save(true);
         ring.clear();
+        set_parts(nullptr);
         if (!broken.empty()) {
             engine_faulted.store(true);
             emit("{\"event\":\"fatal\",\"message\":" + json_escape(broken) + "}");
@@ -668,7 +712,10 @@ class CompositorEngine {
         try {
             if (save_thread.joinable()) save_thread.join(); // previous worker has completed
             RingSnapshot snap = ring.snapshot(ask.last_ms, ask.fresh); // shares the packets, copies none
-            save_thread = std::thread([this, snap = std::move(snap), dir = ask.dir]() mutable {
+            auto maker = parts_now();
+            RingSnapshot apart;
+            if (maker && !snap.video.empty()) apart = maker->snapshot(snap.start_qpc, snap.end_qpc);
+            save_thread = std::thread([this, snap = std::move(snap), dir = ask.dir, maker = std::move(maker), apart = std::move(apart)]() mutable {
                 HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 SaveResult r;
                 try {
@@ -679,6 +726,13 @@ class CompositorEngine {
                     r.error = "Unexpected replay save failure.";
                 }
                 snap = {};
+                if (maker && r.ok) {
+                    try { maker->save(apart, r); }
+                    catch (const std::exception& e) {
+                        emit("{\"event\":\"error\",\"message\":" + json_escape(std::string("The sources of this clip can not be moved: ") + e.what()) + "}");
+                    }
+                }
+                apart = {}; maker.reset();
                 if (SUCCEEDED(hr_co)) CoUninitialize();
                 emit_save_event("saved", r);
                 saving.store(false);
@@ -874,11 +928,13 @@ public:
             p.replay_ms = uint32_t(std::clamp<int64_t>(j.i64("replayMs", 30000), 5000, 1860000));
             // More than a minute never waits in memory.
             p.on_drive = j.flag("onDrive", false) || p.replay_ms > 60000;
+            p.parts = j.flag("parts", false);
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if ((armed.load() || arm_pending.load()) && want_encoder.load()) return; // duplicate Arm is idempotent
                 if (capture_session_busy.load() && want_encoder.load() && recording_flag.load()) {
                     pending_on_drive = p.on_drive;
+                    pending_ms.store(p.replay_ms);
                     pending_replay_ms = p.replay_ms; // size, rate and encoder stay the recording's
                     arm_pending.store(true);
                     emit(R"({"event":"arming"})");
@@ -907,6 +963,7 @@ public:
             p.replay_ms = uint32_t(std::clamp<int64_t>(j.i64("replayMs", 30000), 5000, 1860000));
             // More than a minute never waits in memory.
             p.on_drive = j.flag("onDrive", false) || p.replay_ms > 60000;
+            p.parts = j.flag("parts", false);
             std::string dir = j.str("outDir");
             if (dir.empty()) {
                 emit("{\"event\":\"error\",\"message\":\"Missing output folder for recording.\"}");
@@ -969,6 +1026,7 @@ public:
             }
             finish_later_save(true);
             ring.clear();
+            if (auto p = parts_now()) p->clear();
             emit(R"({"event":"disarmed"})");
         } else if (cmd == "stop") {
             armed.store(false); arm_pending.store(false);
@@ -1007,7 +1065,8 @@ public:
                << ",\"recMs\":" << recorder.duration_ms()
                << ",\"heldMs\":" << held_ms
                << ",\"targetMs\":" << target_ms
-               << ",\"ringBytes\":" << used_b
+               << ",\"ringBytes\":" << used_b + (parts_now() ? size_t(parts_now()->held_bytes()) : 0)
+               << ",\"parts\":" << (parts_now() ? "true" : "false")
                << ",\"capBytes\":" << cap_b
                << ",\"actualFps\":" << actual_fps.load()
                << ",\"actualMbps\":" << actual_mbps

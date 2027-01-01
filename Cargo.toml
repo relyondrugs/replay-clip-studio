@@ -1,6 +1,6 @@
 [package]
 name = "replay-clip-core"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -11,6 +11,7 @@ eframe = { version = "=0.33.3", optional = true, default-features = false, featu
 raw-window-handle = { version = "=0.6.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+ab_glyph = "=0.2.32"
 replay-process-audio = {path="crates/process-loopback", optional=true}
 replay-release-engine = {path="crates/checked-engine", optional=true}
 replay-desktop-shell = {path="crates/desktop-shell", optional=true}

@@ -2,6 +2,24 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.8.0 (January 1, 2027)
+
+Move things after you clip
+
+- Your camera, text, web pages, pictures and controller can be moved, resized or taken out of a clip or recording in the editor. Drag them on the picture, or use the new Sources menu.
+- Turn it on first: Settings, Recording, Move sources later. It works in clips made after that. It is off to begin with, because it makes a second, smaller video for each clip and uses more of your graphics card and drive.
+- A clip you edit and save has its sources fixed in place. Keep the original if you may want to move them again.
+
+Text, pictures and music in the editor
+
+- Press Add to put text, a picture, a GIF or music in a clip. Text has five fonts, ten colors and an outline, shadow or box.
+- Drag things where you want them and pull a corner to resize. Each one has its own bar under the tracks, for when it comes and goes.
+- Music has its own volume and start, and can fade in and out.
+
+Colors
+
+- Clips from a screen with HDR on should no longer come out too dark or washed out. We have no HDR screen here to test with, so tell us how yours looks.
+
 ## 0.7.3 (January 1, 2027)
 
 - Every game in the list has a logo now, also the ones that are not on your PC. Games you have keep their own icon.

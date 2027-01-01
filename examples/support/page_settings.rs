@@ -532,6 +532,7 @@ impl App {
         });
         self.flag_row(ui, "Don't repeat moments", "Two clips soon after each other share nothing: the second starts where the first ended", "fresh");
         self.flag_row(ui, "Start recordings with the replay", "A recording also gets the moments before you pressed record, if replay is on", "lead");
+        self.flag_row(ui, "Move sources later", "Your camera, text, web pages and pictures can be moved or taken out in the editor. Makes a second, smaller video for each clip, so it uses more of your graphics card and drive. Starts the next time you turn on replay or record", "apart");
         option(ui, "Save with my controller", "Xbox and PlayStation controllers. The game still gets the press", |ui| {
             use replay_clip_core::pad::COMBOS;
             let now = COMBOS.iter().find(|c| c.0 == self.extras.pad).map_or("Off", |c| c.1);

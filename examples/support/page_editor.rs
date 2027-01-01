@@ -2,12 +2,17 @@
 use super::*;
 use clip_edit::{Cut, FILM, Lane, MAX_PARTS};
 use clip_player::Player;
+use replay_clip_core::clip_layers::{Extra, Parts};
 use replay_clip_core::clip_style::{Frame, Look as Tint, Shape};
 use selected_clip_preview::{Cursor, Deck};
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+#[path = "editor_layers.rs"]
+mod layers;
+use layers::{Grab, Pick, Slide, Things};
 
 const GAP: u64 = 100;
 const RULER: f32 = 20.0;
@@ -40,6 +45,7 @@ struct Track {
     speed: Vec<u16>,
     /// Only used on the picture. Kept here so undo covers it too.
     style: Style,
+    extra: Extra,
 }
 /// Colour and shape of the whole clip.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -194,6 +200,13 @@ pub(crate) struct Editor {
     marks: Vec<u64>,
     save: Option<SaveAs>,
     note: Option<String>,
+    /// The sources of this clip that can still be moved.
+    parts: Option<Arc<Parts>>,
+    /// What is chosen on the picture or under the tracks; else a part of a track is.
+    pick: Option<Pick>,
+    grab: Option<Grab>,
+    slide: Option<Slide>,
+    things: Things,
 }
 /// An edit that was left without saving, for as long as the window is open.
 struct Kept {
@@ -216,6 +229,9 @@ impl Drop for Editor {
         self.stop.store(true, Ordering::Release);
         if self.file.is_none() || self.tracks.is_empty() {
             return;
+        }
+        if let Some(b) = self.before.take() {
+            self.commit(b);
         }
         let kept = Kept {
             path: std::mem::take(&mut self.path),
@@ -270,6 +286,11 @@ impl Editor {
             stop: Default::default(),
             save: None,
             note: None,
+            parts: None,
+            pick: None,
+            grab: None,
+            slide: None,
+            things: Default::default(),
         }
     }
     pub(crate) fn dialog_open(&self) -> bool {
@@ -329,6 +350,8 @@ impl Editor {
             .clamp(1.0, 240.0);
         self.tracks = tracks_of(&info, stems, self.duration);
         self.file = mark_of(&self.path);
+        self.parts = (info.video.as_ref())
+            .and_then(|v| Parts::of(&self.path)?.sized([v.width, v.height]));
         let kept = KEPT.with(|k| {
             let mut k = k.borrow_mut();
             let i = k.iter().position(|k| k.path == self.path)?;
@@ -339,7 +362,8 @@ impl Editor {
                 && k.file.is_some()
                 && k.tracks.len() == self.tracks.len()
                 && (k.tracks.iter().zip(&self.tracks)).all(|(a, b)| a.stream == b.stream)
-        }) {
+        }) && (self.parts.is_some() || k.tracks[0].extra.moved.is_empty())
+        {
             (self.tracks, self.undo) = (k.tracks, k.undo);
             self.cursor.move_to(self.tracks[0].parts[0][0]);
             self.note = Some("Your last edit of this clip is still here".into());
@@ -388,15 +412,23 @@ impl Editor {
                     gain: t.vol,
                 })
                 .collect(),
+            extra: self.tracks[0].extra.clone(),
+            parts: self.parts.clone(),
             ..Default::default()
         }
     }
-    /// What the player needs. The shape is drawn here and can change while it plays.
+    /// What the player needs. The shape and everything on top are drawn here and can
+    /// change while it plays.
     fn heard(&self) -> Cut {
-        Cut {
-            frame: Frame::default(),
-            ..self.cut()
+        let mut cut = self.cut();
+        cut.frame = Frame::default();
+        cut.extra.added.clear();
+        for m in &mut cut.extra.moved {
+            if let Some(p) = &mut m.to {
+                *p = layers::MIDDLE;
+            }
         }
+        cut
     }
     fn style(&self) -> Style {
         self.tracks.first().map_or(Style::default(), |t| t.style)
@@ -507,6 +539,7 @@ impl Editor {
                     self.note = Some("Move the white line inside a part first".into());
                 }
             }
+            "ed:remove" if self.pick.is_some() => self.take_out(),
             "ed:remove" => {
                 let t = &self.tracks[self.track];
                 if t.parts.len() < 2 {
@@ -547,11 +580,14 @@ impl Editor {
         };
         let size = fit([v.width, v.height], most);
         let style = self.style();
-        self.cursor.tint(style.look, style.strength);
+        self.cursor.tint(ctx, style.look, style.strength);
+        let moved = self.tracks.first().map_or(&[][..], |t| &t.extra.moved);
+        self.cursor.rearrange(ctx, self.parts.as_ref(), moved);
         if !self.playing || self.scrubbing {
             self.player = None;
             self.cursor
                 .show_here(ctx, deck, &self.path, self.duration, size);
+            self.cursor.get_second(ctx);
             return;
         }
         let (parts, speed) = self.tracks[0].joined();
@@ -658,6 +694,7 @@ fn tracks_of(
         parts: vec![[0, duration]],
         speed: vec![100],
         style: Style::default(),
+        extra: Extra::default(),
     };
     let mut out = vec![track("Video".into(), None)];
     let label = |i: usize, a: &clip_inspect::AudioStream| {
@@ -791,6 +828,7 @@ impl App {
             .map(|t| t.tall() + 4.0)
             .sum::<f32>()
             .max(VIDEO_ROW + 4.0)
+            + e.extra_rows() as f32 * (layers::ROW + 4.0)
             + RULER
             + 8.0;
         let below = if e.show_tracks {
@@ -819,7 +857,9 @@ impl App {
         } else {
             seek_bar(ui, &mut e, lanes);
         }
+        // Words being typed are one step to undo.
         if !ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta.y != 0.0)
+            && !Self::typing(&ctx)
             && let Some(before) = e.before.take()
         {
             e.commit(before);
@@ -836,10 +876,12 @@ impl App {
         let p = ui.painter_at(area);
         p.rect_filled(area, 0.0, Color32::BLACK);
         let hit = ui.interact(area, ui.id().with("video"), Sense::click_and_drag());
-        if hit.clicked() {
+        e.take_files(ui.ctx());
+        let took = e.over_input(ui, &hit);
+        if hit.clicked() && !took {
             e.act("ed:play", false);
         }
-        if hit.double_clicked() {
+        if hit.double_clicked() && !took {
             let on = !e.full;
             e.set_full(on);
             ui.ctx()
@@ -862,7 +904,7 @@ impl App {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             let id = t.id();
             let free = (canvas.size() - r.size()).abs().max_elem() > 1.0;
-            if hit.dragged_by(egui::PointerButton::Primary) && free {
+            if hit.dragged_by(egui::PointerButton::Primary) && free && !took {
                 // The part that is left out shows faintly while it is being moved.
                 p.image(id, r, uv, Color32::from_white_alpha(60));
                 p.rect_filled(canvas, 0.0, Color32::BLACK);
@@ -878,7 +920,7 @@ impl App {
                     }
                 });
             }
-            if free && hit.hovered() {
+            if free && hit.hovered() && !took {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
             }
             let turn = ui.input(|i| i.smooth_scroll_delta.y);
@@ -891,6 +933,7 @@ impl App {
                 backdrop(&p, id, size, canvas, dim);
             }
             p.image(id, r, uv, Color32::WHITE.gamma_multiply(dim));
+            e.draw_over(ui, &p, canvas, r, size, cut_out);
         }
         let text = match (&e.error, &e.cursor.error) {
             (Some(t), _) | (_, Some(t)) => Some(t.clone()),
@@ -1007,6 +1050,9 @@ impl App {
                 }
             });
         }
+        if !e.tracks.is_empty() && !cut_out {
+            self.pick_bar(ui, e, area);
+        }
         match act {
             Some("back") => self.go(View::Library),
             Some("copy") => self.copy_clip(&e.path),
@@ -1099,6 +1145,8 @@ impl App {
                 e.change(|e| e.tracks[0].style.frame = moved);
             }
         });
+        self.over_menu(ui, e, down);
+        self.apart_menu(ui, e, down);
     }
     pub(crate) fn copy_clip(&mut self, path: &Path) {
         self.note = Some(match copy_file(path) {
@@ -1505,6 +1553,7 @@ impl App {
                         e.act(id, self.extras.trim_together);
                     }
                 }
+                self.over_rows(ui, e, area, view, head_w, &x_of, &ms_of);
             });
         let p = ui.painter_at(view.expand2(vec2(7.0, 0.0)));
         if let Some(s) = e.drag.as_ref().and_then(|d| d.snapped) {
@@ -1556,10 +1605,10 @@ impl App {
         }
     }
     fn track_head(&mut self, ui: &mut Ui, e: &mut Editor, i: usize, r: Rect) {
-        let on = e.track == i;
+        let on = e.track == i && e.pick.is_none();
         let hit = ui.interact(r, ui.id().with(("head", i)), Sense::click());
         if hit.clicked() {
-            (e.track, e.part) = (i, 0);
+            (e.track, e.part, e.pick) = (i, 0, None);
         }
         let p = ui.painter().clone();
         if on {
@@ -1680,6 +1729,7 @@ impl App {
         {
             e.track = i;
             e.part = e.tracks[i].at(x).unwrap_or(0);
+            e.pick = None;
         }
         if !r.is_pointer_button_down_on() || !ui.input(|n| n.pointer.primary_down()) {
             if e.drag.is_some() && !ui.input(|n| n.pointer.any_down()) {
@@ -1806,8 +1856,9 @@ impl App {
                 for t in &mut e.tracks {
                     t.set_parts(vec![[0, e.duration]]);
                     t.style = Style::default();
+                    t.extra = Extra::default();
                 }
-                e.part = 0;
+                (e.part, e.pick) = (0, None);
             });
         }
         menu_line(ui);
@@ -2137,7 +2188,7 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
         }
         p.rect_filled(r, 4.0, part);
         inner(r, dim);
-        let on = e.track == i && e.part == j;
+        let on = e.track == i && e.part == j && e.pick.is_none();
         let c = if on { ACCENT } else { EDGE };
         p.rect_stroke(
             r,
@@ -2280,6 +2331,7 @@ mod tests {
             parts: parts.to_vec(),
             speed: vec![100; parts.len()],
             style: Style::default(),
+            extra: Extra::default(),
         }
     }
     #[test]

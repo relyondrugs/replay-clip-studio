@@ -186,6 +186,8 @@ pub mod wasapi_capture;
 pub mod audio_mux;
 
 pub mod clip_edit;
+#[cfg(windows)]
+pub mod clip_layers;
 pub mod clip_style;
 
 #[cfg(windows)]

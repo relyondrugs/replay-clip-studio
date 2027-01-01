@@ -202,6 +202,9 @@ impl App {
             _ => format!("Not renamed: {e}"),
         });
         if moved.is_ok() {
+            if let Err(e) = replay_clip_core::clip_layers::rename_parts(path, &to) {
+                self.note = Some(format!("Its sources can not be moved any more: {e}"));
+            }
             if self.is_added(path)
                 && let Some(Err(e)) = self.added.as_mut().map(|a| a.rename(path, &to))
             {

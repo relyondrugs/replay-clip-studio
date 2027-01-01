@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_compositor.hpp"
 #include "camera_setup.hpp"
+#include "hdr.hpp"
 
 namespace rc {
 
@@ -115,6 +116,18 @@ class WgcSource : public SourceInstance {
     int last_pool_w = 0, last_pool_h = 0;
     std::atomic<bool> closed_flag{false};
     LayerTex owned; // survives a pause, so the clip never cuts to black
+    ComPtr<ID3D11RenderTargetView> owned_rtv;
+    // On an HDR screen Windows is asked for the full range, which is then made into an
+    // ordinary picture here. Otherwise clips come out dark or washed out.
+    float hdr_white = 0.0f; // nits of ordinary white; 0 = the screen has no HDR
+    bool pool_hdr = false, hdr_failed = false, polled = false;
+    std::unique_ptr<HdrToSdr> to_sdr;
+    static dx::DirectXPixelFormat pool_format(bool hdr) {
+        return hdr ? dx::DirectXPixelFormat::R16G16B16A16Float : dx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    }
+    void look_at_screen() {
+        hdr_white = hdr_failed ? 0.0f : HdrScreens::get().of(is_display ? hmonitor : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+    }
     std::wstring monitor_model; // the physical monitor behind the Windows name
     int64_t retry_at = 0, birth_checked = 0;
 
@@ -161,6 +174,7 @@ class WgcSource : public SourceInstance {
         closed_revoker.revoke();
         if (session) { try { session.Close(); } catch (...) {} session = nullptr; }
         if (pool) { try { pool.Close(); } catch (...) {} pool = nullptr; }
+        if (to_sdr) to_sdr->forget();
         item = nullptr;
     }
 
@@ -205,8 +219,10 @@ class WgcSource : public SourceInstance {
         if (sz.Width <= 0 || sz.Height <= 0) throw std::runtime_error("Capture target has empty size.");
         last_pool_w = sz.Width;
         last_pool_h = sz.Height;
+        look_at_screen();
+        pool_hdr = hdr_white > 0.0f;
         pool = gc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            winrt_dev, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, sz);
+            winrt_dev, pool_format(pool_hdr), 2, sz);
         session = pool.CreateCaptureSession(item);
         try { session.IsCursorCaptureEnabled(capture_cursor.load()); } catch (...) {}
         if (auto border = session.try_as<gc::IGraphicsCaptureSession3>()) {
@@ -274,7 +290,25 @@ public:
         }
     }
 
+    // Converting draws, and a scene must not be half drawn then.
+    void prepare(GpuDevice& gpu) override {
+        if (pool) {
+            look_at_screen();
+            if ((hdr_white > 0.0f) != pool_hdr) {
+                try {
+                    pool.Recreate(winrt_dev, pool_format(!pool_hdr), 2, { last_pool_w, last_pool_h });
+                    pool_hdr = !pool_hdr;
+                    if (to_sdr) to_sdr->forget();
+                } catch (...) { end_session(); } // opens again by itself
+            }
+        }
+        polled = false;
+        if (!pool_hdr) return;
+        poll_texture(gpu);
+        polled = true;
+    }
     const LayerTex* poll_texture(GpuDevice& gpu) override {
+        if (polled) return owned.srv ? &owned : nullptr;
         try { return poll_latest(gpu); }
         catch (const winrt::hresult_error&) {
             // One capture that Windows ended must not end the others. It opens again soon.
@@ -316,26 +350,34 @@ public:
             raw->GetDesc(&d);
             uint32_t cw = (content.Width > 0 && uint32_t(content.Width) <= d.Width) ? uint32_t(content.Width) : d.Width;
             uint32_t ch = (content.Height > 0 && uint32_t(content.Height) <= d.Height) ? uint32_t(content.Height) : d.Height;
-            if (cw > 0 && ch > 0 && d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
-                if (!owned.tex || owned.width != cw || owned.height != ch) {
-                    owned = {};
+            const bool wide = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if (cw > 0 && ch > 0 && (wide || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
+                if (!owned.tex || owned.width != cw || owned.height != ch || (wide && !owned_rtv)) {
+                    owned = {}; owned_rtv.Reset();
                     D3D11_TEXTURE2D_DESC od{};
                     od.Width = cw; od.Height = ch;
                     od.MipLevels = od.ArraySize = od.SampleDesc.Count = 1;
                     od.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                     od.Usage = D3D11_USAGE_DEFAULT;
-                    od.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    od.BindFlags = D3D11_BIND_SHADER_RESOURCE | (wide ? D3D11_BIND_RENDER_TARGET : 0);
                     if (SUCCEEDED(gpu.dev->CreateTexture2D(&od, nullptr, &owned.tex))) {
                         gpu.dev->CreateShaderResourceView(owned.tex.Get(), nullptr, &owned.srv);
+                        if (wide) gpu.dev->CreateRenderTargetView(owned.tex.Get(), nullptr, &owned_rtv);
                         owned.width = cw;
                         owned.height = ch;
                         owned.premultiplied = false;
                         owned.force_opaque = true; // WGC GDI/Tkinter windows often emit A=0!
                     }
                 }
+                if (wide && owned_rtv) {
+                    try {
+                        if (!to_sdr) to_sdr = std::make_unique<HdrToSdr>(gpu.dev.Get());
+                        to_sdr->convert(gpu.dev.Get(), gpu.ctx.Get(), raw.Get(), owned_rtv.Get(), cw, ch, hdr_white > 0.0f ? hdr_white : 200.0f);
+                    } catch (const std::exception&) { hdr_failed = true; } // the next picture comes the ordinary way
+                }
                 if (owned.tex) {
                     D3D11_BOX box{ 0, 0, 0, cw, ch, 1 };
-                    gpu.ctx->CopySubresourceRegion(owned.tex.Get(), 0, 0, 0, 0, raw.Get(), 0, &box);
+                    if (!wide) gpu.ctx->CopySubresourceRegion(owned.tex.Get(), 0, 0, 0, 0, raw.Get(), 0, &box);
                     nat_w.store(cw);
                     nat_h.store(ch);
                     last_frame_qpc.store(t > 0 ? uint64_t(t) : uint64_t(qpc_100ns()));
@@ -344,7 +386,7 @@ public:
             if (content.Width > 0 && content.Height > 0 && (content.Width != last_pool_w || content.Height != last_pool_h)) {
                 last_pool_w = content.Width;
                 last_pool_h = content.Height;
-                try { pool.Recreate(winrt_dev, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content); } catch (...) {}
+                try { pool.Recreate(winrt_dev, pool_format(pool_hdr), 2, content); } catch (...) {}
             }
         }
         latest.Close();
@@ -353,7 +395,7 @@ public:
 
     void stop() override {
         end_session();
-        owned = {};
+        owned = {}; owned_rtv.Reset(); to_sdr.reset();
     }
 };
 

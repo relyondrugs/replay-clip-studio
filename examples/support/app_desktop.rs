@@ -483,6 +483,18 @@ impl App {
             desktop_shell::recycle(items, |n, e| push(Event::Recycled(n, e)));
         }
     }
+    /// What was kept to move the sources of a clip follows the clip to the Recycle Bin.
+    fn sweep_parts(&self) {
+        let folder = self.folder.clone();
+        std::thread::spawn(move || {
+            let gone = replay_clip_core::clip_layers::left_over(&folder);
+            let items: Vec<_> =
+                gone.iter().filter_map(|p| desktop_shell::RecycleItem::new(p).ok()).collect();
+            if !items.is_empty() {
+                desktop_shell::recycle(items, |_, _| ());
+            }
+        });
+    }
     /// How far a running recording is, exact between the once-a-second reports.
     fn track_recording(&mut self) {
         let now = self
@@ -594,6 +606,7 @@ impl App {
             Event::Videos(all) => self.add_videos(&all),
             Event::Recycled(n, problem) => {
                 self.desktop.moving = self.desktop.moving.saturating_sub(1);
+                self.sweep_parts();
                 self.desktop.library_stale = true;
                 self.note = Some(match problem {
                     Some(e) => format!("{n} moved to the Recycle Bin. {e}"),
@@ -604,6 +617,7 @@ impl App {
             Event::Said(text) => self.note = Some(text),
             Event::Original(moved) => {
                 self.desktop.moving = self.desktop.moving.saturating_sub(1);
+                self.sweep_parts();
                 self.desktop.library_stale = true;
                 self.note = Some(
                     if moved {
@@ -729,6 +743,7 @@ impl App {
             &self.extras.encoder,
         )?;
         p.on_drive = self.on_drive();
+        p.parts = self.extras.apart;
         Ok(p)
     }
     /// Longer replays always wait on the drive; nobody has that much memory to spare.
@@ -1031,14 +1046,16 @@ impl App {
 
 /// Which clips to remove, oldest first, so the rest fit in `max` bytes.
 fn over_limit(newest_first: &[Clip], max: u64, keep: impl Fn(&Clip) -> bool) -> Vec<PathBuf> {
-    let mut total: u64 = newest_first.iter().map(|c| c.bytes).sum();
+    // With what is kept to move its sources, which goes when the clip goes.
+    let size = |c: &Clip| c.bytes + replay_clip_core::clip_layers::parts_bytes(&c.path);
+    let mut total: u64 = newest_first.iter().map(size).sum();
     let mut gone = vec![];
     for c in newest_first.iter().rev() {
         if total <= max {
             break;
         }
         if !keep(c) {
-            total -= c.bytes;
+            total = total.saturating_sub(size(c));
             gone.push(c.path.clone());
         }
     }

@@ -3,12 +3,15 @@
 use super::ThumbKey;
 use eframe::egui;
 use replay_clip_core::{
+    clip_edit,
+    clip_layers::{self, Moved, Parts},
     clip_style::{Look, Tone},
     clip_thumbnail::{SeekPreview, Thumbnail},
 };
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::{Arc, mpsc::Receiver},
 };
 
 pub(super) enum Purpose {
@@ -104,26 +107,113 @@ pub(super) struct Cursor {
     pub error: Option<String>,
     /// The still before its look, so a look can change without reading it again.
     still: Option<Thumbnail>,
+    still_at: u64,
     look: (Look, f32),
+    /// What was moved, and the still of the second video for the same position.
+    over: (Option<Arc<Parts>>, Vec<Moved>),
+    second: Option<(Spot, Option<Vec<u8>>)>,
+    fetch: Option<Receiver<(Spot, Option<Vec<u8>>)>>,
+    /// Only the moved sources, each where it is in the second video.
+    sheet: Option<egui::TextureHandle>,
+}
+type Spot = (u64, [usize; 2]);
+fn put(
+    ctx: &egui::Context,
+    tex: &mut Option<egui::TextureHandle>,
+    name: &str,
+    img: egui::ColorImage,
+) {
+    match tex {
+        Some(t) if t.size() == img.size => t.set(img, egui::TextureOptions::LINEAR),
+        t => *t = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
+    }
 }
 impl Cursor {
     /// Colours the still picture. Playback already comes with its look.
-    pub fn tint(&mut self, look: Look, strength: f32) {
+    pub fn tint(&mut self, ctx: &egui::Context, look: Look, strength: f32) {
         if self.look != (look, strength) {
             self.look = (look, strength);
-            self.paint();
+            self.paint(ctx);
         }
     }
-    fn paint(&mut self) {
-        let Some(s) = &self.still else { return };
-        let mut px = s.rgba.clone();
-        if let Some(t) = Tone::new(self.look.0, self.look.1) {
-            t.paint(&mut px);
+    pub fn rearrange(&mut self, ctx: &egui::Context, parts: Option<&Arc<Parts>>, moved: &[Moved]) {
+        let same = match (&self.over.0, parts) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same || self.over.1 != moved {
+            self.over = (parts.cloned(), moved.to_vec());
+            self.paint(ctx);
         }
-        let img = egui::ColorImage::from_rgba_unmultiplied([s.width, s.height], &px);
-        if let Some((_, t)) = &mut self.shown {
-            t.set(img, egui::TextureOptions::LINEAR);
+    }
+    /// The moved sources, for drawing on top.
+    pub fn sheet(&self) -> Option<&egui::TextureHandle> {
+        self.sheet.as_ref().filter(|_| !self.over.1.is_empty())
+    }
+    fn spot(&self) -> Option<Spot> {
+        let s = self.still.as_ref()?;
+        Some((self.still_at, [s.width, s.height]))
+    }
+    /// Gets the second video's picture for the still, one at a time and off this thread.
+    pub fn get_second(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.fetch {
+            match rx.try_recv() {
+                Ok(got) => {
+                    self.fetch = None;
+                    let here = self.spot() == Some(got.0);
+                    self.second = Some(got);
+                    if here {
+                        self.paint(ctx);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.fetch = None,
+            }
         }
+        let (Some(spot), Some(parts)) = (self.spot(), self.over.0.clone()) else { return };
+        if self.second.as_ref().is_some_and(|s| s.0 == spot) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fetch = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let px = clip_edit::second_still(&parts, spot.0, spot.1).ok();
+            let _ = tx.send((spot, px));
+            ctx.request_repaint();
+        });
+    }
+    fn paint(&mut self, ctx: &egui::Context) {
+        let Some(spot) = self.spot() else { return };
+        let moved = self.over.0.is_some() && !self.over.1.is_empty();
+        let second = self.second.as_ref().filter(|s| s.0 == spot);
+        if moved && second.is_none() {
+            return; // the old picture stays until both are there
+        }
+        let s = self.still.as_ref().unwrap();
+        let (size, mut px) = ([s.width, s.height], s.rgba.clone());
+        let tone = Tone::new(self.look.0, self.look.1);
+        match (&self.over.0, second.and_then(|s| s.1.as_ref())) {
+            (Some(p), Some(second)) if moved => {
+                // The still is the first picture at or after its position.
+                let layers = p.at_us(spot.0 * 1000 + 8_000);
+                let over = clip_layers::compose(
+                    &mut px, second, size, p, layers, &self.over.1, tone.as_ref(), false,
+                );
+                let img = egui::ColorImage::from_rgba_premultiplied(size, &over);
+                put(ctx, &mut self.sheet, "clip-moved", img);
+            }
+            _ => {
+                self.sheet = None;
+                if let Some(t) = tone {
+                    t.paint(&mut px);
+                }
+            }
+        }
+        let mut tex = self.shown.take().map(|s| s.1);
+        let img = egui::ColorImage::from_rgba_unmultiplied(size, &px);
+        put(ctx, &mut tex, "clip-still", img);
+        self.shown = tex.map(|t| (spot.0, t));
     }
     pub fn at(&self) -> u64 {
         self.at
@@ -140,9 +230,14 @@ impl Cursor {
         ctx: &egui::Context,
         at: u64,
         size: [usize; 2],
-        px: Vec<egui::Color32>,
+        shot: super::clip_player::Shot,
     ) {
-        let img = egui::ColorImage::new(size, px);
+        let img = egui::ColorImage::new(size, shot.main);
+        match shot.moved {
+            Some(m) => put(ctx, &mut self.sheet, "clip-moved", egui::ColorImage::new(size, m)),
+            None => self.sheet = None,
+        }
+        self.second = None;
         self.error = None;
         self.asked = None;
         self.still = None;
@@ -184,13 +279,8 @@ impl Cursor {
     pub fn accept(&mut self, ctx: &egui::Context, at: u64, result: io::Result<Thumbnail>) {
         match result {
             Ok(t) => {
-                let one = egui::ColorImage::from_rgba_unmultiplied([t.width, t.height], &t.rgba);
-                let tex = ctx.load_texture("clip-still", one, egui::TextureOptions::LINEAR);
-                self.shown = Some((at, tex));
-                self.still = Some(t);
-                if self.look.0 != Look::None {
-                    self.paint();
-                }
+                (self.still, self.still_at) = (Some(t), at);
+                self.paint(ctx);
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Could not read that frame: {e}")),
