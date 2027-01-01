@@ -197,9 +197,7 @@ impl App {
         self.hwnd = None;
         self.clip_deck.cancel();
         self.editor = None;
-        if self.view == View::Editor {
-            self.view = View::Library;
-        }
+        self.view = View::Capture; // where the next window opens
         self.thumbs = Default::default();
         self.clips = vec![];
         self.library_lens.dirty = true;

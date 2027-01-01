@@ -497,6 +497,7 @@ impl App {
         let v = closing.unwrap();
         host.out.close();
         self.adopt(&v["state"]);
+        self.view = View::Capture; // where the next window opens
         let place = (self.desktop.place).map(|r| [r.min.x, r.min.y, r.width(), r.height()]);
         if place != self.studio.window {
             self.studio.window = place;

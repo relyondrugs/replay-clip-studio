@@ -1715,10 +1715,7 @@ fn main() -> eframe::Result {
     (studio.cursor, studio.border) = (extras.cursor, extras.border);
     studio.use_card(&extras.card);
     let mut app = App {
-        view: match capture_mode || (fixture && !library_mode) {
-            true => View::Capture,
-            false => View::Library,
-        },
+        view: if library_mode { View::Library } else { View::Capture },
         entered: Instant::now(),
         folder,
         provenance_store,

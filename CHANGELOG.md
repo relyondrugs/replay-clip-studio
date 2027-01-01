@@ -2,6 +2,10 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.8.1 (January 1, 2027)
+
+- The app opens on the Capture screen, also when you open it again from the icon next to the clock. Your saved sources still wait until you press Connect.
+
 ## 0.8.0 (January 1, 2027)
 
 Move things after you clip
