@@ -1,6 +1,6 @@
 # Downloads
 
-Replay Clip Studio 0.5.0 for 64-bit Windows 10 and 11.
+Replay Clip Studio 0.6.0 for 64-bit Windows 10 and 11.
 
 - Replay.Clip.Studio.Setup.exe installs the app.
 - Replay.Clip.Studio.exe is the same app as one file.
@@ -10,5 +10,5 @@ The source code is on the main branch, under GPL-3.0.
 
 SHA-256:
 
-    6daa9c98b4349602ef0e9b5178681b3a211ea118c34a44c01c5b70333fe39ac1  Replay.Clip.Studio.Setup.exe
-    a78156de3fc1a00f587871ee91b464e78dd9a99441ca47c620dbb2a13777cb43  Replay.Clip.Studio.exe
+    55b6f8cdbf77da885b888d7b6c0c032bb300204f0f4fe807197dea04dc0fb1e1  Replay.Clip.Studio.Setup.exe
+    a5b8d4ff7987b2f50811bb4a307084ce80501f1a279b6407fd4341161fd10514  Replay.Clip.Studio.exe
