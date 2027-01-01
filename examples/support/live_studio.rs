@@ -1366,6 +1366,22 @@ impl Studio {
         out.sort_by_key(|w| w.0 != Kind::Game);
         out.into_iter().map(|w| (w.1, w.2)).collect()
     }
+    /// The screen being filmed, or the window whose screen counts: a game first,
+    /// then a whole screen, then any other window.
+    pub(crate) fn filmed_place(&self) -> desktop_shell::sign::On {
+        use desktop_shell::sign::On;
+        let rows = self.scene().rows.iter().filter(|r| r.layer.visible);
+        rows.filter_map(|r| match &r.source {
+            Some(Source::Window(w)) if r.layer.kind == Kind::Game => Some((0, On::Window(w.hwnd()))),
+            Some(Source::Display(d)) => {
+                Some((1, On::Screen(d.current().map_or(d.hmonitor, |d| d.hmonitor))))
+            }
+            Some(Source::Window(w)) => Some((2, On::Window(w.hwnd()))),
+            _ => None,
+        })
+        .min_by_key(|p| p.0)
+        .map_or(On::Front, |p| p.1)
+    }
     pub(crate) fn films_a_screen(&self) -> bool {
         let mut rows = self.scene().rows.iter();
         rows.any(|r| r.layer.visible && matches!(r.source, Some(Source::Display(_))))

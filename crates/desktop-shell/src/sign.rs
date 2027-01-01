@@ -18,15 +18,25 @@ pub const PLACES: [(&str, &str); 6] = [
 pub static IN_RECORDINGS: AtomicBool = AtomicBool::new(false);
 /// A new sign takes the place of the one before.
 static NEWEST: AtomicU32 = AtomicU32::new(0);
+/// Whose screen the sign goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// A screen, by its Windows handle.
+    Screen(usize),
+    /// The screen this window is on.
+    Window(usize),
+    /// The screen of the window in front.
+    Front,
+}
 /// Side of the logo that comes in, in pixels.
 pub const LOGO: usize = 64;
 
 /// `logo` is 64 by 64, red green blue alpha. Returns at once.
-pub fn show(text: &str, place: &str, logo: Vec<u8>, glide: bool) {
+pub fn show(text: &str, place: &str, on: On, logo: Vec<u8>, glide: bool) {
     let mine = NEWEST.fetch_add(1, Ordering::SeqCst) + 1;
     let (text, place) = (text.to_owned(), place.to_owned());
     let _ = std::thread::Builder::new().name("sign".into()).spawn(move || {
-        if let Err(e) = run(&text, &place, &logo, glide, mine) {
+        if let Err(e) = run(&text, &place, on, &logo, glide, mine) {
             eprintln!("The sign was not shown: {e}");
         }
     });
@@ -46,9 +56,9 @@ fn cover(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
 }
 fn draw(text: &str, logo: &[u8], scale: f32) -> Option<Picture> {
     let s = |v: f32| (v * scale).round();
-    let (words, tw, th) = letters(text, s(17.0) as i32)?;
-    let (h, side) = (s(48.0), s(26.0));
-    let w = s(12.0) + side + s(10.0) + tw as f32 + s(16.0);
+    let (words, tw, th) = letters(text, s(13.0) as i32)?;
+    let (h, side) = (s(32.0), s(18.0));
+    let w = s(8.0) + side + s(7.0) + tw as f32 + s(11.0);
     let (wi, hi) = (w as i32, h as i32);
     let mut px = vec![0u8; (wi * hi * 4) as usize];
     let mut put = |x: i32, y: i32, c: [f32; 3], a: f32| {
@@ -64,14 +74,14 @@ fn draw(text: &str, logo: &[u8], scale: f32) -> Option<Picture> {
     for y in 0..hi {
         for x in 0..wi {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            put(x, y, [49.0, 49.0, 52.0], cover(fx, fy, w, h, s(10.0)) * 0.94);
+            put(x, y, [49.0, 49.0, 52.0], cover(fx, fy, w, h, s(8.0)) * 0.94);
             let (iw, ih) = (w - 2.0 * line, h - 2.0 * line);
-            let inside = cover(fx - line, fy - line, iw, ih, s(10.0) - line);
+            let inside = cover(fx - line, fy - line, iw, ih, s(8.0) - line);
             put(x, y, [10.0, 10.0, 11.0], inside);
         }
     }
     // The logo, every pixel the mean of what it covers.
-    let (left, top, k) = (s(12.0) as i32, ((h - side) / 2.0) as i32, LOGO as f32 / side);
+    let (left, top, k) = (s(8.0) as i32, ((h - side) / 2.0) as i32, LOGO as f32 / side);
     for y in 0..side as i32 {
         for x in 0..side as i32 {
             let span = |v: i32| {
@@ -95,7 +105,7 @@ fn draw(text: &str, logo: &[u8], scale: f32) -> Option<Picture> {
             }
         }
     }
-    let (left, top) = (left + side as i32 + s(10.0) as i32, (hi - th) / 2);
+    let (left, top) = (left + side as i32 + s(7.0) as i32, (hi - th) / 2);
     for y in 0..th {
         for x in 0..tw {
             let a = f32::from(words[(y * tw + x) as usize]) / 255.0;
@@ -162,6 +172,30 @@ unsafe fn bitmap(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
     let b = unsafe { CreateDIBSection(Some(dc), &about, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
     (!bits.is_null()).then_some((b, bits.cast()))
 }
+/// A screen that is gone, or a closed window, falls back to the window in front.
+unsafe fn screen_for(on: On) -> W<(HMONITOR, MONITORINFO)> {
+    // SAFETY: Windows checks these handles; the answer goes to a local value.
+    unsafe {
+        let about = |s: HMONITOR| {
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(s, &mut m).as_bool().then_some((s, m))
+        };
+        let of = |h: HWND| about(MonitorFromWindow(h, MONITOR_DEFAULTTONULL));
+        let wanted = match on {
+            On::Screen(s) => about(HMONITOR(s as _)),
+            On::Window(h) => of(HWND(h as _)),
+            On::Front => None,
+        };
+        wanted
+            .or_else(|| about(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)))
+            .ok_or_else(windows::core::Error::from_thread)
+    }
+}
+/// Bigger on a 4K screen, but not on one that only stands upright.
+fn size_for(dpi: u32, s: RECT) -> f32 {
+    let short = (s.bottom - s.top).min(s.right - s.left) as f32;
+    (dpi as f32 / 96.0).max(short / 1080.0).clamp(1.0, 4.0)
+}
 /// Where the sign's left top corner goes on a screen.
 fn spot(place: &str, s: RECT, w: i32, h: i32, edge: i32) -> (i32, i32) {
     let x = if place.ends_with("left") {
@@ -178,7 +212,7 @@ fn spot(place: &str, s: RECT, w: i32, h: i32, edge: i32) -> (i32, i32) {
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
 }
-fn run(text: &str, place: &str, logo: &[u8], glide: bool, mine: u32) -> W<()> {
+fn run(text: &str, place: &str, on: On, logo: &[u8], glide: bool, mine: u32) -> W<()> {
     if logo.len() != LOGO * LOGO * 4 {
         return Ok(());
     }
@@ -186,18 +220,15 @@ fn run(text: &str, place: &str, logo: &[u8], glide: bool, mine: u32) -> W<()> {
     unsafe {
         // Real pixels, also on a screen with enlarged text.
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let screen = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
-        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(screen, &mut m).ok()?;
+        let (screen, m) = screen_for(on)?;
         let (mut dpi, mut same) = (96, 96);
         let _ = GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
         let all = m.rcMonitor;
-        // A game fills the screen, so the size also follows its height.
-        let scale = (dpi as f32 / 96.0).max((all.bottom - all.top) as f32 / 1080.0).clamp(1.0, 4.0);
+        let scale = size_for(dpi, all);
         let Some(pic) = draw(text, logo, scale) else {
             return Ok(());
         };
-        let (x, y) = spot(place, all, pic.w, pic.h, (28.0 * scale) as i32);
+        let (x, y) = spot(place, all, pic.w, pic.h, (20.0 * scale) as i32);
         let inst = GetModuleHandleW(None)?;
         let class = w!("ReplayClipStudioSign");
         RegisterClassW(&WNDCLASSW {
@@ -302,14 +333,36 @@ mod tests {
         }
     }
     #[test]
+    fn an_upright_screen_does_not_make_it_bigger() {
+        let r = |w, h| RECT { left: 0, top: 0, right: w, bottom: h };
+        assert_eq!(size_for(96, r(1080, 1920)), 1.0);
+        assert_eq!(size_for(96, r(1920, 1080)), 1.0);
+        assert_eq!(size_for(96, r(3840, 2160)), 2.0);
+        assert_eq!(size_for(144, r(1920, 1080)), 1.5);
+    }
+    #[test]
+    fn every_screen_is_found_by_its_handle_and_a_lost_one_falls_back() {
+        // SAFETY: only asks Windows about its screens.
+        unsafe {
+            for at in [(0, 0), (-500, 500), (5000, 500)] {
+                let s = MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
+                if !s.is_invalid() {
+                    assert_eq!(screen_for(On::Screen(s.0 as usize)).unwrap().0, s);
+                    assert!(screen_for(On::Screen(12345)).is_ok());
+                    assert!(screen_for(On::Window(12345)).is_ok());
+                }
+            }
+        }
+    }
+    #[test]
     fn it_has_words_round_corners_and_grows_with_the_screen() {
         let logo = [255, 90, 38, 255].repeat(LOGO * LOGO);
         let a = draw("Clip saved", &logo, 1.0).unwrap();
         let b = draw("Clip saved", &logo, 2.0).unwrap();
-        assert_eq!((a.h, b.h), (48, 96));
+        assert_eq!((a.h, b.h), (32, 64));
         assert!((b.w - 2 * a.w).abs() <= 8, "{} {}", a.w, b.w);
         assert_eq!(a.px[3], 0, "corners are see-through");
-        assert!(a.px.chunks_exact(4).filter(|p| p[0] > 200 && p[2] > 200).count() > 80, "words");
+        assert!(a.px.chunks_exact(4).filter(|p| p[0] > 200 && p[2] > 200).count() > 40, "words");
         // Windows wants colors no stronger than how solid the pixel is.
         assert!(a.px.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
         if let Some(dir) = std::env::var_os("SIGN_OUT") {

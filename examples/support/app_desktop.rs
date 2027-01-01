@@ -453,7 +453,9 @@ impl App {
         if std::env::var_os("REPLAY_STUDIO_SIGN_SEEN").is_some() {
             desktop_shell::sign::IN_RECORDINGS.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        desktop_shell::sign::show(text, &self.extras.sign, look::app_icon().rgba.clone(), self.extras.animations);
+        let on = self.studio.filmed_place();
+        let logo = look::app_icon().rgba.clone();
+        desktop_shell::sign::show(text, &self.extras.sign, on, logo, self.extras.animations);
     }
     /// Oldest clips go to the Recycle Bin once the folder is over its limit.
     fn keep_to_limit(&mut self, newest: &std::path::Path) {

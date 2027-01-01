@@ -2,6 +2,11 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.7.2 (January 1, 2027)
+
+- With more than one screen, the "Clip saved" sign shows on the screen you record. Before, it went to the screen of the window you used last.
+- The sign is smaller, and no longer grows on a screen that stands upright.
+
 ## 0.7.1 (January 1, 2027)
 
 - A small "Clip saved" sign over your game, so you know it worked. It also tells you when a recording is saved or a clip could not be saved. Turn it on in Settings, General, under Sign when you clip, and choose where it goes. New installs start with it on.
