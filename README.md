@@ -78,4 +78,6 @@ Replay Clip Studio is free software under the [GNU General Public License, versi
 
 The 3D controllers are changed versions of "Xbox Elite Controller" by Rusfort and "Playstation 5 Dualsense" by AHarmlessPotato, both CC BY 4.0 ([links and changes](native/engine-src/pads/CREDITS.txt)). This project is not connected to Microsoft or Sony.
 
+The game logos are made from files by [Simple Icons](https://simpleicons.org) (CC0) and Wikimedia Commons, where they are marked as public domain ([list](assets/games/README.txt)). Game names and logos are trademarks of their owners and only show which game is meant. This project is not connected to any of them.
+
 The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The original clip sound was made for this project with ElevenLabs and the other four with [packaging/make_sounds.py](packaging/make_sounds.py). All are shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.

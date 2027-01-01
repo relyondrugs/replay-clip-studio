@@ -1041,7 +1041,7 @@ impl App {
             let window = list.iter().find(|w| self.is_preset(&id, w));
             let open = window.is_some();
             let mut logo = self.game_art.of(ui.ctx(), &id);
-            if let Some(w) = window.filter(|_| logo.is_none()) {
+            if let Some(w) = window {
                 self.game_art.open(ui.ctx(), &id, || window_targets::program_of(w.pid));
                 logo = self.game_art.of(ui.ctx(), &id);
             }

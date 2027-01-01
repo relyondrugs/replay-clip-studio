@@ -2,6 +2,11 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.7.3 (January 1, 2027)
+
+- Every game in the list has a logo now, also the ones that are not on your PC. Games you have keep their own icon.
+- Each sound track has its own color in the editor: blue for the game, green for your microphone, violet for chat, yellow for media, and more for other tracks.
+
 ## 0.7.2 (January 1, 2027)
 
 - With more than one screen, the "Clip saved" sign shows on the screen you record. Before, it went to the screen of the window you used last.

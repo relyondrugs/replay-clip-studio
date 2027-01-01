@@ -1,5 +1,6 @@
-//! Logos next to game names. They are the icons the games themselves put on this PC;
-//! nothing is downloaded. A game that is not here gets a small tile with its letters.
+//! Logos next to game names. A game on this PC shows its own icon, one that is not here
+//! a tile that comes with the app; nothing is downloaded. Other programs without an icon
+//! get a small tile with their letters.
 use super::*;
 use egui::{TextureHandle, TextureId, TextureOptions};
 use replay_clip_core::{
@@ -9,8 +10,42 @@ use replay_clip_core::{
 use std::{collections::BTreeMap, path::Path, sync::mpsc};
 
 type Found = (String, Vec<u8>);
+/// White shapes of the presets in their order; see assets/games/README.txt.
+static SHAPES: &[u8] = include_bytes!("../../assets/games/logos.bin");
+const SIDE: usize = 64;
+/// The tile behind each shape, in the same order.
+const TILES: [[u8; 3]; 14] = [
+    [0x6f, 0x42, 0xe5],
+    [0x3d, 0x43, 0x4d],
+    [0xe8, 0x40, 0x4f],
+    [0x4f, 0x8a, 0x35],
+    [0x2f, 0x62, 0xe8],
+    [0xd9, 0x8a, 0x1f],
+    [0xc0, 0x28, 0x2c],
+    [0x3c, 0x40, 0x38],
+    [0x0b, 0x74, 0xd6],
+    [0x2f, 0x8a, 0x46],
+    [0xe3, 0x24, 0x5c],
+    [0xe8, 0x8a, 0x16],
+    [0x0d, 0x5c, 0x7d],
+    [0xd9, 0xa8, 0x0c],
+];
+/// The tile of a preset: 64 by 64 pixels, red green blue alpha.
+fn tile(id: &str) -> Option<Vec<u8>> {
+    let n = PRESETS.iter().position(|p| *p == id)?;
+    let shape = SHAPES.get(n * SIDE * SIDE..(n + 1) * SIDE * SIDE)?;
+    let (half, round) = (SIDE as f32 / 2.0, 14.0);
+    let far = |v: usize| ((v as f32 + 0.5 - half).abs() - (half - round)).max(0.0);
+    let pixel = |(i, white): (usize, &u8)| {
+        let c = TILES[n].map(|c| c + ((255 - c) as u32 * u32::from(*white) / 255) as u8);
+        let edge = round - far(i % SIDE).hypot(far(i / SIDE)) + 0.5;
+        [c[0], c[1], c[2], (edge.clamp(0.0, 1.0) * 255.0) as u8]
+    };
+    Some(shape.iter().enumerate().flat_map(pixel).collect())
+}
 #[derive(Default)]
 pub(crate) struct GameArt {
+    tiles: BTreeMap<String, TextureHandle>,
     seen: BTreeMap<String, Option<TextureHandle>>,
     coming: Option<mpsc::Receiver<Found>>,
     looked: bool,
@@ -38,7 +73,13 @@ impl GameArt {
         if !self.seen.contains_key(id) && Path::new(id).is_absolute() {
             self.put(ctx, id.to_owned(), program_icon(Path::new(id), 0));
         }
-        self.seen.get(id)?.as_ref().map(TextureHandle::id)
+        if let Some(Some(own)) = self.seen.get(id) {
+            return Some(own.id());
+        }
+        if !self.tiles.contains_key(id) {
+            self.tiles.insert(id.to_owned(), texture(ctx, &tile(id)?));
+        }
+        self.tiles.get(id).map(TextureHandle::id)
     }
     /// A game that is open right now shows where it is.
     pub(crate) fn open(&mut self, ctx: &egui::Context, id: &str, program: impl FnOnce() -> Option<PathBuf>) {
@@ -48,15 +89,17 @@ impl GameArt {
         }
     }
     fn put(&mut self, ctx: &egui::Context, id: String, px: Option<Vec<u8>>) {
-        let tex = px.map(|p| {
-            let n = p.len().div_euclid(4).isqrt();
-            let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &p);
-            ctx.load_texture("game logo", img, TextureOptions::LINEAR)
-        });
+        let tex = px.map(|p| texture(ctx, &p));
         if tex.is_some() || !self.seen.contains_key(&id) {
             self.seen.insert(id, tex);
         }
     }
+}
+fn texture(ctx: &egui::Context, px: &[u8]) -> TextureHandle {
+    let n = px.len().div_euclid(4).isqrt();
+    let img = egui::ColorImage::from_rgba_unmultiplied([n, n], px);
+    let smooth = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    ctx.load_texture("game logo", img, smooth)
 }
 /// Letters and digits only, so "Tom Clancy's Rainbow Six® Siege" still matches.
 fn plain(s: &str) -> String {
@@ -138,6 +181,18 @@ fn programs(dir: &Path, deep: u32) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_preset_has_a_logo() {
+        assert_eq!(SHAPES.len(), PRESETS.len() * SIDE * SIDE);
+        assert_eq!(TILES.len(), PRESETS.len());
+        for p in PRESETS {
+            let px = tile(p).unwrap();
+            let white = px.chunks_exact(4).filter(|c| c[..3].iter().all(|v| *v > 240)).count();
+            assert!((150..2200).contains(&white), "{p}: {white}");
+            assert_eq!((px[3], px[(SIDE * SIDE / 2 + SIDE / 2) * 4 + 3]), (0, 255), "{p}");
+        }
+        assert!(tile("Another game").is_none());
+    }
     #[test]
     fn listed_names_find_the_right_preset() {
         for (name, want) in [

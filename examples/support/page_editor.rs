@@ -15,7 +15,17 @@ const ROW: f32 = 40.0;
 const VIDEO_ROW: f32 = 56.0;
 const PART: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x30);
 const LANE: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
-const WAVE: Color32 = Color32::from_rgb(0xc9, 0xc9, 0xcb);
+/// One for each sound track. None is close to the orange of what is selected.
+const WAVES: [Color32; 8] = [
+    Color32::from_rgb(0x6e, 0xa8, 0xff), // blue: game
+    Color32::from_rgb(0x5c, 0xcf, 0x8a), // green: microphone
+    Color32::from_rgb(0xb5, 0x90, 0xff), // violet: chat
+    Color32::from_rgb(0xf0, 0xcb, 0x62), // yellow: media
+    Color32::from_rgb(0xf2, 0x8c, 0xb8), // pink
+    Color32::from_rgb(0x4c, 0xc9, 0xd1), // teal
+    Color32::from_rgb(0xb6, 0xd3, 0x56), // lime
+    Color32::from_rgb(0xc9, 0xc9, 0xcb), // gray
+];
 const EDGE: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x70);
 
 #[derive(Clone, PartialEq, Debug)]
@@ -688,6 +698,31 @@ fn tracks_of(
         out.push(t);
     }
     out
+}
+/// The same kind of sound has the same color in every clip, and no two tracks of one
+/// clip share a color while there are enough.
+fn wave_colors(tracks: &[Track]) -> Vec<Color32> {
+    let mut used = [false; WAVES.len()];
+    let mut out: Vec<Option<usize>> = (tracks.iter())
+        .map(|t| {
+            let want = match track_icon(t) {
+                "pad" => 0,
+                "mic" => 1,
+                "chat" => 2,
+                "music" => 3,
+                _ => return None,
+            };
+            (!std::mem::replace(&mut used[want], true)).then_some(want)
+        })
+        .collect();
+    for (n, slot) in out.iter_mut().enumerate() {
+        if slot.is_none() && tracks[n].stream.is_some() {
+            let free = used.iter().position(|u| !u).unwrap_or(n % WAVES.len());
+            used[free] = true;
+            *slot = Some(free);
+        }
+    }
+    out.into_iter().map(|n| n.map_or(MUTED, |n| WAVES[n])).collect()
 }
 fn track_icon(t: &Track) -> &'static str {
     let n = t.name.to_lowercase();
@@ -1531,6 +1566,7 @@ impl App {
             p.rect_filled(r.shrink2(vec2(6.0, 0.0)), 5.0, RAISED);
         }
         let snap = e.tracks.clone();
+        let color = wave_colors(&snap)[i];
         let t = &mut e.tracks[i];
         let shade = if t.muted { DIM } else { TEXT };
         icon(
@@ -1538,7 +1574,7 @@ impl App {
             pos2(r.left() + 22.0, r.center().y),
             16.0,
             track_icon(t),
-            if t.muted { DIM } else { MUTED },
+            if t.muted { DIM } else { color },
         );
         let video = t.stream.is_none();
         let name_w = if video {
@@ -2057,6 +2093,11 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
     let p = ui.painter_at(lane);
     p.rect_filled(lane, 4.0, LANE);
     let dim = if t.muted { 0.35 } else { 1.0 };
+    let color = wave_colors(&e.tracks)[i];
+    let part = match t.stream {
+        Some(_) if !t.muted => PART.lerp_to_gamma(color, 0.13),
+        _ => PART,
+    };
     let x_of = |ms: u64| left + ms as f32 / e.duration as f32 * full_w;
     let inner = |clip: Rect, shade: f32| {
         let p = ui.painter_at(clip.intersect(lane));
@@ -2078,7 +2119,7 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
                         left,
                         full_w,
                         t.vol,
-                        WAVE.gamma_multiply(shade),
+                        color.gamma_multiply(shade),
                     );
                 }
             }
@@ -2094,7 +2135,7 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
         if !r.intersects(lane) {
             continue;
         }
-        p.rect_filled(r, 4.0, PART);
+        p.rect_filled(r, 4.0, part);
         inner(r, dim);
         let on = e.track == i && e.part == j;
         let c = if on { ACCENT } else { EDGE };
@@ -2215,6 +2256,21 @@ fn draw_film(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_sound_track_has_its_own_color() {
+        let named = |names: &[&str]| -> Vec<Track> {
+            let sound = |(i, n): (usize, &&str)| Track { name: n.to_string(), stream: (i > 0).then_some(i as u32), ..t(&[[0, 9]]) };
+            names.iter().enumerate().map(sound).collect()
+        };
+        let c = wave_colors(&named(&["Video", "Game", "Chat", "Media", "Mic"]));
+        assert_eq!(c[1..], [WAVES[0], WAVES[2], WAVES[3], WAVES[1]]);
+        // The same kind twice, and names that say nothing.
+        let c = wave_colors(&named(&["Video", "Sound 1", "Mic", "Mic 2", "Game", "Sound 5", "Sound 6", "Sound 7"]));
+        for (i, a) in c.iter().enumerate().skip(1) {
+            assert!(c[i + 1..].iter().all(|b| a != b), "{i}");
+        }
+        assert_eq!((c[2], c[4]), (WAVES[1], WAVES[0]));
+    }
     fn t(parts: &[[u64; 2]]) -> Track {
         Track {
             name: "Game".into(),

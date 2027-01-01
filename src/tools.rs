@@ -185,6 +185,7 @@ pub mod packed {
             ("ffmpeg license.txt", include_str!("../packaging/licenses/ffmpeg/LICENSE")),
             ("fonts.txt", include_str!("../packaging/licenses/fonts/OFL.txt")),
             ("controllers.txt", include_str!("../packaging/licenses/controllers/CREDITS.txt")),
+            ("game-logos.txt", include_str!("../packaging/licenses/game-logos/CREDITS.txt")),
             ("webview2 loader.txt", include_str!("../packaging/licenses/webview2-loader.txt")),
             ("rust packages.txt", include_str!("../packaging/licenses/rust-packages.txt")),
         ] {
