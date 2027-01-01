@@ -637,7 +637,7 @@ fn no_encoder(v: &serde_json::Value) -> Option<String> {
     }
     let card = v["gpu"].as_str().filter(|s| !s.is_empty()).unwrap_or("Your graphics card");
     let mut text = format!(
-        "{card} has no video encoder the app can use. Update its driver, or pick another card in Settings, Recording, Record with."
+        "{card} has no video encoder the app can use. Update its driver, or pick another card in Settings, Quality, Record with."
     );
     if let Some(e) = v["error"].as_str() {
         text += &format!(" ({e})");
@@ -1061,7 +1061,7 @@ impl Worker<'_> {
         let gone = existing_encoder(p, &self.shared.state.lock().unwrap().status.encoders);
         if gone && !std::mem::replace(&mut self.told_gone, true) {
             self.shared.notice(Notice::Problem(
-                "The encoder you picked is not on this PC anymore, so Automatic is used. You can pick another in Settings, Recording.".into(),
+                "The encoder you picked is not on this PC anymore, so Automatic is used. You can pick another in Settings, Quality.".into(),
             ));
         }
     }

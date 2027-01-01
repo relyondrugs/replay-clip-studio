@@ -253,6 +253,9 @@ impl Drop for Editor {
     }
 }
 impl Editor {
+    pub(crate) fn play(&mut self) {
+        self.playing = true;
+    }
     pub(crate) fn open(path: PathBuf, store: &Path, ctx: egui::Context) -> Self {
         let probe = inspect_selection(path.clone(), store.to_owned(), true, None, ctx);
         Self {

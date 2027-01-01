@@ -478,9 +478,34 @@ pub(crate) fn choice<T: PartialEq + Copy>(
     all: &[(T, &str)],
     w: f32,
 ) -> bool {
+    choice_in(ui, id, now, all, w, false)
+}
+/// The same on a raised box, with a white marker.
+pub(crate) fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    now: &mut T,
+    all: &[(T, &str)],
+    w: f32,
+) -> bool {
+    choice_in(ui, id, now, all, w, true)
+}
+fn choice_in<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    now: &mut T,
+    all: &[(T, &str)],
+    w: f32,
+    light: bool,
+) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, 6.0, if w > 250.0 { PANEL } else { BG });
+    let back = match light {
+        true => RAISED,
+        false if w > 250.0 => PANEL,
+        false => BG,
+    };
+    p.rect_filled(rect, 6.0, back);
     let inner = rect.shrink(3.0);
     let each = inner.width() / all.len() as f32;
     let id = ui.id().with(id);
@@ -506,7 +531,12 @@ pub(crate) fn choice<T: PartialEq + Copy>(
                 vec2(each, inner.height()),
             ),
             4.0,
-            if ui.is_enabled() { HOVER } else { RAISED },
+            match (light, ui.is_enabled()) {
+                (true, true) => TEXT,
+                (true, false) => DIM,
+                (_, true) => HOVER,
+                _ => RAISED,
+            },
         );
     }
     for (r, hit, name, v) in hits {
@@ -514,7 +544,9 @@ pub(crate) fn choice<T: PartialEq + Copy>(
         hit.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hit.enabled(), on, name)
         });
-        let c = if on && hit.enabled() {
+        let c = if on && light {
+            BG
+        } else if on && hit.enabled() {
             TEXT
         } else if hit.enabled() {
             mix(MUTED, TEXT, warm(ui, &hit))
@@ -526,7 +558,7 @@ pub(crate) fn choice<T: PartialEq + Copy>(
             r.center(),
             Align2::CENTER_CENTER,
             name,
-            body(14.0),
+            if light { bold(13.5) } else { body(14.0) },
             c,
             r.width(),
         );
@@ -536,25 +568,32 @@ pub(crate) fn choice<T: PartialEq + Copy>(
 }
 
 pub(crate) fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    switch_in(ui, on, label, TEXT, BG)
+}
+/// A switch that is orange while it is on.
+pub(crate) fn switch_hot(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    switch_in(ui, on, label, ACCENT, Color32::WHITE)
+}
+fn switch_in(ui: &mut Ui, on: &mut bool, label: &str, fill: Color32, knob: Color32) -> Response {
     let (rect, mut r) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
     if r.clicked() {
         *on = !*on;
         r.mark_changed();
     }
-    paint_switch(ui, &r, rect, *on);
+    paint_switch(ui, &r, rect, *on, fill, knob);
     let now = *on;
     r.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, r.enabled(), now, label)
     });
     r
 }
-fn paint_switch(ui: &Ui, r: &Response, rect: Rect, on: bool) {
+fn paint_switch(ui: &Ui, r: &Response, rect: Rect, on: bool, fill: Color32, knob: Color32) {
     let t = slide(ui, r.id.with("on"), if on { 1.0 } else { 0.0 }, 0.16);
     let dull = if r.enabled() { 1.0 } else { 0.4 };
     let p = ui.painter();
-    p.rect_filled(rect, 12.0, mix(BG, mix(HOVER, TEXT, t), dull));
+    p.rect_filled(rect, 12.0, mix(BG, mix(HOVER, fill, t), dull));
     let c = pos2(rect.left() + 12.0 + 16.0 * ease(t), rect.center().y);
-    p.circle_filled(c, 9.0, mix(BG, mix(MUTED, BG, t), dull));
+    p.circle_filled(c, 9.0, mix(BG, mix(MUTED, knob, t), dull));
     focus_ring(ui, r, 12.0);
 }
 
@@ -699,6 +738,59 @@ pub(crate) fn row_with(
     );
     r
 }
+/// What stands before the name in a side list.
+pub(crate) enum Lead<'a> {
+    Icon(&'a str),
+    Game(Mark<'a>),
+}
+/// A row of the side list in the Library and Settings. The chosen one has an
+/// orange edge; `end` is a small text at the right.
+pub(crate) fn nav_row(ui: &mut Ui, lead: Lead, text: &str, on: bool, end: &str) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, text));
+    let t = warm(ui, &r);
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, if on { HOVER } else { RAISED.gamma_multiply(t) });
+    if on {
+        let edge = Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
+        p.rect_filled(edge, 1.5, ACCENT);
+    }
+    let y = rect.center().y;
+    let ink = if on { TEXT } else { mix(MUTED, TEXT, t) };
+    match lead {
+        Lead::Icon(n) => icon(p, pos2(rect.left() + 21.0, y), 17.0, n, ink),
+        Lead::Game(m) => mark_at(p, pos2(rect.left() + 21.0, y), 22.0, m),
+    }
+    let right = rect.right() - 11.0;
+    let mut keep = 0.0;
+    if !end.is_empty() {
+        keep = width(p, end, num(13.5)) + 8.0;
+        p.text(pos2(right, y), Align2::RIGHT_CENTER, end, num(13.5), MUTED);
+    }
+    let x = rect.left() + 41.0;
+    line(p, pos2(x, y), Align2::LEFT_CENTER, text, bold(14.5), ink, right - x - keep);
+    focus_ring(ui, &r, 6.0);
+    r
+}
+/// A dark button on top of a picture.
+pub(crate) fn over_button(ui: &Ui, rect: Rect, id: egui::Id, name: &str, label: &str, color: Color32) -> Response {
+    let r = ui.interact(rect, id, Sense::click());
+    describe(&r, egui::WidgetType::Button, label);
+    let p = ui.painter();
+    let t = warm(ui, &r);
+    let round = if name == "play" { rect.width() / 2.0 } else { 6.0 };
+    p.rect_filled(rect, round, mix(Color32::from_black_alpha(190), Color32::from_black_alpha(240), t));
+    let c = rect.center();
+    if name == "more" {
+        for x in [-5.5, 0.0, 5.5] {
+            p.circle_filled(c + vec2(x, 0.0), 1.7, color);
+        }
+    } else {
+        icon(p, c, if name == "play" { 20.0 } else { 17.0 }, name, color);
+    }
+    focus_ring(ui, &r, round);
+    r.on_hover_text(label)
+}
 pub(crate) fn row_back(ui: &Ui, r: &Response, on: bool) {
     let t = warm(ui, r);
     let c = if on { HOVER } else { RAISED.gamma_multiply(t) };
@@ -751,14 +843,14 @@ fn logo_at(p: &egui::Painter, at: Pos2, size: f32, t: egui::TextureId) {
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     p.image(t, Rect::from_center_size(at, Vec2::splat(size)), whole, Color32::WHITE);
 }
-fn mark_at(p: &egui::Painter, at: Pos2, m: Mark) {
+pub(crate) fn mark_at(p: &egui::Painter, at: Pos2, size: f32, m: Mark) {
     if let Some(t) = m.0 {
-        return logo_at(p, at, 20.0, t);
+        return logo_at(p, at, size, t);
     }
-    p.rect_filled(Rect::from_center_size(at, Vec2::splat(20.0)), 5.0, HOVER);
+    p.rect_filled(Rect::from_center_size(at, Vec2::splat(size)), 5.0, HOVER);
     let words = m.1.split([' ', '-']).filter_map(|w| w.chars().next());
     let two: String = words.filter(|c| c.is_alphanumeric()).take(2).flat_map(char::to_uppercase).collect();
-    p.text(at, Align2::CENTER_CENTER, two, bold(10.0), MUTED);
+    p.text(at, Align2::CENTER_CENTER, two, bold(size / 2.0), MUTED);
 }
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Item<'a> {
@@ -799,7 +891,7 @@ fn item_row(ui: &mut Ui, text: &str, o: Item) -> Response {
     };
     let y = rect.center().y;
     if let Some(m) = o.mark {
-        mark_at(p, pos2(rect.left() + 17.0, y), m);
+        mark_at(p, pos2(rect.left() + 17.0, y), 20.0, m);
     }
     let ico = match o.mark {
         Some(_) => "",

@@ -13,7 +13,7 @@ Download one of these:
 - **[Replay Clip Studio Setup.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.Setup.exe)** installs it for you, with a Start menu entry. No administrator rights needed.
 - **[Replay Clip Studio.exe](https://github.com/relyondrugs/replay-clip-studio/raw/downloads/Replay.Clip.Studio.exe)** is the same app as one file, with nothing to install.
 
-From version 0.4.0 the app updates itself. When it starts, and every half hour, it asks GitHub for a new version, checks that it is signed by this project, and installs it when nothing is recording. Turn that off under Settings, General. To update by hand, choose Exit next to the clock, then run the new version. An update only replaces the app: your clips, scenes, sources and settings are never part of it and stay as they are. [What's new](CHANGELOG.md) lists every update.
+From version 0.4.0 the app updates itself. When it starts, and every half hour, it asks GitHub for a new version, checks that it is signed by this project, and installs it when nothing is recording. Turn that off under Settings, Updates and help. To update by hand, choose Exit next to the clock, then run the new version. An update only replaces the app: your clips, scenes, sources and settings are never part of it and stay as they are. [What's new](CHANGELOG.md) lists every update.
 
 - Needs 64-bit Windows 10 or 11 and a graphics card that can encode video (NVIDIA, AMD or Intel).
 - The app is not signed yet, so Windows may say it protected your PC. Only continue (More info, then Run anyway) if you downloaded it from this project.
@@ -44,12 +44,12 @@ Nothing is recorded until you turn on replay or press Record, or choose "Turn on
 - A library with folders and favorites that also takes videos from other folders, joins clips and lets you drag them into a chat
 - An editor with a trimmer per sound track, speed for each part, looks, and vertical or square clips with blurred sides
 - Text, pictures, GIFs and music in the editor
-- Move your camera and other sources, or take them out, after the clip is made (a switch in Settings, Recording)
+- Move your camera and other sources, or take them out, after the clip is made (a switch in Settings, Replay)
 - Runs in the tray with the window fully closed, to use less memory
 
 ## Beta
 
-It has mostly been tested on one PC with an NVIDIA card. AMD was tested on the graphics of a Ryzen 7 7800X3D, not yet on a Radeon card. Intel encoding, cameras and more than one PC still need testing. If something goes wrong, open Settings, General and press Report a problem. It makes a short report to paste into a [new issue](https://github.com/relyondrugs/replay-clip-studio/issues/new). Nothing is sent by itself. Crashes are noted in `%LOCALAPPDATA%\Replay Clip Studio Native\problems.txt`, only on your PC.
+It has mostly been tested on one PC with an NVIDIA card. AMD was tested on the graphics of a Ryzen 7 7800X3D, not yet on a Radeon card. Intel encoding, cameras and more than one PC still need testing. If something goes wrong, open Settings, Updates and help, and press Report a problem. It makes a short report to paste into a [new issue](https://github.com/relyondrugs/replay-clip-studio/issues/new). Nothing is sent by itself. Crashes are noted in `%LOCALAPPDATA%\Replay Clip Studio Native\problems.txt`, only on your PC.
 
 ## Privacy
 
@@ -82,4 +82,4 @@ The 3D controllers are changed versions of "Xbox Elite Controller" by Rusfort an
 
 The game logos are made from files by [Simple Icons](https://simpleicons.org) (CC0) and Wikimedia Commons, where they are marked as public domain ([list](assets/games/README.txt)). Game names and logos are trademarks of their owners and only show which game is meant. This project is not connected to any of them.
 
-The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The original clip sound was made for this project with ElevenLabs and the other four with [packaging/make_sounds.py](packaging/make_sounds.py). All are shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, General, Licenses.
+The download contains FFmpeg (GPL version 3, build from gyan.dev), the Barlow fonts (SIL Open Font License), Microsoft's WebView2 loader (BSD license) and Rust packages. The original clip sound was made for this project with ElevenLabs and the other four with [packaging/make_sounds.py](packaging/make_sounds.py). All are shared under the app's own license. The texts are in [packaging/licenses](packaging/licenses) and in the app under Settings, Updates and help, Licenses.

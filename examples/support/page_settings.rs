@@ -1,15 +1,76 @@
 //! Settings: every option, saved the moment it changes.
 use super::*;
+use super::look::{segments as choice, switch_hot as switch};
 use replay_clip_core::live_window::OutputResolution;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Tab {
     #[default]
     General,
-    Recording,
+    Replay,
+    Games,
+    Quality,
+    Camera,
     Sound,
     Preview,
     Shortcuts,
+    Help,
+}
+/// Every page with its icon, name and what it is about.
+const TABS: [(Tab, &str, &str, &str); 9] = [
+    (Tab::General, "gear", "General", "Starting, saving and how the app looks"),
+    (Tab::Replay, "undo", "Replay", "Keeps your last moments ready, so you can save them after they happen"),
+    (Tab::Games, "pad", "Games", "Replay that starts and ends with your games"),
+    (Tab::Quality, "spark", "Quality", "Higher quality looks cleaner and makes bigger clips"),
+    (Tab::Camera, "cam", "Virtual camera", "Your scene as a webcam in other programs"),
+    (Tab::Sound, "vol", "Sound", "What gets recorded and how the meters look"),
+    (Tab::Preview, "eye", "Preview", "The picture on the Capture screen"),
+    (Tab::Shortcuts, "key", "Shortcuts", "Click Change, then press the keys you want"),
+    (Tab::Help, "star", "Updates and help", "New versions, and what to do when something goes wrong"),
+];
+/// Other words people look for.
+const ALSO: &[(&str, &str)] = &[
+    ("Start with Windows", "startup boot login"),
+    ("Start in the tray", "minimized hidden"),
+    ("Save clips to", "folder location path"),
+    ("Storage limit", "space disk delete size"),
+    ("Sound when you clip", "notification noise"),
+    ("Sign when you clip", "notification overlay popup message"),
+    ("Length", "time seconds minutes buffer"),
+    ("Keep the replay on my drive", "disk ram ssd"),
+    ("Save with my controller", "gamepad"),
+    ("Resolution", "1080p 1440p 720p size"),
+    ("Frame rate", "fps 60"),
+    ("Bitrate", "mbps"),
+    ("Encoder", "gpu nvenc amd nvidia intel"),
+    ("Video format", "codec"),
+    ("Record with", "gpu"),
+    ("Show the mouse", "cursor pointer"),
+    ("Show my scene as a webcam", "obs discord zoom"),
+    ("Updates", "version"),
+    ("Something not working?", "bug problem help"),
+];
+/// What the open page has drawn so far: the boxes around its options, and while
+/// something is searched, the titles that wait for their first hit.
+#[derive(Default)]
+struct Sheet {
+    words: Vec<String>,
+    title: &'static str,
+    heading: String,
+    title_due: bool,
+    heading_due: bool,
+    hits: usize,
+    frame: Option<(egui::layers::ShapeIdx, Rect)>,
+}
+thread_local! {
+    static SHEET: std::cell::RefCell<Sheet> = Default::default();
+}
+fn sheet<T>(f: impl FnOnce(&mut Sheet) -> T) -> T {
+    SHEET.with_borrow_mut(f)
+}
+/// Only matching options show, without what belongs to a whole page.
+fn searching() -> bool {
+    sheet(|s| !s.words.is_empty())
 }
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -17,6 +78,8 @@ pub(crate) struct Panel {
     query: String,
     group: Option<&'static str>,
     top: bool,
+    /// The person wants a bitrate of their own, not a preset.
+    own_rate: bool,
     news: bool,
     waiting: Option<String>,
     looked: Option<Instant>,
@@ -27,7 +90,13 @@ impl Panel {
     pub(crate) fn open(&mut self, tab: Tab) {
         self.tab = tab;
         self.top = true;
+        self.query.clear();
     }
+}
+const RATES: [(&str, u32); 3] = [("Balanced", 8), ("High", 16), ("Ultra", 35)];
+/// About what 30 seconds take at this bitrate.
+fn clip_size(mbps: u32, tracks: usize) -> String {
+    format!("{} MB for 30 s", replay_mb(mbps, 29, tracks))
 }
 const ISSUES: &str = "https://github.com/relyondrugs/replay-clip-studio/issues/new";
 pub(crate) fn size_name(r: OutputResolution) -> &'static str {
@@ -111,46 +180,91 @@ const SHORTCUTS: [(&str, &str, &str); 34] = [
 impl App {
     pub(crate) fn settings_page(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        let (side, main) = area.split_left_right_at_x(area.left() + 200.0);
+        let (side, main) = area.split_left_right_at_x(area.left() + page_library::side_width(ui));
         vline(ui.painter(), side.right() - 0.5, side);
-        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 14.0))));
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink2(vec2(12.0, 14.0))));
         u.spacing_mut().item_spacing.y = 2.0;
-        for (tab, ico, name) in [
-            (Tab::General, "gear", "General"),
-            (Tab::Recording, "cap", "Recording"),
-            (Tab::Sound, "vol", "Sound"),
-            (Tab::Preview, "eye", "Preview"),
-            (Tab::Shortcuts, "key", "Shortcuts"),
-        ] {
-            if row(&mut u, ico, name, self.settings.tab == tab, 38.0).clicked() {
+        let w = u.available_width();
+        let field = search(&mut u, &mut self.settings.query, "Search settings", w);
+        if field.changed() {
+            self.settings.top = true;
+            self.listening_keybind = None;
+        }
+        let find = !self.settings.query.trim().is_empty();
+        if find {
+            let at = Rect::from_center_size(pos2(side.right() - 30.0, side.top() + 32.0), Vec2::splat(24.0));
+            if icon_at(&mut u, at, "cls", "Clear search", MUTED).clicked() {
+                self.settings.query.clear();
+            }
+        }
+        u.add_space(12.0);
+        for (tab, ico, name, _) in TABS {
+            let on = !find && self.settings.tab == tab;
+            if nav_row(&mut u, Lead::Icon(ico), name, on, "").clicked() {
                 self.settings.open(tab);
                 self.listening_keybind = None;
             }
         }
-        let area = Rect::from_min_max(main.min + vec2(32.0, 0.0), main.max - vec2(8.0, 0.0));
-        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(main));
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false]);
         if std::mem::take(&mut self.settings.top) {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
+        let words = self.settings.query.to_lowercase();
+        let words = words.split_whitespace().map(str::to_owned).collect();
+        sheet(|s| *s = Sheet { words, ..Default::default() });
         scroll.show(&mut u, |ui| {
-            ui.set_max_width((ui.available_width() - 24.0).min(760.0));
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            ui.add_space(22.0);
-            match self.settings.tab {
-                Tab::General => self.general(ui),
-                Tab::Recording => self.recording(ui),
-                Tab::Sound => self.sound_settings(ui),
-                Tab::Preview => self.preview_settings(ui),
-                Tab::Shortcuts => self.shortcuts(ui),
-            }
-            ui.add_space(40.0);
+            let all = ui.available_rect_before_wrap();
+            let w = (all.width() - 48.0).min(760.0);
+            let left = all.left() + ((all.width() - w) / 2.0).floor();
+            let page = Rect::from_min_size(pos2(left, all.top()), vec2(w, all.height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                ui.add_space(20.0);
+                if !searching() {
+                    self.settings_tab(ui, self.settings.tab);
+                } else {
+                    label(ui, "Results", bold(25.0), TEXT);
+                    for (tab, ..) in TABS {
+                        self.settings_tab(ui, tab);
+                    }
+                    if sheet(|s| s.hits) == 0 {
+                        ui.add_space(18.0);
+                        note(ui, "No setting by that name.");
+                    }
+                }
+                ui.add_space(40.0);
+            });
         });
         // The virtual camera explains itself before it is added.
         if self.stage.dialog_open() {
             self.capture_dialog(ui.ctx());
+        }
+    }
+    fn settings_tab(&mut self, ui: &mut Ui, tab: Tab) {
+        let (_, _, name, about) = TABS.into_iter().find(|t| t.0 == tab).unwrap_or(TABS[0]);
+        sheet(|s| {
+            (s.title, s.title_due, s.frame) = (name, true, None);
+            (s.heading, s.heading_due) = (String::new(), false);
+        });
+        if !searching() {
+            label(ui, name, bold(25.0), TEXT);
+            ui.add_space(3.0);
+            note(ui, about);
+        }
+        match tab {
+            Tab::General => self.general(ui),
+            Tab::Replay => self.replay_settings(ui),
+            Tab::Games => self.game_settings(ui),
+            Tab::Quality => self.quality(ui),
+            Tab::Camera => self.camera_settings(ui),
+            Tab::Sound => self.sound_settings(ui),
+            Tab::Preview => self.preview_settings(ui),
+            Tab::Shortcuts => self.shortcuts(ui),
+            Tab::Help => self.help(ui),
         }
     }
     /// A row with a switch for one saved yes-or-no option. True when it changed.
@@ -167,7 +281,6 @@ impl App {
         changed
     }
     fn general(&mut self, ui: &mut Ui) {
-        title(ui, "General");
         heading(ui, "Starting and closing");
         let mut startup = false;
         option(ui, "Start with Windows", "", |ui| {
@@ -225,53 +338,6 @@ impl App {
                 self.reveal(&self.folder.clone());
             }
         });
-        option(ui, "Sound when you clip", "Plays as soon as the clip is saved", |ui| {
-            let all = desktop_shell::CLIP_SOUNDS;
-            let now = (all.iter())
-                .find(|s| self.extras.clip_sound && s.0 == self.extras.clip_tone)
-                .map_or("Off", |s| s.1);
-            let look = Look { after: "down", ..Default::default() };
-            let b = button(ui, now, look);
-            drop_menu(&b, |ui| {
-                if tick(ui, "Off", !self.extras.clip_sound) {
-                    self.extras.clip_sound = false;
-                    changed = true;
-                }
-                for (key, name) in all {
-                    if tick(ui, name, now == name) {
-                        self.extras.clip_sound = true;
-                        self.extras.clip_tone = key.into();
-                        desktop_shell::play_clip_sound(key);
-                        changed = true;
-                    }
-                }
-            });
-            if self.extras.clip_sound && button(ui, "Play", Look::default()).clicked() {
-                desktop_shell::play_clip_sound(&self.extras.clip_tone);
-            }
-        });
-        let about = "A small sign over your game. It never shows up in your clips. Games in exclusive full screen hide it, so use borderless there";
-        option(ui, "Sign when you clip", about, |ui| {
-            let all = desktop_shell::sign::PLACES;
-            let now = all.iter().find(|s| s.0 == self.extras.sign).map_or("Off", |s| s.1);
-            let b = button(ui, now, Look { after: "down", ..Default::default() });
-            drop_menu(&b, |ui| {
-                if tick(ui, "Off", self.extras.sign.is_empty()) {
-                    self.extras.sign.clear();
-                    changed = true;
-                }
-                for (key, name) in all {
-                    if tick(ui, name, now == name) {
-                        self.extras.sign = key.into();
-                        self.sign("Clip saved");
-                        changed = true;
-                    }
-                }
-            });
-            if !self.extras.sign.is_empty() && button(ui, "Show", Look::default()).clicked() {
-                self.sign("Clip saved");
-            }
-        });
         let used: u64 = self.clips.iter().map(|c| c.bytes).sum();
         let about = format!(
             "Moves the oldest clips to the Recycle Bin. Favorites are never touched. Now {}",
@@ -301,6 +367,10 @@ impl App {
                     }
                 }
             });
+            if self.extras.limit_gb > 0 {
+                let (r, _) = ui.allocate_exact_size(vec2(130.0, 5.0), Sense::hover());
+                page_library::storage_bar(ui.painter(), r, used, self.extras.limit_gb);
+            }
         });
         heading(ui, "Look");
         let mut moving = self.extras.animations;
@@ -322,7 +392,9 @@ impl App {
         if changed {
             self.save_all_preferences();
         }
-        heading(ui, "About");
+    }
+    fn help(&mut self, ui: &mut Ui) {
+        heading(ui, "This app");
         let version = concat!("Version ", env!("CARGO_PKG_VERSION"), ". Free and open source");
         option(ui, "Replay Clip Studio", version, |ui| {
             if button(ui, "Licenses", Look::default()).clicked() {
@@ -460,15 +532,9 @@ impl App {
         out += if lines.is_empty() { "\nNo problems noted" } else { "\nLatest problems:\n" };
         out + &lines.join("\n")
     }
-    fn recording(&mut self, ui: &mut Ui) {
-        self.studio.find_encoders();
-        let busy = self.active();
+    fn replay_settings(&mut self, ui: &mut Ui) {
         let mut changed = false;
-        title(ui, "Recording");
-        if busy {
-            note(ui, "Turn replay and recording off to change quality.");
-        }
-        heading(ui, "Replay");
+        heading(ui, "Replay buffer");
         let mut on = self.replay_on();
         option(
             ui,
@@ -480,7 +546,7 @@ impl App {
                 }
             },
         );
-        let about = "Like OBS: starts hidden with Windows and turns replay on, also each time you open the app. Uses your last sources and sound, which can include your microphone and camera";
+        let about = "Starts hidden with Windows, and turns replay on each time the app opens. Uses your last sources and sound, which can include your microphone and camera";
         if self.flag_row(ui, "Turn on when my PC starts", about, "replay_at_start") && self.extras.replay_at_start {
             (self.extras.start_with_windows, self.extras.start_minimized) = (true, true);
             self.apply_startup();
@@ -500,15 +566,26 @@ impl App {
         ui.add_enabled_ui(!on && !self.studio.replaying(), |ui| {
             option(ui, "Length", &about, |ui| {
                 let secs = self.video_options.replay_ms / 1000;
-                let b = button(ui, &length_name(secs), Look { after: "down", ..Default::default() });
+                let mut now = secs;
+                // Laid out from the right: the other lengths come last.
+                const COMMON: [u64; 5] = [15, 30, 60, 120, 300];
+                let usual = COMMON.contains(&secs);
+                let text = if usual { "Other".into() } else { length_name(secs) };
+                let b = button(ui, &text, Look { after: "down", on: !usual, height: 34.0, ..Default::default() });
                 drop_menu(&b, |ui| {
-                    for n in LENGTHS {
+                    for n in LENGTHS.into_iter().filter(|n| !COMMON.contains(n)) {
                         if tick(ui, &length_name(n), secs == n) {
-                            self.video_options.replay_ms = n * 1000;
-                            changed = true;
+                            now = n;
                         }
                     }
                 });
+                let names = COMMON.map(length_name);
+                let all: Vec<(u64, &str)> = COMMON.iter().zip(&names).map(|(n, t)| (*n, t.as_str())).collect();
+                choice(ui, "length", &mut now, &all, 268.0);
+                if now != secs {
+                    self.video_options.replay_ms = now * 1000;
+                    changed = true;
+                }
             });
             let hour = f64::from(self.extras.bitrate_mbps) * 0.45;
             let about = match self.video_options.replay_ms > 60_000 {
@@ -526,13 +603,13 @@ impl App {
                 });
             });
         });
+        heading(ui, "When you save a clip");
         option(ui, "Keep going after I press save", "The clip also gets what happens next", |ui| {
             let all = [(0, "Off"), (3, "3 s"), (5, "5 s"), (10, "10 s"), (20, "20 s")];
             changed |= choice(ui, "after", &mut self.extras.after_s, &all, 300.0);
         });
-        self.flag_row(ui, "Don't repeat moments", "Two clips soon after each other share nothing: the second starts where the first ended", "fresh");
-        self.flag_row(ui, "Start recordings with the replay", "A recording also gets the moments before you pressed record, if replay is on", "lead");
-        self.flag_row(ui, "Move sources later", "Your camera, text, web pages and pictures can be moved or taken out in the editor. Makes a second, smaller video for each clip, so it uses more of your graphics card and drive. Starts the next time you turn on replay or record", "apart");
+        self.flag_row(ui, "Don't repeat moments", "A second clip starts where the first one ended", "fresh");
+        self.flag_row(ui, "Move sources later", "Move or take out your camera, text and pictures in the editor. Uses more of your graphics card and drive. Starts the next time you turn on replay or record", "apart");
         option(ui, "Save with my controller", "Xbox and PlayStation controllers. The game still gets the press", |ui| {
             use replay_clip_core::pad::COMBOS;
             let now = COMBOS.iter().find(|c| c.0 == self.extras.pad).map_or("Off", |c| c.1);
@@ -546,7 +623,63 @@ impl App {
                 }
             });
         });
-        heading(ui, "Games");
+        heading(ui, "How you know it is saved");
+        option(ui, "Sound when you clip", "Plays as soon as the clip is saved", |ui| {
+            let all = desktop_shell::CLIP_SOUNDS;
+            let now = (all.iter())
+                .find(|s| self.extras.clip_sound && s.0 == self.extras.clip_tone)
+                .map_or("Off", |s| s.1);
+            let look = Look { after: "down", ..Default::default() };
+            let b = button(ui, now, look);
+            drop_menu(&b, |ui| {
+                if tick(ui, "Off", !self.extras.clip_sound) {
+                    self.extras.clip_sound = false;
+                    changed = true;
+                }
+                for (key, name) in all {
+                    if tick(ui, name, now == name) {
+                        self.extras.clip_sound = true;
+                        self.extras.clip_tone = key.into();
+                        desktop_shell::play_clip_sound(key);
+                        changed = true;
+                    }
+                }
+            });
+            if self.extras.clip_sound && button(ui, "Play", Look::default()).clicked() {
+                desktop_shell::play_clip_sound(&self.extras.clip_tone);
+            }
+        });
+        let about = "A small sign over your game. It never shows up in your clips. Games in exclusive full screen hide it, so use borderless there";
+        option(ui, "Sign when you clip", about, |ui| {
+            let all = desktop_shell::sign::PLACES;
+            let now = all.iter().find(|s| s.0 == self.extras.sign).map_or("Off", |s| s.1);
+            let b = button(ui, now, Look { after: "down", ..Default::default() });
+            drop_menu(&b, |ui| {
+                if tick(ui, "Off", self.extras.sign.is_empty()) {
+                    self.extras.sign.clear();
+                    changed = true;
+                }
+                for (key, name) in all {
+                    if tick(ui, name, now == name) {
+                        self.extras.sign = key.into();
+                        self.sign("Clip saved");
+                        changed = true;
+                    }
+                }
+            });
+            if !self.extras.sign.is_empty() && button(ui, "Show", Look::default()).clicked() {
+                self.sign("Clip saved");
+            }
+        });
+        heading(ui, "Recordings");
+        self.flag_row(ui, "Start recordings with the replay", "A recording also gets the moments before you pressed record, if replay is on", "lead");
+        if changed {
+            self.save_all_preferences();
+        }
+    }
+    fn game_settings(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        heading(ui, "Starting with games");
         if self.flag_row(ui, "Turn on with any game", "Starts replay when a game from Steam, Epic, Riot, Xbox and others opens, and ends it when the game closes", "any_game") {
             self.games.act_again();
         }
@@ -612,8 +745,77 @@ impl App {
                 "game_sound",
             );
         }
-        heading(ui, "Quality");
+        if changed {
+            self.save_all_preferences();
+        }
+    }
+    /// The bitrate is not one of the presets, or the person asked for their own.
+    fn own_rate(&self) -> bool {
+        self.settings.own_rate || !RATES.iter().any(|r| r.1 == self.extras.bitrate_mbps)
+    }
+    /// The presets side by side, each with the size of a clip. True when changed.
+    fn rate_cards(&mut self, ui: &mut Ui) -> bool {
+        if searching() {
+            return false;
+        }
+        heading(ui, "Clip quality");
+        let tracks = self.audio_plan.enabled_selections().len();
+        let own = self.own_rate();
+        let gap = 10.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
+        let w = (rect.width() - 3.0 * gap) / 4.0;
+        let mut changed = false;
+        for (i, (name, v)) in RATES.into_iter().chain([("Custom", 0)]).enumerate() {
+            let at = rect.min + vec2(i as f32 * (w + gap), 0.0);
+            let card = Rect::from_min_size(at, vec2(w, rect.height()));
+            let r = ui.interact(card, ui.id().with(("rate", name)), Sense::click());
+            let on = if v == 0 { own } else { !own && self.extras.bitrate_mbps == v };
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, r.enabled(), on, name)
+            });
+            let p = ui.painter();
+            p.rect_filled(card, 8.0, mix(PANEL, RAISED, warm(ui, &r)));
+            let edge = if on { pen(2.0, ACCENT) } else { pen(1.0, LINE) };
+            p.rect_stroke(card, 8.0, edge, StrokeKind::Inside);
+            focus_ring(ui, &r, 8.0);
+            let x = card.left() + 14.0;
+            let room = w - 22.0;
+            line(p, pos2(x, card.top() + 23.0), Align2::LEFT_CENTER, name, bold(16.5), TEXT, room - 20.0);
+            if on {
+                icon(p, pos2(card.right() - 20.0, card.top() + 23.0), 17.0, "ok", ACCENT);
+            }
+            let (rate, size) = match v {
+                0 if own => (
+                    format!("{} Mbps", self.extras.bitrate_mbps),
+                    clip_size(self.extras.bitrate_mbps, tracks),
+                ),
+                0 => ("Your own".into(), "Set the bitrate".into()),
+                v => (format!("{v} Mbps"), clip_size(v, tracks)),
+            };
+            line(p, pos2(x, card.top() + 49.0), Align2::LEFT_CENTER, &rate, body(14.0), MUTED, room);
+            line(p, pos2(x, card.top() + 77.0), Align2::LEFT_CENTER, &size, body(14.0), TEXT, room);
+            if r.clicked() {
+                self.settings.own_rate = v == 0;
+                if v > 0 && self.extras.bitrate_mbps != v {
+                    self.extras.bitrate_mbps = v;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+    fn quality(&mut self, ui: &mut Ui) {
+        self.studio.find_encoders();
+        let busy = self.active();
+        let mut changed = false;
+        if busy && !searching() {
+            ui.add_space(12.0);
+            note(ui, "Turn replay and recording off to change quality.");
+        }
         ui.add_enabled_ui(!busy, |ui| {
+            changed |= self.rate_cards(ui);
+            let own_rate = self.own_rate() || searching();
+            heading(ui, "Video");
             if let Some(g) = self.own_game() {
                 let mut own = self.extras.own_now == g;
                 option(ui, &format!("Only for {g}"), "This game keeps its own quality and replay length", |ui| {
@@ -643,6 +845,7 @@ impl App {
                     140.0,
                 );
             });
+            if own_rate {
             option(
                 ui,
                 "Bitrate",
@@ -663,33 +866,19 @@ impl App {
                     changed |= s.drag_stopped() || s.changed() && !s.dragged();
                 },
             );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                for (name, v) in [("Balanced", 8), ("High", 16), ("Ultra", 35)] {
-                    let on = self.extras.bitrate_mbps == v;
-                    if button(
-                        ui,
-                        name,
-                        Look {
-                            on,
-                            height: 30.0,
-                            ..Default::default()
-                        },
-                    )
-                    .clicked()
-                    {
-                        self.extras.bitrate_mbps = v;
-                        changed = true;
-                    }
-                }
-            });
+            }
             heading(ui, "Graphics card");
             changed |= self.encoder_rows(ui);
         });
-        heading(ui, "Capture");
+        heading(ui, "In the picture");
         self.flag_row(ui, "Show the mouse", "", "cursor");
         self.flag_row(ui, "Show the yellow Windows border", "", "border");
-        heading(ui, "Virtual camera");
+        if changed {
+            self.save_all_preferences();
+        }
+    }
+    fn camera_settings(&mut self, ui: &mut Ui) {
+        heading(ui, "In other programs");
         let about = self.camera_about();
         option(ui, "Show my scene as a webcam", about, |ui| {
             let mut on = self.studio.camera;
@@ -706,9 +895,6 @@ impl App {
                     }
                 }
             });
-        }
-        if changed {
-            self.save_all_preferences();
         }
     }
     /// The encoder and the format are one choice for the recorder; two for people.
@@ -847,7 +1033,6 @@ impl App {
         changed
     }
     fn sound_settings(&mut self, ui: &mut Ui) {
-        title(ui, "Sound");
         heading(ui, "What gets recorded");
         let list = self.audio_plan.sources().to_vec();
         for s in &list {
@@ -894,19 +1079,14 @@ impl App {
                 }
             });
         }
-        if list.is_empty() {
-            note(ui, "No sound yet. Clips are silent until you add some.");
-        }
-        ui.add_space(12.0);
-        let b = button(
-            ui,
-            "Add sound",
-            Look {
-                icon: "plus",
-                ..Default::default()
-            },
-        );
-        drop_menu(&b, |ui| self.sound_menu(ui));
+        let about = match list.is_empty() {
+            true => "No sound yet. Add your microphone, your game or another program",
+            false => "Your microphone, your game or another program",
+        };
+        option(ui, "Add sound", about, |ui| {
+            let b = button(ui, "Add", Look { icon: "plus", ..Default::default() });
+            drop_menu(&b, |ui| self.sound_menu(ui));
+        });
         heading(ui, "Meters");
         let mut changed = false;
         option(ui, "Direction", "", |ui| {
@@ -938,7 +1118,6 @@ impl App {
         }
     }
     fn preview_settings(&mut self, ui: &mut Ui) {
-        title(ui, "Preview");
         heading(ui, "Showing it");
         option(
             ui,
@@ -1056,21 +1235,6 @@ impl App {
     }
     fn shortcuts(&mut self, ui: &mut Ui) {
         self.listen(ui.ctx());
-        title(ui, "Shortcuts");
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            search(ui, &mut self.settings.query, "Search shortcuts", 280.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, "Reset all", Look::default()).clicked() {
-                    self.extras.reset_keybinds();
-                    self.binding = Preferences::default().binding;
-                    self.listening_keybind = None;
-                    self.save_all_preferences();
-                    self.note = Some("All shortcuts are back to the original keys".into());
-                }
-            });
-        });
-        ui.add_space(12.0);
         let groups = [
             REPLAY,
             "Sound",
@@ -1079,27 +1243,27 @@ impl App {
             EDITOR,
             "Everywhere in the app",
         ];
-        ui.horizontal_wrapped(|ui| {
-            for g in std::iter::once(None).chain(groups.map(Some)) {
-                let on = self.settings.group == g;
-                if button(
-                    ui,
-                    g.unwrap_or("All"),
-                    Look {
-                        on,
-                        height: 30.0,
-                        ..Default::default()
-                    },
-                )
-                .clicked()
-                {
-                    self.settings.group = g;
+        if !searching() {
+            ui.add_space(16.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for g in std::iter::once(None).chain(groups.map(Some)) {
+                    let on = self.settings.group == g;
+                    let look = Look { on, height: 32.0, ..Default::default() };
+                    if button(ui, g.unwrap_or("All"), look).clicked() {
+                        self.settings.group = g;
+                    }
                 }
-            }
-        });
-        let find = self.settings.query.trim().to_lowercase();
-        let mut any = false;
-        let only = self.settings.group;
+                if button(ui, "Reset all", Look { icon: "undo", height: 32.0, ..Default::default() }).clicked() {
+                    self.extras.reset_keybinds();
+                    self.binding = Preferences::default().binding;
+                    self.listening_keybind = None;
+                    self.save_all_preferences();
+                    self.note = Some("All shortcuts are back to the original keys".into());
+                }
+            });
+        }
+        let only = self.settings.group.filter(|_| !searching());
         for g in groups.into_iter().filter(|g| only.is_none_or(|x| x == *g)) {
             let ids: Vec<String> = if g == "Scenes" {
                 self.studio
@@ -1114,20 +1278,13 @@ impl App {
                     .map(|s| s.1.to_owned())
                     .collect()
             };
-            let mut first = true;
+            heading(ui, g);
             for id in ids {
                 let name = self.shortcut_name(&id);
                 let keys = self.keys_of(&id);
-                if !format!("{name} {} {keys}", pretty(&keys))
-                    .to_lowercase()
-                    .contains(&find)
-                {
+                if !shows(ui, &name, &format!("shortcut {} {keys}", pretty(&keys))) {
                     continue;
                 }
-                if std::mem::take(&mut first) {
-                    heading(ui, g);
-                }
-                any = true;
                 let clash = self.extras.conflict_for(&id, &keys, &self.binding.text());
                 let about = match (&clash, Self::global(&id) || id == "action:save") {
                     (Some(o), _) => format!("Also used by {}", self.shortcut_name(o)),
@@ -1135,44 +1292,28 @@ impl App {
                     _ => String::new(),
                 };
                 let color = if clash.is_some() { GOLD } else { MUTED };
-                option_in(ui, &name, &about, color, |ui| {
+                option_row(ui, &name, &about, color, |ui| {
                     let on = self.listening_keybind.as_ref() == Some(&id);
-                    let text = match on {
-                        true => "Press keys".into(),
-                        false if keys.is_empty() => "Not set".into(),
-                        false => pretty(&keys),
-                    };
-                    let b = button(
-                        ui,
-                        &text,
-                        Look {
-                            on,
-                            height: 32.0,
-                            width: 150.0,
-                            ..Default::default()
-                        },
-                    );
+                    let text = if on { "Press keys" } else { "Change" };
+                    let b = button(ui, text, Look { on, height: 32.0, width: 92.0, ..Default::default() });
                     if b.clicked() {
                         b.surrender_focus();
                         self.listening_keybind = (!on).then(|| id.clone());
                     }
                     // Saving a clip always keeps a key.
-                    if !keys.is_empty()
-                        && !on
-                        && id != "action:save"
-                        && icon_button(ui, "cls", &format!("Clear {name}")).clicked()
-                    {
-                        self.extras.set_bind(&id, "");
-                        self.save_all_preferences();
+                    if !keys.is_empty() && !on && id != "action:save" {
+                        if icon_button(ui, "cls", &format!("Clear {name}")).clicked() {
+                            self.extras.set_bind(&id, "");
+                            self.save_all_preferences();
+                        }
+                    } else {
+                        ui.add_space(36.0); // the keys stay in one column
                     }
+                    key_caps(ui, &keys);
                 });
             }
         }
-        if !any {
-            ui.add_space(30.0);
-            note(ui, "No shortcut by that name.");
-        }
-        if let Some(e) = &self.desktop.key_error {
+        if let Some(e) = self.desktop.key_error.as_ref().filter(|_| !searching()) {
             ui.add_space(14.0);
             ui.label(
                 egui::RichText::new(format!("Windows did not accept a shortcut: {e}"))
@@ -1183,42 +1324,134 @@ impl App {
     }
 }
 
-fn title(ui: &mut Ui, text: &str) {
-    label(ui, text, bold(24.0), TEXT);
+/// Keys drawn as keys, or that there are none.
+fn key_caps(ui: &mut Ui, keys: &str) {
+    if keys.is_empty() {
+        label(ui, "Not set", body(14.0), DIM);
+        return;
+    }
+    // The layout runs from the right, so the last key comes first.
+    let text = pretty(keys);
+    for k in text.split(' ').rev() {
+        let w = (width(ui.painter(), k, bold(13.5)) + 18.0).max(32.0);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 6.0, BG);
+        p.rect_filled(r.with_max_y(r.bottom() - 2.5), 6.0, HOVER);
+        p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, k, bold(13.5), TEXT);
+    }
 }
 fn heading(ui: &mut Ui, text: &str) {
-    ui.add_space(26.0);
-    label(ui, text, bold(15.0), TEXT);
-    ui.add_space(4.0);
+    sheet(|s| (s.heading, s.heading_due, s.frame) = (text.to_owned(), true, None));
+    if !searching() {
+        draw_heading(ui);
+    }
+}
+fn draw_heading(ui: &mut Ui) {
+    let Some(text) = sheet(|s| std::mem::take(&mut s.heading_due).then(|| s.heading.clone())) else {
+        return;
+    };
+    ui.add_space(22.0);
+    label(ui, &text, bold(15.5), TEXT);
+    ui.add_space(9.0);
+}
+fn found(words: &[String], all: &str) -> bool {
+    let all = all.to_lowercase();
+    words.iter().all(|w| all.contains(w.as_str()))
+}
+/// Whether an option belongs on the page now. The first hit of a page and of a
+/// heading also draws those.
+fn shows(ui: &mut Ui, name: &str, about: &str) -> bool {
+    if !searching() {
+        return true;
+    }
+    let also = ALSO.iter().find(|a| a.0 == name).map_or("", |a| a.1);
+    // The folder is shown there, and its name is not what the option is about.
+    let about = if name == "Save clips to" { "" } else { about };
+    let title = sheet(|s| {
+        let all = format!("{name} {about} {also} {} {}", s.heading, s.title);
+        if !found(&s.words, &all) {
+            return None;
+        }
+        s.hits += 1;
+        Some(std::mem::take(&mut s.title_due).then_some(s.title))
+    });
+    let Some(title) = title else {
+        return false;
+    };
+    if let Some(t) = title {
+        ui.add_space(24.0);
+        label(ui, t, bold(19.0), TEXT);
+    }
+    draw_heading(ui);
+    true
+}
+/// Puts the option into the box that began at the last heading. True when it is
+/// the first one there.
+fn box_around(ui: &Ui, idx: egui::layers::ShapeIdx, r: Rect) -> bool {
+    let (idx, all, first) = sheet(|s| match &mut s.frame {
+        Some((i, all)) => {
+            *all = all.union(r);
+            (*i, *all, false)
+        }
+        None => {
+            s.frame = Some((idx, r));
+            (idx, r, true)
+        }
+    });
+    let shape = egui::epaint::RectShape::new(all, 9.0, PANEL, pen(1.0, LINE), StrokeKind::Inside);
+    let (layer, clip) = (ui.layer_id(), ui.clip_rect());
+    ui.ctx().graphics_mut(|g| g.entry(layer).set(idx, clip, shape.into()));
+    first
 }
 /// One setting: its name and meaning at the left, its control at the right.
 fn option(ui: &mut Ui, name: &str, about: &str, add: impl FnOnce(&mut Ui)) {
     option_in(ui, name, about, MUTED, add);
 }
 fn option_in(ui: &mut Ui, name: &str, about: &str, color: Color32, add: impl FnOnce(&mut Ui)) {
-    let w = ui.available_width();
+    if shows(ui, name, about) {
+        option_row(ui, name, about, color, add);
+    }
+}
+fn option_row(ui: &mut Ui, name: &str, about: &str, color: Color32, add: impl FnOnce(&mut Ui)) {
+    const PAD: f32 = 16.0;
+    let place = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).add(ui.clip_rect(), egui::Shape::Noop));
+    let full = ui.available_width();
+    let w = full - 2.0 * PAD;
+    // The same name can be on two pages while searching.
+    let salt = (sheet(|s| s.title), name);
+    let known = ui.id().with(("option", salt));
     // A wide control goes under its text when both do not fit side by side.
-    let known = ui.id().with(("option", name));
     let wide = ui.data(|d| d.get_temp::<f32>(known)).unwrap_or(0.0);
     let least = width(ui.painter(), name, bold(14.5)).max(if about.is_empty() { 0.0 } else { 170.0 });
     let under = w - wide - 24.0 < least;
-    if under {
-        let text = ui
-            .painter()
-            .layout(about.to_owned(), body(13.5), color, w);
-        let h = if about.is_empty() { 34.0 } else { text.size().y + 32.0 };
-        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let p = ui.painter();
-        let at = r.min + vec2(0.0, 18.0);
-        line(p, at, Align2::LEFT_CENTER, name, bold(14.5), TEXT, w);
-        p.galley(r.min + vec2(0.0, 29.0), text, color);
-    }
     let top = ui.cursor().min;
-    // The control first, so the text knows how much room is left.
+    let room = if under { w } else { (w - wide - 24.0).max(120.0) };
+    let text = ui.painter().layout(about.to_owned(), body(13.5), color, room);
+    let words = if about.is_empty() { 20.0 } else { 22.0 + text.size().y };
+    let (h, control) = if under {
+        let y = 14.0 + words;
+        (y + 50.0, Rect::from_min_size(top + vec2(PAD, y), vec2(w, 46.0)))
+    } else {
+        let h = (words + 26.0).max(58.0).ceil();
+        (h, Rect::from_min_size(top + vec2(PAD, 0.0), vec2(w, h)))
+    };
+    let (r, _) = ui.allocate_exact_size(vec2(full, h), Sense::hover());
+    let first = box_around(ui, place, r);
+    let p = ui.painter();
+    if !first {
+        hline(p, r.shrink2(vec2(1.0, 0.0)), r.top());
+    }
+    let y = if under { r.top() + 13.0 } else { r.center().y - words / 2.0 };
+    let at = pos2(r.left() + PAD, y + 9.0);
+    line(p, at, Align2::LEFT_CENTER, name, bold(14.5), TEXT, room);
+    if !about.is_empty() {
+        p.galley(pos2(r.left() + PAD, y + 21.0), text, color);
+    }
     let mut right = ui.new_child(
         egui::UiBuilder::new()
-            .id_salt(name)
-            .max_rect(Rect::from_min_size(top, vec2(w, if under { 44.0 } else { 56.0 })))
+            .id_salt(salt)
+            .max_rect(control)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     add(&mut right);
@@ -1227,45 +1460,6 @@ fn option_in(ui: &mut Ui, name: &str, about: &str, color: Color32, add: impl FnO
         ui.data_mut(|d| d.insert_temp(known, needs));
         ui.ctx().request_discard("a setting changed its width");
     }
-    if under {
-        let (r, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
-        hline(ui.painter(), r, r.bottom());
-        return;
-    }
-    let room = (w - needs - 24.0).max(120.0);
-    let text = ui
-        .painter()
-        .layout(about.to_owned(), body(13.5), color, room);
-    let h = if about.is_empty() {
-        56.0
-    } else {
-        (text.size().y + 38.0).max(56.0)
-    };
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let p = ui.painter();
-    if about.is_empty() {
-        line(
-            p,
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            name,
-            bold(14.5),
-            TEXT,
-            room,
-        );
-    } else {
-        line(
-            p,
-            r.min + vec2(0.0, 18.0),
-            Align2::LEFT_CENTER,
-            name,
-            bold(14.5),
-            TEXT,
-            room,
-        );
-        p.galley(r.min + vec2(0.0, 29.0), text, color);
-    }
-    hline(p, r, r.bottom());
 }
 
 #[cfg(test)]
@@ -1276,6 +1470,12 @@ mod tests {
         for id in studio_extras::StudioExtras::default().keybinds.keys() {
             assert!(SHORTCUTS.iter().any(|s| s.1 == id), "{id}");
         }
+        for (name, _) in ALSO {
+            assert!(include_str!("page_settings.rs").matches(&format!("\"{name}\"")).count() > 1, "{name}");
+        }
+        assert!(found(&["mic".into(), "mute".into()], "Mute or unmute Microphone"));
+        assert!(!found(&["mic".into(), "fps".into()], "Microphone"));
+        assert_eq!(clip_size(16, 0), "60 MB for 30 s");
         assert_eq!(replay_mb(8, 30, 0), 31);
         assert!(replay_mb(8, 30, 3) > replay_mb(8, 30, 0));
     }

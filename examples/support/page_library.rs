@@ -236,8 +236,11 @@ impl App {
     }
 
     // ------------------------------------------------------------------ cards
-    /// One clip: picture, length, star, name. Click opens it in the editor.
+    /// One clip beside the preview. Click opens it in the editor.
     pub(crate) fn card(&mut self, ui: &mut Ui, c: &Clip, w: f32, big: bool) {
+        if big {
+            return self.big_card(ui, c, w);
+        }
         let ph = (w * 9.0 / 16.0).round();
         let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 44.0), Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
@@ -245,19 +248,95 @@ impl App {
         }
         let name = self.clip_title(c);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-        let selecting = big && self.desktop.selecting;
-        let marked = selecting && self.desktop.marked.contains(&c.path);
-        let shade = if selecting && !marked { 0.5 } else { 1.0 };
         let pic = Rect::from_min_size(rect.min, vec2(w, ph));
         let p = ui.painter().clone();
         p.rect_filled(pic, 6.0, PANEL);
         let ctx = ui.ctx().clone();
         let length = self.clip_length(c);
+        let shown = self.poster(c, &ctx);
+        match &shown {
+            Some(t) => cover(&p, t, pic, 6.0),
+            None => icon(&p, pic.center(), 26.0, "lib", HOVER),
+        }
+        let t = warm(ui, &r);
+        if t > 0.0 {
+            p.rect_stroke(
+                pic,
+                6.0,
+                pen(2.0, TEXT.gamma_multiply(t)),
+                StrokeKind::Inside,
+            );
+        }
+        if r.has_focus() {
+            p.rect_stroke(pic.expand(2.0), 8.0, pen(2.0, TEXT), StrokeKind::Outside);
+        }
+        if let Some(ms) = length {
+            let text = clock(ms);
+            let tw = width(&p, &text, num(12.5));
+            let b = Rect::from_min_size(pic.max - vec2(tw + 18.0, 28.0), vec2(tw + 10.0, 20.0));
+            p.rect_filled(b, 4.0, Color32::from_black_alpha(200));
+            p.text(b.center(), Align2::CENTER_CENTER, text, num(12.5), TEXT);
+        }
+        let fav = self.favorites.as_ref().is_some_and(|f| f.contains(c));
+        if fav {
+            icon(&p, pic.min + vec2(17.0, 17.0), 17.0, "star", GOLD);
+        }
+        line(
+            &p,
+            pos2(rect.left() + 1.0, pic.bottom() + 14.0),
+            Align2::LEFT_CENTER,
+            &name,
+            bold(14.0),
+            TEXT,
+            w - 4.0,
+        );
+        let when = saved_at(c);
+        let mut sub = format!("{when}, {}", size_text(c.bytes));
+        // A clip with its own name shows the game below it.
+        if let Some(g) = self.clip_game(c).filter(|g| !name.starts_with(*g)) {
+            sub = format!("{sub}, {g}");
+        }
+        line(
+            &p,
+            pos2(rect.left() + 1.0, pic.bottom() + 32.0),
+            Align2::LEFT_CENTER,
+            sub.trim_start_matches(", "),
+            body(12.5),
+            DIM,
+            w - 4.0,
+        );
+        if r.clicked() {
+            self.start_editor(c.path.clone(), &ctx);
+        }
+        // Out of the window, into a chat or a folder.
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            self.desktop.drag = Some(vec![c.path.clone()]);
+        }
+        right_menu(&r, |ui| self.card_menu(ui, c, fav));
+    }
+    /// One clip in the Library: picture, length, star, name. Click opens it in the editor.
+    fn big_card(&mut self, ui: &mut Ui, c: &Clip, w: f32) {
+        let ph = (w * 9.0 / 16.0).round();
+        let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 50.0), Sense::click_and_drag());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let name = self.clip_title(c);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let selecting = self.desktop.selecting;
+        let marked = selecting && self.desktop.marked.contains(&c.path);
+        let shade = if selecting && !marked { 0.5 } else { 1.0 };
+        let pic = Rect::from_min_size(rect.min, vec2(w, ph));
+        let p = ui.painter().clone();
+        p.rect_filled(pic, 8.0, PANEL);
+        let ctx = ui.ctx().clone();
+        let length = self.clip_length(c);
         // Moving across the picture looks through the clip.
         let mut look_at = None;
-        if big
-            && !selecting
-            && let (Some(q), Some(ms)) = (r.hover_pos(), length)
+        let over = ui.rect_contains_pointer(pic) && !egui::Popup::is_any_open(&ctx);
+        if !selecting
+            && over
+            && let (Some(q), Some(ms)) = (ui.input(|i| i.pointer.hover_pos()), length)
             && pic.contains(q)
             && ms > 1500
         {
@@ -284,31 +363,30 @@ impl App {
             self.library.asked = None;
         }
         match &shown {
-            Some(t) => cover(&p, t, pic, 6.0),
+            Some(t) => cover(&p, t, pic, 8.0),
             None => icon(&p, pic.center(), 26.0, "lib", HOVER),
         }
         if shade < 1.0 {
-            p.rect_filled(pic, 6.0, BG.gamma_multiply(0.5));
+            p.rect_filled(pic, 8.0, BG.gamma_multiply(0.5));
         }
+        // How far into the clip the picture is.
         if let Some((step, _)) = look_at {
-            let x = pic.left() + (step as f32 + 0.5) / 12.0 * pic.width();
-            p.vline(
-                x,
-                egui::Rangef::new(pic.bottom() - 6.0, pic.bottom()),
-                pen(3.0, TEXT),
-            );
+            let bar = Rect::from_min_max(pos2(pic.left(), pic.bottom() - 4.0), pic.max);
+            p.rect_filled(bar, 0.0, Color32::from_black_alpha(150));
+            let done = vec2((step as f32 + 1.0) / 12.0 * pic.width(), 4.0);
+            p.rect_filled(Rect::from_min_size(bar.min, done), 0.0, ACCENT);
         }
-        let t = warm(ui, &r).max(if marked { 1.0 } else { 0.0 });
-        if t > 0.0 {
-            p.rect_stroke(
-                pic,
-                6.0,
-                pen(2.0, TEXT.gamma_multiply(t)),
-                StrokeKind::Inside,
-            );
+        let more = r.id.with("more");
+        let menu = egui::Popup::is_id_open(&ctx, more.with("popup"));
+        let hot = !selecting && (over || menu);
+        let t = ctx.animate_bool_responsive(r.id.with("hot"), hot);
+        if marked {
+            p.rect_stroke(pic, 8.0, pen(2.5, ACCENT), StrokeKind::Inside);
+        } else if t > 0.0 {
+            p.rect_stroke(pic.expand(1.0), 9.0, pen(2.0, ACCENT.gamma_multiply(t)), StrokeKind::Outside);
         }
         if r.has_focus() {
-            p.rect_stroke(pic.expand(2.0), 8.0, pen(2.0, TEXT), StrokeKind::Outside);
+            p.rect_stroke(pic.expand(2.0), 10.0, pen(2.0, TEXT), StrokeKind::Outside);
         }
         if let Some(ms) = length {
             let text = clock(ms);
@@ -327,45 +405,34 @@ impl App {
                 q,
                 10.0,
                 if marked {
-                    TEXT
+                    ACCENT
                 } else {
                     Color32::from_black_alpha(150)
                 },
                 pen(1.5, TEXT),
             );
             if marked {
-                icon(&p, q, 14.0, "ok", BG);
+                icon(&p, q, 14.0, "ok", TEXT);
             }
         }
         let color = if shade < 1.0 { DIM } else { TEXT };
-        line(
-            &p,
-            pos2(rect.left() + 1.0, pic.bottom() + 14.0),
-            Align2::LEFT_CENTER,
-            &name,
-            bold(14.0),
-            color,
-            w - 4.0,
-        );
-        let when = if big {
-            time_of(c).unwrap_or_default()
-        } else {
-            saved_at(c)
-        };
+        let game = self.clip_game(c).map(str::to_owned);
+        let mut x = rect.left() + 1.0;
+        if let Some(g) = &game {
+            let logo = self.game_art.of(&ctx, g);
+            mark_at(&p, pos2(x + 13.0, pic.bottom() + 28.0), 26.0, Mark(logo, g));
+            x += 36.0;
+        }
+        let room = rect.right() - x - 2.0;
+        line(&p, pos2(x, pic.bottom() + 19.0), Align2::LEFT_CENTER, &name, bold(14.5), color, room);
+        let when = time_of(c).unwrap_or_default();
         let mut sub = format!("{when}, {}", size_text(c.bytes));
         // A clip with its own name shows the game below it.
-        if let Some(g) = self.clip_game(c).filter(|g| !name.starts_with(*g)) {
-            sub = format!("{sub}, {g}");
+        if let Some(g) = game.as_ref().filter(|g| !name.starts_with(g.as_str())) {
+            sub = format!("{g}, {sub}");
         }
-        line(
-            &p,
-            pos2(rect.left() + 1.0, pic.bottom() + 32.0),
-            Align2::LEFT_CENTER,
-            sub.trim_start_matches(", "),
-            body(12.5),
-            DIM,
-            w - 4.0,
-        );
+        let at = pos2(x, pic.bottom() + 38.0);
+        line(&p, at, Align2::LEFT_CENTER, sub.trim_start_matches(", "), body(13.0), MUTED, room);
         if r.clicked() {
             if selecting {
                 if !self.desktop.marked.remove(&c.path) {
@@ -383,6 +450,23 @@ impl App {
             });
         }
         right_menu(&r, |ui| self.card_menu(ui, c, fav));
+        if hot {
+            let b = Rect::from_center_size(pic.center(), Vec2::splat(48.0));
+            if over_button(ui, b, r.id.with("play"), "play", "Play", TEXT).clicked() {
+                self.start_editor(c.path.clone(), &ctx);
+                if let Some(e) = &mut self.editor {
+                    e.play();
+                }
+                return;
+            }
+            let b = Rect::from_min_size(pic.right_top() + vec2(-40.0, 8.0), Vec2::splat(32.0));
+            let m = over_button(ui, b, more, "more", "More", TEXT);
+            drop_menu(&m, |ui| self.card_menu(ui, c, fav));
+            let b = b.translate(vec2(-38.0, 0.0));
+            if over_button(ui, b, r.id.with("cut"), "cut", "Edit", TEXT).clicked() {
+                self.start_editor(c.path.clone(), &ctx);
+            }
+        }
     }
     fn card_menu(&mut self, ui: &mut Ui, c: &Clip, fav: bool) {
         let one = [c.path.clone()];
@@ -588,11 +672,11 @@ impl App {
             .refresh(&self.clips, self.favorites.as_ref(), self.folders.as_ref());
         let (side, main) = ui
             .max_rect()
-            .split_left_right_at_x(ui.max_rect().left() + 200.0);
+            .split_left_right_at_x(ui.max_rect().left() + side_width(ui));
         vline(ui.painter(), side.right() - 0.5, side);
-        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 14.0))));
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink2(vec2(12.0, 14.0))));
         self.library_side(&mut u);
-        let (bar, grid) = main.split_top_bottom_at_y(main.top() + 64.0);
+        let (bar, grid) = main.split_top_bottom_at_y(main.top() + 66.0);
         let mut u = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(bar.shrink2(vec2(24.0, 0.0)))
@@ -618,9 +702,7 @@ impl App {
             ("All clips", "lib", all, self.clips.len(), false),
             ("Favorites", "star", fav, stars, true),
         ] {
-            let r = row(ui, ico, name, on, 36.0);
-            count(ui, &r, n);
-            if r.clicked() {
+            if nav_row(ui, Lead::Icon(ico), name, on, &n.to_string()).clicked() {
                 self.library_lens.favorites_only = star;
                 self.library_lens.active_folder = None;
                 self.library_lens.active_game = None;
@@ -642,8 +724,8 @@ impl App {
                 .show(ui, |ui| {
                     for (name, n) in &games {
                         let on = self.library_lens.active_game.as_ref() == Some(name);
-                        let r = row_with(ui, "play", name, on, 36.0, 40.0);
-                        count(ui, &r, *n);
+                        let mark = Mark(self.game_art.of(ui.ctx(), name), name);
+                        let r = nav_row(ui, Lead::Game(mark), name, on, &n.to_string());
                         if r.clicked() {
                             self.library_lens.active_game = Some(name.clone());
                             self.library_lens.active_folder = None;
@@ -673,11 +755,11 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let room = (ui.available_height() - 64.0).max(60.0); // the storage bar below
+        egui::ScrollArea::vertical().id_salt("folders").max_height(room).show(ui, |ui| {
             for (name, n) in &list {
                 let on = self.library_lens.active_folder.as_ref() == Some(name);
-                let r = row_with(ui, "fold", name, on, 36.0, 40.0);
-                count(ui, &r, *n);
+                let r = nav_row(ui, Lead::Icon("fold"), name, on, &n.to_string());
                 if r.clicked() {
                     self.library_lens.active_folder = Some(name.clone());
                     self.library_lens.active_game = None;
@@ -716,6 +798,27 @@ impl App {
         {
             note(ui, &format!("Not read: {e}"));
         }
+        self.storage(ui);
+    }
+    /// What the clips take, against the limit if there is one.
+    fn storage(&self, ui: &Ui) {
+        let used: u64 = self.clips.iter().map(|c| c.bytes).sum();
+        let limit = self.extras.limit_gb;
+        let r = ui.max_rect().shrink2(vec2(10.0, 0.0));
+        let y = r.bottom() - if limit > 0 { 24.0 } else { 12.0 };
+        if y < ui.cursor().top() + 10.0 {
+            return; // a low window keeps its folders
+        }
+        let p = ui.painter();
+        line(p, pos2(r.left(), y), Align2::LEFT_CENTER, "Storage", bold(13.5), TEXT, 80.0);
+        let text = match limit {
+            0 => size_text(used),
+            n => format!("{} of {n} GB", size_text(used)),
+        };
+        p.text(pos2(r.right(), y), Align2::RIGHT_CENTER, text, num(13.5), MUTED);
+        if limit > 0 {
+            storage_bar(p, Rect::from_min_size(pos2(r.left(), y + 15.0), vec2(r.width(), 5.0)), used, limit);
+        }
     }
     fn library_bar(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -731,10 +834,11 @@ impl App {
             one.unwrap_or("All clips".into())
         };
         let tight = ui.available_width() < 640.0; // icons alone fit beside the title
+        let wide = ui.available_width() > 860.0;
         let room = if selecting {
             if tight { 110.0 } else { 160.0 }
         } else {
-            (ui.available_width() - 484.0).max(120.0)
+            (ui.available_width() - if wide { 590.0 } else { 484.0 }).max(120.0)
         };
         let (r, _) = ui.allocate_exact_size(vec2(room, 36.0), Sense::hover());
         line(
@@ -830,16 +934,12 @@ impl App {
             if button(ui, "Select", Look::default()).clicked() {
                 self.desktop.selecting = true;
             }
-            if icon_button_sized(
-                ui,
-                "plus",
-                "Add videos from other folders. You can also drop them here",
-                36.0,
-                TEXT,
-                true,
-            )
-            .clicked()
-            {
+            let tip = "Add videos from other folders. You can also drop them here";
+            let add = match wide {
+                true => button(ui, "Add videos", Look { icon: "plus", ..Default::default() }).on_hover_text(tip),
+                false => icon_button_sized(ui, "plus", tip, 36.0, TEXT, true),
+            };
+            if add.clicked() {
                 self.ask_videos();
             }
             let b = button(
@@ -903,17 +1003,17 @@ impl App {
             return;
         }
         let w = ui.available_width() - 16.0;
-        let (gap_x, gap_y) = (14.0, 18.0);
-        let cols = (((w + gap_x) / (230.0 + gap_x)).floor() as usize).max(1);
+        let (gap_x, gap_y) = (16.0, 18.0);
+        let cols = (((w + gap_x) / (280.0 + gap_x)).floor() as usize).max(1);
         let cw = (w - gap_x * (cols - 1) as f32) / cols as f32;
-        let ch = (cw * 9.0 / 16.0).round() + 44.0 + gap_y;
+        let ch = (cw * 9.0 / 16.0).round() + 50.0 + gap_y;
         // Day headings only make sense when the list is in time order.
         let by_day = matches!(
             self.library_lens.order,
             LibraryOrder::Newest | LibraryOrder::Oldest
         );
         let now = std::time::SystemTime::now();
-        let mut lines: Vec<(f32, Option<String>, std::ops::Range<usize>)> = vec![];
+        let mut lines: Vec<(f32, Option<(String, usize)>, std::ops::Range<usize>)> = vec![];
         let (mut y, mut i, mut day) = (0.0, 0, None);
         while i < total {
             let mut end = (i + cols).min(total);
@@ -925,7 +1025,8 @@ impl App {
                 let d = of(i);
                 if day != Some(d) {
                     let m = self.clips[self.library_lens.row(i)].modified;
-                    lines.push((y, Some(day_label(m, now)), i..i));
+                    let n = (i..total).take_while(|k| of(*k) == d).count();
+                    lines.push((y, Some((day_label(m, now), n)), i..i));
                     y += 38.0;
                     day = Some(d);
                 }
@@ -948,17 +1049,12 @@ impl App {
                 if at + ch < view.top() || *at > view.bottom() {
                     continue;
                 }
-                if let Some(t) = title {
-                    let p = pos2(o.x, o.y + at + 16.0);
-                    line(
-                        ui.painter(),
-                        p,
-                        Align2::LEFT_CENTER,
-                        t,
-                        bold(14.0),
-                        MUTED,
-                        w,
-                    );
+                if let Some((t, n)) = title {
+                    let p = pos2(o.x, o.y + at + 14.0);
+                    let r = line(ui.painter(), p, Align2::LEFT_CENTER, t, bold(16.0), TEXT, w);
+                    let n = if *n == 1 { "1 clip".into() } else { format!("{n} clips") };
+                    let p = pos2(r.right() + 10.0, p.y);
+                    line(ui.painter(), p, Align2::LEFT_CENTER, &n, body(14.0), MUTED, w - r.width());
                 }
                 for (n, k) in cards.clone().enumerate() {
                     let c = copy_of(&self.clips[self.library_lens.row(k)]);
@@ -973,10 +1069,15 @@ impl App {
         });
     }
 }
-fn count(ui: &Ui, r: &Response, n: usize) {
-    let q = r.rect.right_center() - vec2(10.0, 0.0);
-    ui.painter()
-        .text(q, Align2::RIGHT_CENTER, n.to_string(), num(13.0), DIM);
+/// The side list of the Library and Settings; narrower in a small window.
+pub(crate) fn side_width(ui: &Ui) -> f32 {
+    if ui.max_rect().width() < 900.0 { 200.0 } else { 224.0 }
+}
+pub(crate) fn storage_bar(p: &egui::Painter, r: Rect, used: u64, limit_gb: u32) {
+    let part = (used as f64 / (f64::from(limit_gb) * 1e9)).clamp(0.0, 1.0) as f32;
+    p.rect_filled(r, 2.5, HOVER);
+    let done = vec2((r.width() * part).max(if used > 0 { 5.0 } else { 0.0 }), r.height());
+    p.rect_filled(Rect::from_min_size(r.min, done), 2.5, if part > 0.95 { GOLD } else { TEXT });
 }
 
 #[cfg(test)]

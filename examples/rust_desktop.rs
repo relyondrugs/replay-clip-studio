@@ -876,7 +876,7 @@ impl App {
                 },
             );
             if pick(ui, "Quality and memory") {
-                self.settings.open(page_settings::Tab::Recording);
+                self.settings.open(page_settings::Tab::Replay);
                 self.go(View::Settings);
             }
         });
@@ -918,7 +918,7 @@ impl App {
                     .on_hover_text("Quality settings")
                     .clicked()
                 {
-                    self.settings.open(page_settings::Tab::Recording);
+                    self.settings.open(page_settings::Tab::Quality);
                     self.go(View::Settings);
                 }
             });

@@ -3010,7 +3010,7 @@ impl App {
     fn first_camera(&mut self, ctx: &egui::Context) -> bool {
         let mut hit = None;
         let close = dialog(ctx, "first-camera", "Virtual camera", 420.0, |ui| {
-            let text = "Discord, Zoom, browsers and most other 64-bit programs can show your scene as a webcam.\n\nThis adds \u{201c}Replay Clip Studio Camera\u{201d} to your Windows account. You can take it away again in Settings, Recording.\n\nA program that is already open may need a restart to see it.";
+            let text = "Discord, Zoom, browsers and most other 64-bit programs can show your scene as a webcam.\n\nThis adds \u{201c}Replay Clip Studio Camera\u{201d} to your Windows account. You can take it away again in Settings, Virtual camera.\n\nA program that is already open may need a restart to see it.";
             ui.add(egui::Label::new(egui::RichText::new(text).size(14.0).color(MUTED)).wrap());
             hit = dialog_buttons(ui, &[("Cancel", false), ("Add and start", true)]);
             hit.is_some()

@@ -2,6 +2,21 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.9.0 (January 1, 2027)
+
+A new Library
+
+- Bigger clips, grouped by day, with the game's logo next to each one and in the list at the left.
+- Point at a clip to play it, edit it or open its menu. The orange bar shows where in the clip the picture is.
+- The bottom left shows how much space your clips take, and how much of your limit that is if you set one.
+
+New Settings
+
+- Search every setting. Type "mic" or "fps" and only what fits is shown, ready to change.
+- Nine smaller pages instead of five long ones. Everything that was there is still there, and your choices stay as they were.
+- Quality shows how big a 30 second clip gets with each choice. Pick Custom to set your own bitrate.
+- Replay length is one click, and shortcuts look like the keys you press.
+
 ## 0.8.1 (January 1, 2027)
 
 - The app opens on the Capture screen, also when you open it again from the icon next to the clock. Your saved sources still wait until you press Connect.
