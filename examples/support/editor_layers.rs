@@ -614,7 +614,11 @@ impl App {
         let words = added.as_ref().is_some_and(|a| matches!(a.what, What::Words(_)));
         let want = vec2(if words { 590.0 } else { 300.0 }, if words { 60.0 } else { 44.0 });
         let size = want.min(area.size() - Vec2::splat(16.0));
-        let r = Rect::from_center_size(pos2(area.center().x, area.bottom() - 10.0 - size.y / 2.0), size);
+        // Never over the thing it changes.
+        let low = added.as_ref().is_some_and(|a| a.place.y > 0.55);
+        let off = 10.0 + size.y / 2.0;
+        let y = if low { area.top() + off } else { area.bottom() - off };
+        let r = Rect::from_center_size(pos2(area.center().x, y), size);
         ui.interact(r, ui.id().with("pickbar"), Sense::click_and_drag()); // nothing below it is hit
         ui.painter().rect_filled(r, 8.0, Color32::from_black_alpha(215));
         let mut u = ui.new_child(

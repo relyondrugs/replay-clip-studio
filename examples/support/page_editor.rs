@@ -17,7 +17,10 @@ use layers::{Grab, Pick, Slide, Things};
 const GAP: u64 = 100;
 const RULER: f32 = 20.0;
 const ROW: f32 = 40.0;
-const VIDEO_ROW: f32 = 56.0;
+const VIDEO_ROW: f32 = 48.0;
+/// The buttons above the picture.
+const TOP_ROW: f32 = 48.0;
+const TOOLS: f32 = 52.0;
 const PART: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x30);
 const LANE: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
 /// One for each sound track. None is close to the orange of what is selected.
@@ -771,7 +774,7 @@ fn track_icon(t: &Track) -> &'static str {
     match t.stream {
         None => "cap",
         _ if n.contains("mic") => "mic",
-        _ if n.contains("chat") || n.contains("voice") => "chat",
+        _ if n.contains("chat") || n.contains("voice") || n.contains("discord") => "chat",
         _ if n.contains("media") || n.contains("music") => "music",
         _ if n.contains("game") => "pad",
         _ => "vol",
@@ -837,25 +840,30 @@ impl App {
             + RULER
             + 8.0;
         let below = if e.show_tracks {
-            rows.min(area.height() * 0.38)
+            rows.min(area.height() * 0.4)
         } else {
             20.0
         };
-        let (top, tools) = area.split_top_bottom_at_y(area.bottom() - below - 46.0);
-        let (tools, lanes) = tools.split_top_bottom_at_y(tools.top() + 46.0);
+        let (top, tools) = area.split_top_bottom_at_y(area.bottom() - below - TOOLS);
+        let (tools, lanes) = tools.split_top_bottom_at_y(tools.top() + TOOLS);
         let details = e.show_info && !e.full && ctx.content_rect().width() >= 1180.0;
         let (video, info) =
             top.split_left_right_at_x(top.right() - if details { 260.0 } else { 0.0 });
+        let (buttons, video) =
+            video.split_top_bottom_at_y(video.top() + if e.full { 0.0 } else { TOP_ROW });
         let tall = video.height().min(video.width() * 9.0 / 16.0)
             * ctx.pixels_per_point()
             * e.style().frame.zoom;
         e.run(&ctx, &mut self.clip_deck, tall);
         self.edit_video(ui, &mut e, video);
+        if !e.full {
+            self.edit_top(ui, &mut e, buttons);
+        }
         if details {
             vline(ui.painter(), info.left() + 0.5, info);
             self.edit_details(ui, &mut e, info);
         }
-        self.edit_tools(ui, &mut e, tools);
+        self.edit_tools(ui, &mut e, tools, details);
         e.scrubbing = false;
         if e.show_tracks {
             self.edit_lanes(ui, &mut e, lanes);
@@ -1006,60 +1014,10 @@ impl App {
                 act = Some("copy");
             }
         });
-        let over =
-            ui.rect_contains_pointer(area) || !e.playing || egui::Popup::is_any_open(ui.ctx());
-        let t = slide(ui, ui.id().with("over"), if over { 1.0 } else { 0.0 }, 0.15);
-        if t > 0.01 && !e.full {
-            ui.scope(|ui| {
-                ui.set_opacity(t);
-                let dark = Look {
-                    height: 32.0,
-                    dark: true,
-                    ..Default::default()
-                };
-                let r = Rect::from_min_max(
-                    area.min + vec2(12.0, 12.0),
-                    pos2(area.right() - 56.0, area.top() + 44.0),
-                );
-                let mut u = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(r)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                u.spacing_mut().item_spacing.x = 6.0;
-                if button(
-                    &mut u,
-                    "Library",
-                    Look {
-                        icon: "back",
-                        ..dark
-                    },
-                )
-                .clicked()
-                {
-                    act = Some("back");
-                }
-                if !e.tracks.is_empty() {
-                    self.style_buttons(&mut u, e, dark);
-                }
-                if ui.ctx().content_rect().width() >= 1180.0 {
-                    let r = Rect::from_min_size(
-                        pos2(area.right() - 44.0, area.top() + 12.0),
-                        Vec2::splat(32.0),
-                    );
-                    ui.painter()
-                        .rect_filled(r, 6.0, Color32::from_black_alpha(150));
-                    if icon_at(ui, r, "side", "Show or hide clip details", TEXT).clicked() {
-                        e.show_info = !e.show_info;
-                    }
-                }
-            });
-        }
         if !e.tracks.is_empty() && !cut_out {
             self.pick_bar(ui, e, area);
         }
         match act {
-            Some("back") => self.go(View::Library),
             Some("copy") => self.copy_clip(&e.path),
             Some("shot") => self.frame_shot(e),
             Some("full") => {
@@ -1072,14 +1030,53 @@ impl App {
             None => (),
         }
     }
-    /// Speed, look and shape, over the top of the picture.
-    fn style_buttons(&mut self, ui: &mut Ui, e: &mut Editor, dark: Look) {
+    /// The way back and what can be done with the picture, above it and never over it.
+    fn edit_top(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+        ui.painter().rect_filled(area, 0.0, BG);
+        ui.painter()
+            .hline(area.x_range(), area.bottom() - 0.5, pen(1.0, LINE));
+        let mut u = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area.shrink2(vec2(12.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let ui = &mut u;
+        ui.set_clip_rect(area.intersect(ui.clip_rect()));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let look = Look {
+            height: 34.0,
+            ..Default::default()
+        };
+        let back = Look {
+            icon: "back",
+            dark: true,
+            ..look
+        };
+        if button(ui, "Library", back).clicked() {
+            self.go(View::Library);
+        }
+        if area.width() >= 700.0 {
+            between(ui);
+        }
+        if !e.tracks.is_empty() {
+            self.style_buttons(ui, e, look);
+        }
+        if ui.ctx().content_rect().width() >= 1180.0 {
+            let c = pos2(area.right() - 26.0, area.center().y);
+            let r = Rect::from_center_size(c, Vec2::splat(32.0));
+            if icon_at(ui, r, "side", "Show or hide clip details", MUTED).clicked() {
+                e.show_info = !e.show_info;
+            }
+        }
+    }
+    /// Speed, look, shape, and what is added or moved.
+    fn style_buttons(&mut self, ui: &mut Ui, e: &mut Editor, look: Look) {
         let style = e.style();
         let part = e.video_part();
         let speed = e.tracks[0].speed[part];
         let down = Look {
             after: "down",
-            ..dark
+            ..look
         };
         let text = match speed {
             100 => "Speed".into(),
@@ -1180,7 +1177,7 @@ impl App {
         });
     }
     fn edit_details(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
-        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(18.0, 16.0))));
+        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(16.0, 13.0))));
         let ui = &mut u;
         ui.set_clip_rect(area);
         let Some(c) = self
@@ -1193,10 +1190,10 @@ impl App {
             return;
         };
         let name = self.clip_title(&c);
-        ui.add(egui::Label::new(egui::RichText::new(&name).font(bold(20.0)).color(TEXT)).wrap());
-        ui.add_space(8.0);
+        ui.add(egui::Label::new(egui::RichText::new(&name).font(bold(17.0)).color(TEXT)).wrap());
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             let fav = self.favorites.as_ref().is_some_and(|f| f.contains(&c));
             let shade = if fav { GOLD } else { MUTED };
             if icon_button_sized(
@@ -1227,7 +1224,11 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        let mut rows = vec![("Saved", page_library::saved_at(&c))];
+        let mut rows = vec![];
+        if !e.tracks.is_empty() {
+            rows.push(("New length", length_text(e)));
+        }
+        rows.push(("Saved", page_library::saved_at(&c)));
         if let Some(v) = e.info.as_ref().and_then(|i| i.video.as_ref()) {
             // AV1 files store 1080 rows rounded up to 1088; players show 1080.
             let h = if v.height == 1088 { 1080 } else { v.height };
@@ -1238,7 +1239,6 @@ impl App {
                 e.fps
             };
             rows.push(("Quality", format!("{h}p, {fps:.0} fps")));
-            rows.push(("Format", v.codec.to_uppercase()));
         }
         rows.push(("Size", page_library::size_text(c.bytes)));
         let n = e.tracks.len().saturating_sub(1);
@@ -1254,24 +1254,18 @@ impl App {
             rows.push(("Bookmarks", e.marks.len().to_string()));
         }
         for (k, v) in rows {
-            ui.horizontal(|ui| {
-                ui.set_height(26.0);
-                let (r, _) = ui.allocate_exact_size(vec2(82.0, 26.0), Sense::hover());
-                line(
-                    ui.painter(),
-                    r.left_center(),
-                    Align2::LEFT_CENTER,
-                    k,
-                    body(13.5),
-                    DIM,
-                    82.0,
-                );
-                label(ui, &v, body(14.0), TEXT);
-            });
+            let (r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            let (p, most) = (ui.painter(), r.width() - 84.0);
+            line(p, r.left_center(), Align2::LEFT_CENTER, k, body(14.0), MUTED, 80.0);
+            line(p, r.right_center(), Align2::RIGHT_CENTER, &v, bold(14.0), TEXT, most);
         }
     }
-    fn edit_tools(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+    fn edit_tools(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect, details: bool) {
         ui.painter().rect_filled(area, 0.0, BG);
+        for y in [area.top() + 0.5, area.bottom() - 0.5] {
+            ui.painter().hline(area.x_range(), y, pen(1.0, LINE));
+        }
         let mut u = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(area.shrink2(vec2(12.0, 0.0)))
@@ -1287,19 +1281,20 @@ impl App {
         }
         let mut act = None;
         let small = Look {
-            height: 32.0,
+            height: 34.0,
             ..Default::default()
         };
-        if icon_button_sized(
-            ui,
-            if e.playing { "pause" } else { "play" },
-            "Play or pause. Left and Right jump 1 second, Home and End go to the ends",
-            36.0,
-            TEXT,
-            false,
-        )
-        .clicked()
-        {
+        let play = Look {
+            icon: if e.playing { "pause" } else { "play" },
+            main: true,
+            width: 36.0,
+            height: 36.0,
+            ..Default::default()
+        };
+        let b = button(ui, "", play);
+        describe(&b, egui::WidgetType::Button, "Play or pause");
+        let help = "Play or pause. Left and Right jump 1 second, Home and End go to the ends";
+        if b.on_hover_text(help).clicked() {
             act = Some("ed:play");
         }
         for (n, l, id) in [
@@ -1311,8 +1306,12 @@ impl App {
             }
         }
         label(ui, &clock_tenths(e.cursor.at()), num(14.0), TEXT);
-        label(ui, &format!("/ {}", clock(e.duration)), num(14.0), DIM);
-        ui.add_space(6.0);
+        label(ui, &format!("of {}", clock(e.duration)), num(14.0), MUTED);
+        if wide {
+            between(ui);
+        } else {
+            ui.add_space(6.0);
+        }
         for (text, id, icon) in [
             ("Start here", "ed:in", ""),
             ("End here", "ed:out", ""),
@@ -1357,6 +1356,9 @@ impl App {
             });
         }
         let room = ui.available_width() > 230.0;
+        if wide {
+            between(ui);
+        }
         for (n, l, back, can) in [
             ("undo", "Undo", true, !e.undo.is_empty()),
             ("redo", "Redo", false, !e.redo.is_empty()),
@@ -1390,8 +1392,9 @@ impl App {
             } else {
                 ("full", "Full screen")
             };
-            if button(ui, if wide { l } else { "" }, Look { icon: n, ..small })
-                .on_hover_text(l)
+            let b = button(ui, if e.full && wide { l } else { "" }, Look { icon: n, ..small });
+            describe(&b, egui::WidgetType::Button, l);
+            if b.on_hover_text(l)
                 .clicked()
             {
                 act = Some("full");
@@ -1406,11 +1409,10 @@ impl App {
                     e.show_tracks = !e.show_tracks;
                 }
             }
-            if ready && ui.available_width() > 130.0 {
-                let len = e.cut().length_ms();
+            if ready && !details && ui.available_width() > 130.0 {
                 label(
                     ui,
-                    &format!("{:.1} s", len as f64 / 1000.0),
+                    &length_text(e),
                     num(14.0),
                     TEXT,
                 );
@@ -1445,7 +1447,7 @@ impl App {
         }
     }
     fn edit_lanes(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
-        ui.painter().rect_filled(area, 0.0, PANEL);
+        ui.painter().rect_filled(area, 0.0, BG);
         if e.tracks.is_empty() || e.duration == 0 {
             return;
         }
@@ -1496,7 +1498,9 @@ impl App {
             .unwrap_or(60);
         for t in (step..=(secs as u64)).step_by(step as usize) {
             let x = x_of(t * 1000);
-            if x + 16.0 > view.right() || look.is_some_and(|q| (q.x - x).abs() < 44.0) {
+            if x + 16.0 > view.right()
+                || (x - x_of(e.cursor.at())).abs() < 20.0
+                || look.is_some_and(|q| (q.x - x).abs() < 44.0) {
                 continue;
             }
             p.text(
@@ -1643,7 +1647,7 @@ impl App {
             pos2(r.left() + 38.0, r.center().y),
             Align2::LEFT_CENTER,
             &t.name,
-            body(14.0),
+            bold(14.0),
             shade,
             name_w,
         );
@@ -2127,6 +2131,14 @@ fn backdrop(p: &egui::Painter, id: egui::TextureId, size: [u32; 2], canvas: Rect
         }
     }
 }
+/// A thin line between groups of buttons.
+fn between(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(13.0, 22.0), Sense::hover());
+    ui.painter().vline(r.center().x, r.y_range(), pen(1.0, HOVER));
+}
+fn length_text(e: &Editor) -> String {
+    format!("{:.1} s", e.cut().length_ms() as f64 / 1000.0)
+}
 fn seek_bar(ui: &mut Ui, e: &mut Editor, area: Rect) {
     let bar = Rect::from_center_size(area.center(), vec2(area.width() - 24.0, 16.0));
     let r = ui.interact(bar, ui.id().with("seek"), Sense::click_and_drag());
@@ -2147,11 +2159,11 @@ fn seek_bar(ui: &mut Ui, e: &mut Editor, area: Rect) {
 fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32, full_w: f32) {
     let t = &e.tracks[i];
     let p = ui.painter_at(lane);
-    p.rect_filled(lane, 4.0, LANE);
+    p.rect_filled(lane, 6.0, LANE);
     let dim = if t.muted { 0.35 } else { 1.0 };
     let color = wave_colors(&e.tracks)[i];
     let part = match t.stream {
-        Some(_) if !t.muted => PART.lerp_to_gamma(color, 0.13),
+        Some(_) if !t.muted => BG.lerp_to_gamma(color, 0.15),
         _ => PART,
     };
     let x_of = |ms: u64| left + ms as f32 / e.duration as f32 * full_w;
@@ -2191,21 +2203,19 @@ fn draw_lane(ui: &Ui, e: &Editor, i: usize, lane: Rect, hovered: bool, left: f32
         if !r.intersects(lane) {
             continue;
         }
-        p.rect_filled(r, 4.0, part);
+        p.rect_filled(r, 6.0, part);
         inner(r, dim);
         let on = e.track == i && e.part == j && e.pick.is_none();
         let c = if on { ACCENT } else { EDGE };
-        p.rect_stroke(
-            r,
-            4.0,
-            pen(if on { 2.0 } else { 1.0 }, c),
-            StrokeKind::Inside,
-        );
+        if on || hovered || t.stream.is_none() || t.parts.len() > 1 {
+            let w = if on { 2.0 } else { 1.0 };
+            p.rect_stroke(r, 6.0, pen(w, c), StrokeKind::Inside);
+        }
         let w = 11f32.min(r.width() / 3.0);
         if on || hovered {
             for (x, sign) in [(r.left(), 1.0), (r.right(), -1.0)] {
                 let h = Rect::from_two_pos(pos2(x, r.top()), pos2(x + w * sign, r.bottom()));
-                p.rect_filled(h, 4.0, c);
+                p.rect_filled(h, 6.0, c);
                 let m = pos2(x + w / 2.0 * sign, r.center().y);
                 p.vline(
                     m.x,
@@ -2260,18 +2270,21 @@ fn draw_wave(
     }
     let n = points.len() as f32;
     let mut m = egui::Mesh::default();
-    let mut x = left + ((area.left() - left) / 3.0).floor() * 3.0;
+    const STEP: f32 = 4.0;
+    let mut x = left + ((area.left() - left) / STEP).floor() * STEP;
     while x < area.right() {
         let from = ((x - left) / full_w * n).max(0.0) as usize;
-        let to = (((x + 3.0 - left) / full_w * n) as usize)
+        let to = (((x + STEP - left) / full_w * n) as usize)
             .max(from + 1)
             .min(points.len());
         if let Some(v) = points.get(from..to).and_then(|s| s.iter().max()) {
-            let h = (f32::from(*v) / 255.0 * vol).min(1.0) * (area.height() - 8.0);
-            let r = Rect::from_center_size(pos2(x + 1.0, area.center().y), vec2(2.0, h.max(1.0)));
-            m.add_colored_rect(r, color);
+            // Quiet sound is lifted, so speech can be seen next to a loud game.
+            let loud = (f32::from(*v) / 255.0 * vol).min(1.0).powf(0.7);
+            let h = (loud * (area.height() - 8.0)).max(2.0);
+            let c = pos2(x + STEP / 2.0, area.center().y);
+            m.add_colored_rect(Rect::from_center_size(c, vec2(2.4, h)), color);
         }
-        x += 3.0;
+        x += STEP;
     }
     p.add(m);
 }

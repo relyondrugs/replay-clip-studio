@@ -2,6 +2,17 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.9.2 (January 1, 2027)
+
+A cleaner editor
+
+- Speed, Look, Shape, Add and Sources have their own row, so they no longer cover your video.
+- Sound waves are bigger and easier to read, in clearer colors.
+- Play, trimming and undo are grouped, and everything is where it was before.
+- The new length is at the right with the other clip details.
+- The bar for changing a text or picture moves out of the way, so it no longer covers it.
+- Discord sound gets the chat icon and color.
+
 ## 0.9.1 (January 1, 2027)
 
 - The editor shows what each sound is, like Game, Chat, Media and Mic, instead of "Audio 2" and "Audio 3". This works for the clips you already have too.

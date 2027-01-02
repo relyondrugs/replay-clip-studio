@@ -298,7 +298,7 @@ pub(crate) fn clock_tenths(ms: u64) -> String {
 }
 
 // ------------------------------------------------------------------ controls
-fn describe(r: &Response, kind: egui::WidgetType, text: &str) {
+pub(crate) fn describe(r: &Response, kind: egui::WidgetType, text: &str) {
     r.widget_info(|| egui::WidgetInfo::labeled(kind, r.enabled(), text));
 }
 pub(crate) fn focus_ring(ui: &Ui, r: &Response, radius: f32) {
