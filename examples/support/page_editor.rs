@@ -702,11 +702,13 @@ fn tracks_of(
     let mut out = vec![track("Video".into(), None)];
     let label = |i: usize, a: &clip_inspect::AudioStream| {
         let l = a.label.trim();
-        if l.is_empty()
-            || l.eq_ignore_ascii_case("SoundHandler")
-            || l.to_lowercase().starts_with("audio ")
-        {
-            format!("Sound {}", i + 1)
+        if clip_inspect::no_name(l) {
+            match i {
+                _ if info.audio.len() == 1 => "Sound".into(),
+                0 => "Main sound".into(),
+                1 => "Extra sound".into(),
+                _ => format!("Extra sound {i}"),
+            }
         } else {
             l.to_owned()
         }
@@ -718,7 +720,7 @@ fn tracks_of(
                 .iter()
                 .find(|a| a.index == s.index)
                 .map(|a| a.label.trim());
-            let name = own.filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("SoundHandler"));
+            let name = own.filter(|l| !clip_inspect::no_name(l));
             out.push(track(
                 name.unwrap_or(s.role.label()).to_owned(),
                 Some(s.index),
@@ -2310,6 +2312,32 @@ fn draw_film(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracks_get_the_name_of_their_sound() {
+        use clip_provenance::{Stem, StemRole::*};
+        let info = |labels: &[&str]| clip_inspect::ClipInfo {
+            audio: (labels.iter().enumerate())
+                .map(|(i, l)| clip_inspect::AudioStream {
+                    index: i as u32 + 1,
+                    label: l.to_string(),
+                    labeled_mix: *l == "Stereo mix",
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let names = |i: &clip_inspect::ClipInfo, s: &[Stem]| -> Vec<String> {
+            tracks_of(i, s, 9).into_iter().skip(1).map(|t| t.name).collect()
+        };
+        let stems = [Stem { index: 2, role: Game }, Stem { index: 3, role: Mic }];
+        // The counted labels of a file without names never hide what was recorded.
+        assert_eq!(names(&info(&["Audio 1", "Audio 2", "Audio 3"]), &stems), ["Game", "Mic"]);
+        assert_eq!(names(&info(&["Stereo mix", "Discord", "My mic"]), &stems), ["Discord", "My mic"]);
+        // A video from elsewhere that has no names at all.
+        assert_eq!(names(&info(&["Audio 1", "Audio 2"]), &[]), ["Main sound", "Extra sound"]);
+        // A clip from someone else, with the names that are in the file.
+        assert_eq!(names(&info(&["Stereo mix", "Game", "Mic"]), &[]), ["Game", "Mic"]);
+    }
     #[test]
     fn every_sound_track_has_its_own_color() {
         let named = |names: &[&str]| -> Vec<Track> {

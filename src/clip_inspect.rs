@@ -20,7 +20,7 @@ pub struct VideoStream {
     pub fps_ratio: Option<(u32, u32)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioStream {
     pub index: u32,
     pub label: String,
@@ -32,7 +32,7 @@ pub struct AudioStream {
     pub labeled_mix: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipInfo {
     pub duration_ms: Option<u64>,
     pub video: Option<VideoStream>,
@@ -247,6 +247,51 @@ impl Drop for Guard {
 }
 
 pub fn inspect_clip(path: &Path) -> io::Result<ClipInfo> {
+    let mut info = probe_clip(path)?;
+    name_tracks(&mut info, &stem_names(path));
+    Ok(info)
+}
+/// A label that only counts: the file has no name for that track.
+pub fn no_name(label: &str) -> bool {
+    let l = label.trim().to_lowercase();
+    let rest = l.strip_prefix("audio").or(l.strip_prefix("sound")).unwrap_or(&l);
+    rest == "handler" || rest.trim().bytes().all(|b| b.is_ascii_digit())
+}
+/// The recorder writes what each track is called at the end of its files, in order and
+/// without the mix that comes first. Empty for every other video.
+pub fn stem_names(path: &Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MARK: &[u8] = b"RCSSTEM1";
+    let read = || -> Option<Vec<String>> {
+        let mut f = fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(16 * 1024))).ok()?;
+        let mut end = Vec::new();
+        f.take(16 * 1024).read_to_end(&mut end).ok()?;
+        let rest = end.strip_suffix(MARK)?;
+        let (rest, size) = rest.split_last_chunk::<4>()?;
+        let json = &rest[rest.len().checked_sub(u32::from_le_bytes(*size) as usize)?..];
+        let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+        v["names"].as_array()?.iter().map(|n| Some(clean(n.as_str()?))).collect()
+    };
+    read().unwrap_or_default()
+}
+fn name_tracks(info: &mut ClipInfo, names: &[String]) {
+    // Only an exact match says which name belongs to which track.
+    if names.is_empty() || names.len() + 1 != info.audio.len() {
+        return;
+    }
+    if no_name(&info.audio[0].label) {
+        info.audio[0].label = "Stereo mix".into();
+        info.audio[0].labeled_mix = true;
+    }
+    for (a, name) in info.audio[1..].iter_mut().zip(names) {
+        if no_name(&a.label) && !name.is_empty() {
+            a.label = name.clone();
+        }
+    }
+}
+fn probe_clip(path: &Path) -> io::Result<ClipInfo> {
     const OUTPUT_LIMIT: usize = 128 * 1024;
     let reader = crate::gallery::container(path).ok_or_else(|| input("select a local video"))?;
     let path = std::path::absolute(path)?;
@@ -318,6 +363,42 @@ pub fn inspect_clip(path: &Path) -> io::Result<ClipInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_names_in_a_recording_are_read() {
+        let p = std::env::temp_dir().join(format!("rcs-names-{}.mp4", std::process::id()));
+        let json = br#"{"names":["Game","My mic"]}"#;
+        let mut file = vec![7u8; 40_000];
+        file.extend((json.len() as u32 + 20).to_be_bytes());
+        file.extend(b"free");
+        file.extend(json);
+        file.extend((json.len() as u32).to_le_bytes());
+        file.extend(b"RCSSTEM1");
+        fs::write(&p, &file).unwrap();
+        let names = stem_names(&p);
+        file.truncate(file.len() - 1);
+        fs::write(&p, &file).unwrap();
+        let none = stem_names(&p);
+        let _ = fs::remove_file(&p);
+        assert_eq!((names.as_slice(), none.len()), (&["Game".to_owned(), "My mic".to_owned()][..], 0));
+
+        let info = |n: usize| ClipInfo {
+            audio: (1..=n).map(|i| AudioStream { label: format!("Audio {i}"), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let mut three = info(3);
+        name_tracks(&mut three, &names);
+        let labels: Vec<_> = three.audio.iter().map(|a| (a.label.as_str(), a.labeled_mix)).collect();
+        assert_eq!(labels, [("Stereo mix", true), ("Game", false), ("My mic", false)]);
+        let mut four = info(4);
+        name_tracks(&mut four, &names);
+        assert_eq!(four, info(4));
+        for l in ["", "SoundHandler", "Audio 2", "Sound 3", "audio"] {
+            assert!(no_name(l), "{l}");
+        }
+        for l in ["Mic", "Audio Technica", "Soundboard", "Stereo mix", "Game 2"] {
+            assert!(!no_name(l), "{l}");
+        }
+    }
     #[test]
     fn partial_metadata_and_mixed_track_policy() {
         let meta=parse("stream|index=2|codec_type=video|width=80|height=40|avg_frame_rate=0/0\nstream|index=4|codec_type=audio|tag:handler_name=Full mix\nstream|index=5|codec_type=audio|tag:title=A\\|B\\\\C\nformat|duration=1.009999").unwrap();

@@ -1136,8 +1136,20 @@ pub fn export_cut(source: &Path, dest: &Path, store: &Path, cut: &Cut) -> io::Re
     let source = source.canonicalize()?;
     let (parent, dest) = new_file(dest)?;
     let _pin = hold(&source)?;
-    let input = describe(&source)?;
+    let mut input = describe(&source)?;
     let stems = clip_provenance::read_verified(store, &source).unwrap_or_default();
+    let names = crate::clip_inspect::stem_names(&source);
+    let named = names.len() + 1 == input.info.audio.len();
+    for (i, t) in input.info.audio.iter_mut().enumerate() {
+        if !crate::clip_inspect::no_name(&t.label) {
+            continue;
+        }
+        let role = stems.iter().find(|s| s.index == t.index).map(|s| s.role.label());
+        let own = i.checked_sub(1).filter(|_| named).map(|i| names[i].as_str());
+        if let Some(name) = own.filter(|n| !n.is_empty()).or(role) {
+            t.label = name.to_owned();
+        }
+    }
     let stage = Stage::create(&parent)?;
     let part = stage.0.join("candidate.mp4");
     let kept = render(&source, &part, &input, &stems, cut)?;

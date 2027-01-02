@@ -2,6 +2,12 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.9.1 (January 1, 2027)
+
+- The editor shows what each sound is, like Game, Chat, Media and Mic, instead of "Audio 2" and "Audio 3". This works for the clips you already have too.
+- Clips a friend sends you keep their sound names.
+- Videos without any names show "Main sound" and "Extra sound".
+
 ## 0.9.0 (January 1, 2027)
 
 A new Library
