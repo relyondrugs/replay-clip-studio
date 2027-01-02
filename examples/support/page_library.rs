@@ -76,15 +76,17 @@ fn time_of(c: &Clip) -> Option<String> {
     let (h, m, _) = c.modified.and_then(desktop_shell::local_time)?;
     Some(format!("{h}:{m:02}"))
 }
-/// How long ago, for the last day; then the day.
+/// How long ago, short enough to stand beside a name.
 fn ago(at: Option<std::time::SystemTime>, now: std::time::SystemTime) -> String {
     let Some(t) = at else { return String::new() };
     let n = |n: u64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
     match now.duration_since(t).map_or(0, |d| d.as_secs() / 60) {
         0 => "Just now".into(),
         m @ 1..60 => n(m, "minute"),
-        m @ 60..720 => n(m / 60, "hour"),
-        _ => day_label(at, now),
+        m @ 60..1440 => n(m / 60, "hour"),
+        m @ 1440..43200 => n(m / 1440, "day"),
+        m @ 43200..525600 => n(m / 43200, "month"),
+        m => n(m / 525600, "year"),
     }
 }
 pub(crate) fn saved_at(c: &Clip) -> String {
@@ -1081,6 +1083,23 @@ pub(crate) fn storage_bar(p: &egui::Painter, r: Rect, used: u64, limit_gb: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn how_long_ago_stays_short() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        let at = |secs| ago(Some(now - std::time::Duration::from_secs(secs)), now);
+        for (secs, text) in [
+            (20, "Just now"),
+            (60, "1 minute ago"),
+            (3 * 3600, "3 hours ago"),
+            (23 * 3600, "23 hours ago"),
+            (86_400, "1 day ago"),
+            (12 * 86_400, "12 days ago"),
+            (40 * 86_400, "1 month ago"),
+            (800 * 86_400, "2 years ago"),
+        ] {
+            assert_eq!(at(secs), text);
+        }
+    }
     #[test]
     fn recorder_names_read_as_dates() {
         assert_eq!(

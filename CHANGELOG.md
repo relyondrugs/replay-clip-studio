@@ -2,6 +2,10 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.9.4 (January 2, 2027)
+
+- Latest clips say "2 days ago" instead of a long date, so the name of the clip fits.
+
 ## 0.9.3 (January 2, 2027)
 
 A new editor layout and a polished Capture screen
