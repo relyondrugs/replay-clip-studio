@@ -2,6 +2,25 @@
 
 Every update to Replay Clip Studio, newest first.
 
+## 0.9.3 (January 2, 2027)
+
+A new editor layout and a polished Capture screen
+
+Editor
+- Everything you can change is at the right, in four tabs: Video, Sound, Add and Details.
+- Speed, shape and look are one click each, without menus over your video.
+- Every volume has a big slider in the Sound tab, music too.
+- Text and pictures are changed in the Add tab, so nothing covers the video.
+- Save clip and the new length stay in view on every tab.
+- The timeline is wider.
+
+Capture
+- The preview goes to the edges.
+- Latest clips are bigger and tell how long ago you saved them.
+- Scenes, sources, sound and replay have clearer titles and more room.
+- Record and Virtual cam sit next to each other, and both show in small windows too.
+- The screen, scene and source you are on has an orange edge.
+
 ## 0.9.2 (January 1, 2027)
 
 A cleaner editor

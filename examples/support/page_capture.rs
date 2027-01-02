@@ -206,8 +206,8 @@ fn count_meter() {
     }
 }
 fn paint_meter(p: &egui::Painter, area: Rect, up: bool, m: &Meter, muted: bool) {
-    const LIT: [u32; 3] = [0x4cc764, 0xe8c13a, 0xee4b3c];
-    const DARK: [u32; 3] = [0x17301c, 0x362e13, 0x381815];
+    const LIT: [u32; 3] = [0x56d68a, 0xf0c542, 0xee4b3c];
+    const DARK: [u32; 3] = [0x21492f, 0x5a4a1b, 0x5c2622];
     const GREY: [u32; 3] = [0x5d6063, 0x8a8d90, 0xb0b2b4];
     let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
     let lit = if muted { GREY } else { LIT };
@@ -382,12 +382,12 @@ impl App {
         };
         let (top, dock) = area.split_top_bottom_at_y(area.bottom() - dock_h);
         let show = self.extras.latest && ui.ctx().content_rect().width() >= 1180.0;
-        let (stage, side) = top.split_left_right_at_x(top.right() - if show { 226.0 } else { 0.0 });
+        let (stage, side) = top.split_left_right_at_x(top.right() - if show { 304.0 } else { 0.0 });
         self.stage_view(&mut child(ui, stage, "stage"));
         let mut first = None;
         if show {
             vline(ui.painter(), side.left() + 0.5, side);
-            first = self.latest_clips(&mut child(ui, side.shrink2(vec2(12.0, 0.0)), "latest"));
+            first = self.latest_clips(&mut child(ui, side.shrink2(vec2(16.0, 0.0)), "latest"));
         }
         self.docks(ui, dock);
         self.fly(ui.ctx(), first);
@@ -402,7 +402,7 @@ impl App {
         p.rect_filled(area, 0.0, STAGE);
         let r = ui.interact(area, ui.id().with("canvas"), Sense::click_and_drag());
         let canvas = self.studio.canvas;
-        let room = (area.size() - Vec2::splat(20.0)).max(vec2(20.0, 20.0));
+        let room = area.size().max(vec2(20.0, 20.0));
         let fit = (room.x / canvas.x).min(room.y / canvas.y);
         if self.stage.zoom == 0.0 {
             self.stage.pan = Vec2::ZERO;
@@ -518,15 +518,13 @@ impl App {
         let c = if self.stage.zoom > 0.0 {
             TEXT
         } else {
-            mix(DIM, TEXT, warm(ui, &z))
+            mix(MUTED, TEXT, warm(ui, &z))
         };
-        p.text(
-            zr.right_center() - vec2(6.0, 0.0),
-            Align2::RIGHT_CENTER,
-            text,
-            num(13.0),
-            c,
-        );
+        // Out of the way while nobody is changing the preview.
+        if self.stage.zoom > 0.0 || ui.rect_contains_pointer(area) {
+            p.rect_filled(zr, 4.0, Color32::from_black_alpha(190));
+            p.text(zr.center(), Align2::CENTER_CENTER, text, num(13.0), c);
+        }
         drop_menu(&z, |ui| self.zoom_menu(ui));
         self.stage_message(ui, area);
         right_menu(&r, |ui| {
@@ -1972,7 +1970,8 @@ impl App {
     fn latest_clips(&mut self, ui: &mut Ui) -> Option<Rect> {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            label(ui, "Latest clips", bold(14.0), TEXT);
+            ui.set_height(28.0);
+            label(ui, "Latest clips", bold(16.0), TEXT);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, "cls", "Hide latest clips").clicked() {
                     self.extras.latest = false;
@@ -2000,7 +1999,8 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, c) in list.iter().enumerate() {
-                    let h = 202.0 * 9.0 / 16.0 + 46.0;
+                    let w = ui.available_width();
+                    let h = (w * 9.0 / 16.0).round() + 42.0;
                     if i > 0 && t < 1.0 && self.extras.animations {
                         ui.ctx().request_repaint();
                     }
@@ -2009,7 +2009,6 @@ impl App {
                     } else {
                         0.0
                     };
-                    let w = ui.available_width();
                     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                     let arriving = i == 0 && self.arriving(&c.path);
                     let mut u = child(ui, r.translate(vec2(0.0, -back)), &format!("card{i}"));
@@ -2066,7 +2065,7 @@ impl App {
     fn docks(&mut self, ui: &mut Ui, area: Rect) {
         hline(ui.painter(), area, area.top() + 0.5);
         let narrow = ui.ctx().content_rect().width() < 1010.0;
-        let replay = if narrow { 212.0 } else { 268.0 };
+        let replay = if narrow { 212.0 } else { 278.0 };
         let free = area.width() - replay;
         let unit = free / 3.4;
         let (a, b) = if narrow {
@@ -2086,7 +2085,9 @@ impl App {
                 vline(ui.painter(), x + 0.5, r);
             }
             x += w;
-            let mut u = child(ui, r.shrink2(vec2(10.0, 6.0)), &format!("dock{i}"));
+            // Rows reach closer to the edge than words do.
+            let side = if i < 2 { 8.0 } else { 14.0 };
+            let mut u = child(ui, r.shrink2(vec2(side, 6.0)), &format!("dock{i}"));
             u.spacing_mut().item_spacing = vec2(4.0, 2.0);
             match i {
                 0 => self.scenes_dock(&mut u),
@@ -2097,7 +2098,7 @@ impl App {
         }
     }
     fn scenes_dock(&mut self, ui: &mut Ui) {
-        head(ui, "Scenes", |ui| {
+        head(ui, "Scenes", 8.0, |ui| {
             if icon_button(ui, "plus", "Add scene").clicked() {
                 let mut n = self.studio.scenes.len() + 1;
                 while self
@@ -2118,7 +2119,7 @@ impl App {
             .map(|s| (s.key, s.name.clone()))
             .collect();
         let now = self.studio.scene().key;
-        let h = (ui.available_height() - 36.0).max(30.0);
+        let h = (ui.available_height() - 42.0).max(30.0);
         egui::ScrollArea::vertical()
             .id_salt("scenes")
             .max_height(h)
@@ -2126,7 +2127,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, (key, name)) in list.iter().enumerate() {
-                    let r = row(ui, "", name, *key == now, 32.0);
+                    let r = row(ui, "", name, *key == now, 36.0);
                     if r.clicked() {
                         self.studio.switch_to(*key);
                     }
@@ -2180,8 +2181,8 @@ impl App {
             ui,
             &text,
             Look {
-                after: "down",
-                height: 30.0,
+                after: if ui.available_width() < 125.0 { "" } else { "down" },
+                height: 34.0,
                 width: ui.available_width(),
                 ..Default::default()
             },
@@ -2197,7 +2198,7 @@ impl App {
         });
     }
     fn sources_dock(&mut self, ui: &mut Ui) {
-        head(ui, "Sources", |ui| {
+        head(ui, "Sources", 8.0, |ui| {
             let b = icon_button(ui, "plus", "Add source");
             drop_menu(&b, |ui| self.add_menu(ui));
         });
@@ -2233,7 +2234,7 @@ impl App {
                 for (i, r) in rows.iter().enumerate() {
                     let on = self.studio.selected.contains(&r.key);
                     let (rect, hit) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 34.0),
+                        vec2(ui.available_width(), 36.0),
                         Sense::click_and_drag(),
                     );
                     hit.widget_info(|| {
@@ -2326,11 +2327,11 @@ impl App {
                     if hit.dragged()
                         && let Some(q) = ui.input(|i| i.pointer.latest_pos())
                     {
-                        let to = (i as f32 + ((q.y - rect.top()) / 36.0).floor())
+                        let to = (i as f32 + ((q.y - rect.top()) / 38.0).floor())
                             .clamp(0.0, total as f32 - 1.0)
                             as usize;
                         let y = rect.top()
-                            + (to as f32 - i as f32 + if to > i { 1.0 } else { 0.0 }) * 36.0
+                            + (to as f32 - i as f32 + if to > i { 1.0 } else { 0.0 }) * 38.0
                             - 1.0;
                         if to != i {
                             ui.painter().hline(rect.x_range(), y, pen(2.0, ACCENT));
@@ -2339,7 +2340,7 @@ impl App {
                     if hit.drag_stopped()
                         && let Some(q) = ui.input(|n| n.pointer.latest_pos())
                     {
-                        let to = (i as f32 + ((q.y - rect.top()) / 36.0).floor())
+                        let to = (i as f32 + ((q.y - rect.top()) / 38.0).floor())
                             .clamp(0.0, total as f32 - 1.0)
                             as usize;
                         drop_at = Some((total - 1 - i, total - 1 - to));
@@ -2595,7 +2596,7 @@ impl App {
         wake();
     }
     fn sound_dock(&mut self, ui: &mut Ui) {
-        head(ui, "Sound", |ui| {
+        head(ui, "Sound", 0.0, |ui| {
             let b = icon_button(ui, "plus", "Add sound");
             drop_menu(&b, |ui| self.sound_menu(ui));
             if icon_button(ui, "bars", "Meters up or across").clicked() {
@@ -2660,10 +2661,10 @@ impl App {
                         }
                     });
                 } else {
-                    let bar = if list.len() as f32 * 64.0 > area.height() { 10.0 } else { 0.0 };
+                    let bar = if list.len() as f32 * 66.0 > area.height() { 10.0 } else { 0.0 };
                     for s in &list {
                         let (r, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width() - bar, 62.0), Sense::hover());
+                            .allocate_exact_size(vec2(ui.available_width() - bar, 64.0), Sense::hover());
                         self.channel(ui, s, r, false);
                     }
                 }
@@ -2703,6 +2704,8 @@ impl App {
         let p = ui.painter().clone();
         let shade = if s.muted { DIM } else { TEXT };
         let y = r.top() + 11.0;
+        // Little room goes to the name; pointing at the slider tells the volume.
+        let tight = !up && r.width() < 210.0;
         icon(
             &p,
             pos2(r.left() + 9.0, y),
@@ -2718,12 +2721,12 @@ impl App {
             pos2(r.left() + 22.0, y),
             Align2::LEFT_CENTER,
             name,
-            body(13.5),
+            bold(14.0),
             shade,
             match up {
                 true => r.width() - 36.0,
-                false if r.width() > 330.0 => r.width() * 0.4,
-                false => r.width() - 60.0,
+                false if tight => r.width() - 84.0,
+                false => r.width() - 146.0,
             },
         );
         let red = Color32::from_rgb(0xee, 0x4b, 0x3c);
@@ -2764,33 +2767,21 @@ impl App {
             (meter, rail, mute, pos2(r.left() + 6.0, r.bottom() - 13.0))
         } else {
             let meter = Rect::from_min_max(
-                pos2(r.left() + 2.0, r.top() + 24.0),
-                pos2(r.right() - 34.0, r.top() + 36.0),
+                pos2(r.left(), r.top() + 24.0),
+                pos2(r.right() - 48.0, r.top() + 36.0),
             );
-            for d in marks {
-                let x = meter.right() - d / FLOOR * meter.width();
-                if r.width() <= 330.0 || x - 12.0 < t.right() + 18.0 {
-                    continue; // the name is there
-                }
-                p.text(
-                    pos2(x, r.top() + 11.0),
-                    Align2::CENTER_CENTER,
-                    format!("{d:.0}"),
-                    num(11.0),
-                    DIM,
-                );
-            }
             let rail = Rect::from_min_max(
                 pos2(meter.left(), r.top() + 40.0),
-                pos2(meter.right() - 62.0, r.top() + 58.0),
+                pos2(meter.right(), r.top() + 58.0),
             );
             let mute =
-                Rect::from_center_size(pos2(r.right() - 14.0, r.top() + 32.0), Vec2::splat(26.0));
-            (meter, rail, mute, pos2(rail.right() + 8.0, r.top() + 49.0))
+                Rect::from_center_size(pos2(r.right() - 17.0, r.top() + 32.0), Vec2::splat(34.0));
+            p.rect_filled(mute, 6.0, RAISED);
+            (meter, rail, mute, pos2(meter.right(), y))
         };
         paint_meter(&p, meter, up, m, s.muted);
         let hit = ui.interact(rail, ui.id().with(("fader", id)), Sense::click_and_drag());
-        track(
+        let hit = track(
             ui,
             hit,
             rail,
@@ -2800,18 +2791,23 @@ impl App {
             up,
             &format!("{name} volume"),
         );
+        if tight {
+            hit.on_hover_text(db_text(fader_db(v)));
+        }
         if v != old {
             self.studio.gains.insert(id.clone(), fader_db(v));
             self.studio.touch();
             wake();
         }
-        p.text(
-            text,
-            Align2::LEFT_CENTER,
-            db_text(fader_db(v)),
-            num(13.0),
-            if s.muted { DIM } else { MUTED },
-        );
+        if !tight {
+            p.text(
+                text,
+                if up { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
+                db_text(fader_db(v)),
+                num(13.0),
+                if s.muted { DIM } else { MUTED },
+            );
+        }
         let (n, l) = if s.muted {
             ("mute", "Unmute")
         } else {
@@ -2833,8 +2829,8 @@ impl App {
     // ----------------------------------------------------------------- replay
     fn replay_dock(&mut self, ui: &mut Ui) {
         let mut on = self.replay_on();
-        head(ui, "Replay buffer", |ui| {
-            if switch(ui, &mut on, "Replay buffer").changed() {
+        head(ui, "Replay buffer", 0.0, |ui| {
+            if switch_hot(ui, &mut on, "Replay buffer").changed() {
                 self.toggle_replay();
             }
         });
@@ -2875,11 +2871,11 @@ impl App {
             true => (held / 1000) as f32 / secs.max(1) as f32,
             false => 1.0,
         };
-        let (bar, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
-        ui.painter().rect_filled(bar, 2.0, HOVER);
+        let (bar, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+        ui.painter().rect_filled(bar, 3.0, HOVER);
         let mut full = bar;
         full.set_width(bar.width() * part);
-        ui.painter().rect_filled(full, 2.0, ACCENT);
+        ui.painter().rect_filled(full, 3.0, ACCENT);
         let text = if busy && !on {
             "Turning off".to_owned()
         } else if self.replay_waiting() {
@@ -2892,26 +2888,8 @@ impl App {
         } else if held + 900 < self.video_options.replay_ms {
             format!("Filling, {} of {}", clock(held), clock(secs * 1000))
         } else {
-            format!("Last {} ready to save", length_name(secs))
+            format!("{} ready to save", length_name(secs))
         };
-        let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-        line(
-            ui.painter(),
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            &text,
-            body(13.0),
-            MUTED,
-            w - 60.0,
-        );
-        if on {
-            let mb = match stats.ring_bytes as f64 / 1e6 {
-                n if n >= 1000.0 => format!("{:.1} GB", n / 1000.0),
-                n => format!("{n:.0} MB"),
-            };
-            ui.painter()
-                .text(r.right_center(), Align2::RIGHT_CENTER, mb, num(13.0), DIM);
-        }
         let saved = self
             .latest
             .as_ref()
@@ -2919,7 +2897,7 @@ impl App {
         let key = pretty(&self.binding.text());
         let look = Look {
             main: true,
-            height: 44.0,
+            height: if ui.available_height() > 160.0 { 50.0 } else { 44.0 },
             width: w,
             ..Default::default()
         };
@@ -2940,46 +2918,49 @@ impl App {
             self.save_clip();
         }
         let rec = self.studio.recording();
-        let text = match self.recorded_ms().filter(|_| rec) {
-            Some(ms) => format!("Stop recording  {}", clock(ms)),
-            None if rec => "Stop recording".into(),
-            None => "Record".into(),
-        };
-        let b = button(
-            ui,
-            &format!("    {text}"),
-            Look {
-                height: 34.0,
-                width: if rec { w - 40.0 } else { w },
-                ..Default::default()
-            },
-        );
-        if rec {
-            let r = Rect::from_min_size(b.rect.right_top() + vec2(6.0, 0.0), Vec2::splat(34.0));
-            ui.painter().rect_filled(r, 6.0, RAISED);
-            if icon_at(ui, r, "pin", "Bookmark this moment", TEXT).clicked() {
+        let cam = self.studio.camera;
+        let roomy = w > 220.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let half = (w - 8.0) / 2.0;
+            let text = match self.recorded_ms().filter(|_| rec) {
+                Some(ms) if roomy => format!("Stop recording  {}", clock(ms)),
+                Some(ms) => format!("Stop  {}", clock(ms)),
+                None if rec => "Stop".into(),
+                None => "Record".into(),
+            };
+            let text = format!("      {text}");
+            let look = Look { height: 36.0, width: if rec { w - 88.0 } else { half }, ..Default::default() };
+            let b = button(ui, &text, look);
+            let tw = width(ui.painter(), &text, bold(14.0));
+            let dot = pos2(b.rect.center().x - tw / 2.0 + 4.0, b.rect.center().y);
+            ui.painter().circle_filled(dot, 5.0, ACCENT);
+            if b.clicked() {
+                self.toggle_recording();
+            }
+            if rec && icon_button_sized(ui, "pin", "Bookmark this moment", 36.0, TEXT, true).clicked() {
                 self.bookmark();
             }
-        }
-        let tw = width(ui.painter(), &format!("    {text}"), bold(14.0));
-        let dot = pos2(b.rect.center().x - tw / 2.0 + 4.0, b.rect.center().y);
-        ui.painter()
-            .circle_filled(dot, 4.5, Color32::from_rgb(0xee, 0x4b, 0x3c));
-        if b.clicked() {
-            self.toggle_recording();
-        }
-        if ui.available_height() >= 34.0 {
-            let on = self.studio.camera;
-            let b = button(
-                ui,
-                if on { "Stop virtual camera" } else { "Start virtual camera" },
-                Look { icon: "cam", on, height: 34.0, width: w, ..Default::default() },
-            );
+            let text = if rec { "" } else { "Virtual cam" };
+            let sign = if rec || roomy { "cam" } else { "" };
+            let look = Look { icon: sign, on: cam, height: 36.0, width: if rec { 36.0 } else { half }, ..Default::default() };
+            let b = button(ui, text, look);
+            let what = if cam { "Stop virtual camera" } else { "Start virtual camera" };
+            describe(&b, egui::WidgetType::Button, what);
             if b.clicked() {
                 self.toggle_camera();
             }
-            b.on_hover_text(self.camera_about());
+            b.on_hover_text(format!("{what}. {}", self.camera_about()));
+        });
+        let mut text = text;
+        if on && roomy {
+            text += &match stats.ring_bytes as f64 / 1e6 {
+                n if n >= 1000.0 => format!(", {:.1} GB", n / 1000.0),
+                n => format!(", {n:.0} MB"),
+            };
         }
+        let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        line(ui.painter(), r.center(), Align2::CENTER_CENTER, &text, body(13.0), MUTED, w);
     }
     /// What the virtual camera does at this moment.
     pub(crate) fn camera_about(&self) -> &'static str {
@@ -3056,10 +3037,11 @@ fn handles(s: &Shape, to: impl Fn(Pos2) -> Pos2) -> ([([i8; 2], Pos2); 8], Pos2)
     let turn = all[1].1 + s.out(vec2(0.0, -26.0));
     (all, turn)
 }
-fn head(ui: &mut Ui, title: &str, tools: impl FnOnce(&mut Ui)) {
+fn head(ui: &mut Ui, title: &str, inset: f32, tools: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.set_height(30.0);
-        label(ui, title, bold(14.0), TEXT);
+        ui.set_height(32.0);
+        ui.add_space(inset);
+        label(ui, title, bold(16.0), TEXT);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), tools);
     });
 }

@@ -18,8 +18,6 @@ const GAP: u64 = 100;
 const RULER: f32 = 20.0;
 const ROW: f32 = 40.0;
 const VIDEO_ROW: f32 = 48.0;
-/// The buttons above the picture.
-const TOP_ROW: f32 = 48.0;
 const TOOLS: f32 = 52.0;
 const PART: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x30);
 const LANE: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
@@ -76,9 +74,6 @@ const SHAPES: [(Shape, &str); 4] = [
     (Shape::Tall, "Vertical"),
     (Shape::Square, "Square"),
 ];
-fn shape_name(s: Shape) -> &'static str {
-    SHAPES.iter().find(|n| n.0 == s).unwrap().1
-}
 impl Track {
     fn set_parts(&mut self, parts: Vec<[u64; 2]>) {
         self.speed = vec![100; parts.len()];
@@ -159,6 +154,14 @@ struct EdgeDrag {
     items: Vec<(usize, usize)>,
     snapped: Option<u64>,
 }
+/// What the column at the right shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Video,
+    Sound,
+    Add,
+    Details,
+}
 struct SaveAs {
     separate: bool,
     /// Megabytes the file must stay under; 0 is full quality.
@@ -176,7 +179,9 @@ pub(crate) struct Editor {
     pub(crate) cursor: Cursor,
     pub(crate) full: bool,
     show_tracks: bool,
-    show_info: bool,
+    tab: Tab,
+    /// The last choice the column was opened for.
+    seen: Option<Pick>,
     probe: Option<ClipProbe>,
     info: Option<clip_inspect::ClipInfo>,
     file: FileMark,
@@ -267,7 +272,8 @@ impl Editor {
             cursor: Cursor::default(),
             full: false,
             show_tracks: true,
-            show_info: true,
+            tab: Tab::Video,
+            seen: None,
             probe: Some(probe),
             info: None,
             file: None,
@@ -846,24 +852,21 @@ impl App {
         };
         let (top, tools) = area.split_top_bottom_at_y(area.bottom() - below - TOOLS);
         let (tools, lanes) = tools.split_top_bottom_at_y(tools.top() + TOOLS);
-        let details = e.show_info && !e.full && ctx.content_rect().width() >= 1180.0;
-        let (video, info) =
-            top.split_left_right_at_x(top.right() - if details { 260.0 } else { 0.0 });
-        let (buttons, video) =
-            video.split_top_bottom_at_y(video.top() + if e.full { 0.0 } else { TOP_ROW });
+        let side = match ctx.content_rect().width() {
+            _ if e.full => 0.0,
+            w if w >= 1000.0 => 320.0,
+            _ => 272.0,
+        };
+        let (video, panel) = top.split_left_right_at_x(top.right() - side);
         let tall = video.height().min(video.width() * 9.0 / 16.0)
             * ctx.pixels_per_point()
             * e.style().frame.zoom;
         e.run(&ctx, &mut self.clip_deck, tall);
         self.edit_video(ui, &mut e, video);
         if !e.full {
-            self.edit_top(ui, &mut e, buttons);
+            self.edit_panel(ui, &mut e, panel);
         }
-        if details {
-            vline(ui.painter(), info.left() + 0.5, info);
-            self.edit_details(ui, &mut e, info);
-        }
-        self.edit_tools(ui, &mut e, tools, details);
+        self.edit_tools(ui, &mut e, tools);
         e.scrubbing = false;
         if e.show_tracks {
             self.edit_lanes(ui, &mut e, lanes);
@@ -1014,7 +1017,8 @@ impl App {
                 act = Some("copy");
             }
         });
-        if !e.tracks.is_empty() && !cut_out {
+        // Otherwise the column at the right has these.
+        if e.full && !e.tracks.is_empty() && !cut_out {
             self.pick_bar(ui, e, area);
         }
         match act {
@@ -1030,125 +1034,85 @@ impl App {
             None => (),
         }
     }
-    /// The way back and what can be done with the picture, above it and never over it.
-    fn edit_top(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
+    /// Everything that can be changed, in tabs, with the way out at both ends.
+    fn edit_panel(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
         ui.painter().rect_filled(area, 0.0, BG);
-        ui.painter()
-            .hline(area.x_range(), area.bottom() - 0.5, pen(1.0, LINE));
-        let mut u = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(area.shrink2(vec2(12.0, 0.0)))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let ui = &mut u;
-        ui.set_clip_rect(area.intersect(ui.clip_rect()));
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let look = Look {
-            height: 34.0,
-            ..Default::default()
-        };
-        let back = Look {
-            icon: "back",
-            dark: true,
-            ..look
-        };
-        if button(ui, "Library", back).clicked() {
+        vline(ui.painter(), area.left() + 0.5, area);
+        if e.seen != e.pick {
+            e.seen = e.pick.clone();
+            match &e.pick {
+                Some(Pick::Music) => e.tab = Tab::Sound,
+                Some(_) => e.tab = Tab::Add,
+                None => (),
+            }
+        }
+        let inner = area.shrink2(vec2(16.0, 0.0));
+        let back = Rect::from_center_size(pos2(inner.left() + 10.0, area.top() + 24.0), Vec2::splat(32.0));
+        if icon_at(ui, back, "back", "Back to the Library", MUTED).clicked() {
             self.go(View::Library);
         }
-        if area.width() >= 700.0 {
-            between(ui);
-        }
-        if !e.tracks.is_empty() {
-            self.style_buttons(ui, e, look);
-        }
-        if ui.ctx().content_rect().width() >= 1180.0 {
-            let c = pos2(area.right() - 26.0, area.center().y);
-            let r = Rect::from_center_size(c, Vec2::splat(32.0));
-            if icon_at(ui, r, "side", "Show or hide clip details", MUTED).clicked() {
-                e.show_info = !e.show_info;
-            }
-        }
-    }
-    /// Speed, look, shape, and what is added or moved.
-    fn style_buttons(&mut self, ui: &mut Ui, e: &mut Editor, look: Look) {
-        let style = e.style();
-        let part = e.video_part();
-        let speed = e.tracks[0].speed[part];
-        let down = Look {
-            after: "down",
-            ..look
+        let clip = self.clips.iter().find(|c| c.path == e.path).map(page_library::copy_of);
+        let name = match &clip {
+            Some(c) => self.clip_title(c),
+            None => e.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let text = match speed {
-            100 => "Speed".into(),
-            v => format!("Speed {}", speed_name(v)),
-        };
-        let b = button(ui, &text, down);
-        drop_menu(&b, |ui| speed_menu(ui, e, part));
-        let text = match style.look {
-            Tint::None => "Look",
-            l => l.name(),
-        };
-        let b = button(ui, text, down);
-        drop_menu(&b, |ui| {
-            for (l, name) in Tint::ALL {
-                if tick(ui, name, style.look == l) && style.look != l {
-                    e.change(|e| e.tracks[0].style.look = l);
-                }
-            }
-            if style.look != Tint::None {
-                menu_line(ui);
-                let mut v = style.strength * 100.0;
-                if menu_slider(ui, "Strength", &mut v, 0.0..=100.0, 100.0) {
-                    e.restyle(|s| s.strength = v.round() / 100.0);
-                }
+        let at = pos2(back.right() + 6.0, back.center().y);
+        line(ui.painter(), at, Align2::LEFT_CENTER, &name, bold(17.0), TEXT, inner.right() - at.x);
+
+        let foot = 68.0;
+        let tabs = Rect::from_min_size(pos2(inner.left(), area.top() + 48.0), vec2(inner.width(), 34.0));
+        let mut u = ui.new_child(egui::UiBuilder::new().id_salt("tabs").max_rect(tabs));
+        let all = [
+            (Tab::Video, "Video"),
+            (Tab::Sound, "Sound"),
+            (Tab::Add, "Add"),
+            (Tab::Details, "Details"),
+        ];
+        segments(&mut u, "tab", &mut e.tab, &all, tabs.width());
+
+        let page = Rect::from_min_max(
+            pos2(area.left() + 1.0, tabs.bottom() + 10.0),
+            pos2(area.right(), area.bottom() - foot),
+        );
+        let mut u = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(page));
+        u.set_clip_rect(page.intersect(ui.clip_rect()));
+        let tab = e.tab;
+        egui::ScrollArea::vertical()
+            .id_salt(("page", tab as u8))
+            .auto_shrink([false, false])
+            .show(&mut u, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin { left: 15, right: 16, top: 4, bottom: 10 })
+                    .show(ui, |ui| {
+                        ui.set_width(inner.width());
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        match tab {
+                            Tab::Details => self.details_tab(ui, e, clip.as_ref()),
+                            _ if e.tracks.is_empty() => note(ui, "Opening the clip"),
+                            Tab::Video => video_tab(ui, e),
+                            Tab::Sound => sound_tab(ui, e),
+                            Tab::Add => self.add_tab(ui, e),
+                        }
+                    });
+            });
+
+        // Always in reach, whatever tab is open.
+        let y = area.bottom() - foot;
+        let ready = !e.tracks.is_empty();
+        if ready {
+            let p = ui.painter();
+            p.text(pos2(inner.left(), y + 23.0), Align2::LEFT_CENTER, "New length", body(13.5), MUTED);
+            p.text(pos2(inner.left(), y + 42.0), Align2::LEFT_CENTER, length_text(e), num_bold(15.0), TEXT);
+        }
+        let save = Rect::from_min_max(pos2(inner.left() + 80.0, y + 10.0), pos2(inner.right(), y + 54.0));
+        let mut u = ui.new_child(egui::UiBuilder::new().id_salt("save").max_rect(save));
+        u.add_enabled_ui(ready, |ui| {
+            let big = Look { main: true, height: 44.0, width: save.width(), ..Default::default() };
+            let b = button(ui, "Save clip", big);
+            if b.on_hover_text(pretty(self.extras.bind("ed:export"))).clicked() {
+                e.act("ed:export", false);
             }
         });
-        let text = match style.frame.shape {
-            Shape::Same => "Shape",
-            s => shape_name(s),
-        };
-        let b = button(ui, text, down);
-        drop_menu(&b, |ui| {
-            for (s, name) in SHAPES {
-                if tick(ui, name, style.frame.shape == s) && style.frame.shape != s {
-                    e.change(|e| e.tracks[0].style.frame.shape = s);
-                }
-            }
-            menu_line(ui);
-            let same = style.frame.shape == Shape::Same;
-            if item(
-                ui,
-                "Whole picture, blurred sides",
-                Item {
-                    on: style.frame.blur && !same,
-                    off: same,
-                    ..Default::default()
-                },
-            ) {
-                e.change(|e| e.tracks[0].style.frame.blur = !style.frame.blur);
-            }
-            let mut v = style.frame.zoom * 100.0;
-            if menu_slider(ui, "Zoom", &mut v, 100.0..=400.0, 100.0) {
-                e.restyle(|s| s.frame.zoom = v.round() / 100.0);
-            }
-            let moved = Frame {
-                shape: style.frame.shape,
-                blur: style.frame.blur,
-                ..Default::default()
-            };
-            if item(
-                ui,
-                "Back to the middle",
-                Item {
-                    off: moved == style.frame,
-                    ..Default::default()
-                },
-            ) {
-                e.change(|e| e.tracks[0].style.frame = moved);
-            }
-        });
-        self.over_menu(ui, e, down);
-        self.apart_menu(ui, e, down);
     }
     pub(crate) fn copy_clip(&mut self, path: &Path) {
         self.note = Some(match copy_file(path) {
@@ -1176,25 +1140,15 @@ impl App {
             ));
         });
     }
-    fn edit_details(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
-        let mut u = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(16.0, 13.0))));
-        let ui = &mut u;
-        ui.set_clip_rect(area);
-        let Some(c) = self
-            .clips
-            .iter()
-            .find(|c| c.path == e.path)
-            .map(page_library::copy_of)
-        else {
+    fn details_tab(&mut self, ui: &mut Ui, e: &mut Editor, clip: Option<&Clip>) {
+        let Some(c) = clip else {
             note(ui, "This clip is not in the Library any more.");
             return;
         };
-        let name = self.clip_title(&c);
-        ui.add(egui::Label::new(egui::RichText::new(&name).font(bold(17.0)).color(TEXT)).wrap());
-        ui.add_space(12.0);
+        let name = self.clip_title(c);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let fav = self.favorites.as_ref().is_some_and(|f| f.contains(&c));
+            let fav = self.favorites.as_ref().is_some_and(|f| f.contains(c));
             let shade = if fav { GOLD } else { MUTED };
             if icon_button_sized(
                 ui,
@@ -1223,12 +1177,8 @@ impl App {
                 self.desktop.confirm = vec![c.path.clone()];
             }
         });
-        ui.add_space(12.0);
-        let mut rows = vec![];
-        if !e.tracks.is_empty() {
-            rows.push(("New length", length_text(e)));
-        }
-        rows.push(("Saved", page_library::saved_at(&c)));
+        ui.add_space(6.0);
+        let mut rows = vec![("Saved", page_library::saved_at(c))];
         if let Some(v) = e.info.as_ref().and_then(|i| i.video.as_ref()) {
             // AV1 files store 1080 rows rounded up to 1088; players show 1080.
             let h = if v.height == 1088 { 1080 } else { v.height };
@@ -1261,7 +1211,7 @@ impl App {
             line(p, r.right_center(), Align2::RIGHT_CENTER, &v, bold(14.0), TEXT, most);
         }
     }
-    fn edit_tools(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect, details: bool) {
+    fn edit_tools(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
         ui.painter().rect_filled(area, 0.0, BG);
         for y in [area.top() + 0.5, area.bottom() - 0.5] {
             ui.painter().hline(area.x_range(), y, pen(1.0, LINE));
@@ -1355,36 +1305,9 @@ impl App {
                 true => "Each track trims on its own".into(),
             });
         }
-        let room = ui.available_width() > 230.0;
-        if wide {
-            between(ui);
-        }
-        for (n, l, back, can) in [
-            ("undo", "Undo", true, !e.undo.is_empty()),
-            ("redo", "Redo", false, !e.redo.is_empty()),
-        ]
-        .into_iter()
-        .filter(|_| room)
-        {
-            if ui
-                .add_enabled_ui(can, |ui| icon_button(ui, n, l))
-                .inner
-                .clicked()
-            {
-                e.step(back);
-            }
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if button(
-                ui,
-                "Save clip",
-                Look {
-                    main: true,
-                    ..small
-                },
-            )
-            .clicked()
-            {
+            // The column with this button is not there in full screen.
+            if e.full && button(ui, "Save clip", Look { main: true, ..small }).clicked() {
                 act = Some("ed:export");
             }
             let (n, l) = if e.full {
@@ -1409,7 +1332,7 @@ impl App {
                     e.show_tracks = !e.show_tracks;
                 }
             }
-            if ready && !details && ui.available_width() > 130.0 {
+            if ready && e.full && ui.available_width() > 330.0 {
                 label(
                     ui,
                     &length_text(e),
@@ -1434,6 +1357,20 @@ impl App {
                     (e.zoom, e.scroll) = (1.0, 0.0);
                 }
             }
+            if ui.available_width() > 70.0 {
+                if wide {
+                    between(ui);
+                }
+                for (n, l, back, can) in [
+                    ("redo", "Redo", false, !e.redo.is_empty()),
+                    ("undo", "Undo", true, !e.undo.is_empty()),
+                ] {
+                    let b = ui.add_enabled_ui(can, |ui| icon_button(ui, n, l)).inner;
+                    if b.clicked() {
+                        e.step(back);
+                    }
+                }
+            }
         });
         match act {
             Some("full") => {
@@ -1451,7 +1388,7 @@ impl App {
         if e.tracks.is_empty() || e.duration == 0 {
             return;
         }
-        let head_w = if area.width() < 946.0 { 170.0 } else { 216.0 };
+        let head_w = 164.0;
         let view = Rect::from_min_max(area.min + vec2(head_w, 0.0), area.max - vec2(12.0, 0.0));
         let body_area = Rect::from_min_max(area.min + vec2(0.0, RULER), area.max);
         let (wheel, side, by, ctrl) = ui.input(|i| {
@@ -1635,13 +1572,7 @@ impl App {
             if t.muted { DIM } else { color },
         );
         let video = t.stream.is_none();
-        let name_w = if video {
-            r.width() - 50.0
-        } else if r.width() < 170.0 {
-            r.width() - 76.0
-        } else {
-            r.width() - 146.0
-        };
+        let name_w = r.width() - if video { 50.0 } else { 76.0 };
         line(
             &p,
             pos2(r.left() + 38.0, r.center().y),
@@ -1653,31 +1584,6 @@ impl App {
         );
         if video {
             return;
-        }
-        // A small window leaves room for the name; the volume stays in the right-click menu.
-        let mut moved = false;
-        if r.width() >= 170.0 {
-            let rail = Rect::from_min_size(
-                pos2(r.right() - 108.0, r.center().y - 9.0),
-                vec2(68.0, 18.0),
-            );
-            let s = ui.interact(rail, ui.id().with(("vol", i)), Sense::click_and_drag());
-            let mut v = t.vol * 100.0;
-            let s = track(
-                ui,
-                s,
-                rail,
-                &mut v,
-                0.0..=200.0,
-                100.0,
-                false,
-                &format!("{} volume", t.name),
-            );
-            moved = s.changed();
-            if moved {
-                t.vol = v.round() / 100.0;
-            }
-            s.on_hover_text(format!("{v:.0}%"));
         }
         let (n, l) = if t.muted {
             ("mute", "Unmute")
@@ -1696,7 +1602,7 @@ impl App {
         if flip {
             t.muted = !t.muted;
         }
-        if (moved || flip) && e.before.is_none() {
+        if flip && e.before.is_none() {
             e.before = Some(snap);
         }
     }
@@ -2077,20 +1983,20 @@ fn speed_menu(ui: &mut Ui, e: &mut Editor, part: usize) {
         menu_title(ui, "Split the clip to change one part");
     }
 }
-/// A name, a slider and its value in one menu row.
-fn menu_slider(
+/// A name, a slider and its value.
+fn slider_in(
     ui: &mut Ui,
+    row: Rect,
     name: &str,
     v: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     home: f32,
 ) -> bool {
-    let (row, _) = ui.allocate_at_least(vec2(236.0, 32.0), Sense::hover());
     let y = row.center().y;
     let p = ui.painter();
     line(
         p,
-        pos2(row.left() + 10.0, y),
+        row.left_center(),
         Align2::LEFT_CENTER,
         name,
         body(14.0),
@@ -2098,18 +2004,163 @@ fn menu_slider(
         64.0,
     );
     p.text(
-        pos2(row.right() - 10.0, y),
+        row.right_center(),
         Align2::RIGHT_CENTER,
         format!("{v:.0}%"),
         num(13.0),
         MUTED,
     );
     let rail = Rect::from_min_max(
-        pos2(row.left() + 78.0, y - 9.0),
-        pos2(row.right() - 52.0, y + 9.0),
+        pos2(row.left() + 68.0, y - 9.0),
+        pos2(row.right() - 42.0, y + 9.0),
     );
     let r = ui.interact(rail, ui.id().with(name), Sense::click_and_drag());
     track(ui, r, rail, v, range, home, false, name).changed()
+}
+/// The same as the next row of the column.
+fn panel_slider(ui: &mut Ui, name: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, home: f32) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    slider_in(ui, row, name, v, range, home)
+}
+/// The name of a group in the column.
+fn group(ui: &mut Ui, text: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    line(ui.painter(), r.left_center(), Align2::LEFT_CENTER, text, body(14.0), MUTED, r.width());
+}
+/// A name with a switch at the right.
+fn switch_row(ui: &mut Ui, text: &str, on: &mut bool) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    line(ui.painter(), r.left_center(), Align2::LEFT_CENTER, text, body(14.0), TEXT, r.width() - 48.0);
+    let at = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(40.0, 24.0));
+    let mut u = ui.new_child(egui::UiBuilder::new().id_salt(text).max_rect(at));
+    switch(&mut u, on, text).changed()
+}
+/// Speed, shape and look.
+fn video_tab(ui: &mut Ui, e: &mut Editor) {
+    let style = e.style();
+    let part = e.video_part();
+    let speed = e.tracks[0].speed[part];
+    let several = e.tracks[0].parts.len() > 1;
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w - 92.0, 28.0), Sense::hover());
+        let text = if several { "Speed of this part" } else { "Speed" };
+        line(ui.painter(), r.left_center(), Align2::LEFT_CENTER, text, body(14.0), MUTED, r.width());
+        let quick = [50, 100, 150, 200].contains(&speed);
+        let text = if quick { "More".into() } else { speed_name(speed) };
+        let more = Look { height: 28.0, width: 86.0, after: "down", on: !quick, ..Default::default() };
+        drop_menu(&button(ui, &text, more), |ui| speed_menu(ui, e, part));
+    });
+    let quick = [(50, "0.5x"), (100, "1x"), (150, "1.5x"), (200, "2x")];
+    if let Some(v) = chips(ui, "speed", Some(speed), &quick, 4)
+        && v != speed
+    {
+        e.set_speed(Some(part), v);
+    }
+    ui.add_space(8.0);
+    group(ui, "Shape");
+    let frame = style.frame;
+    if let Some(s) = chips(ui, "shape", Some(frame.shape), &SHAPES, 4)
+        && s != frame.shape
+    {
+        e.change(|e| e.tracks[0].style.frame.shape = s);
+    }
+    if frame.shape != Shape::Same {
+        let mut blur = frame.blur;
+        if switch_row(ui, "Whole picture, blurred sides", &mut blur) {
+            e.change(|e| e.tracks[0].style.frame.blur = blur);
+        }
+    }
+    ui.add_space(8.0);
+    group(ui, "Look");
+    let names = Tint::ALL.map(|(l, name)| {
+        (l, match l {
+            Tint::None => "None",
+            Tint::Brighten => "Bright",
+            Tint::Mono => "Grey",
+            _ => name,
+        })
+    });
+    if let Some(l) = chips(ui, "look", Some(style.look), &names, 3)
+        && l != style.look
+    {
+        e.change(|e| e.tracks[0].style.look = l);
+    }
+    if style.look != Tint::None {
+        let mut v = style.strength * 100.0;
+        if panel_slider(ui, "Strength", &mut v, 0.0..=100.0, 100.0) {
+            e.restyle(|s| s.strength = v.round() / 100.0);
+        }
+    }
+    ui.add_space(8.0);
+    let mut v = frame.zoom * 100.0;
+    if panel_slider(ui, "Zoom", &mut v, 100.0..=400.0, 100.0) {
+        e.restyle(|s| s.frame.zoom = v.round() / 100.0);
+    }
+    let middle = Frame { shape: frame.shape, blur: frame.blur, ..Default::default() };
+    if middle != frame
+        && button(ui, "Back to the middle", Look { height: 32.0, ..Default::default() }).clicked()
+    {
+        e.change(|e| e.tracks[0].style.frame = middle);
+    }
+}
+/// The volume of every sound.
+fn sound_tab(ui: &mut Ui, e: &mut Editor) {
+    let snap = e.tracks.clone();
+    let colors = wave_colors(&snap);
+    let mut moved = false;
+    for (i, t) in e.tracks.iter_mut().enumerate().skip(1) {
+        let (sign, c) = (track_icon(t), if t.muted { DIM } else { colors[i] });
+        moved |= volume_row(ui, i, (sign, c, &t.name), &mut t.vol, Some(&mut t.muted), 100.0);
+    }
+    if moved && e.before.is_none() {
+        e.before = Some(snap);
+    }
+    let song = e.song();
+    if let Some((name, mut gain)) = song.clone()
+        && volume_row(ui, 99, ("music", WAVES[3], &name), &mut gain, None, 50.0)
+    {
+        e.song_volume(gain);
+    }
+    if e.tracks.len() < 2 && song.is_none() {
+        note(ui, "This clip has no sound. You can put music under it in Add.");
+    }
+}
+fn volume_row(
+    ui: &mut Ui,
+    id: usize,
+    (sign, color, name): (&str, Color32, &str),
+    vol: &mut f32,
+    muted: Option<&mut bool>,
+    home: f32,
+) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+    let (y, p) = (r.top() + 14.0, ui.painter());
+    let off = muted.as_ref().is_some_and(|m| **m);
+    icon(p, pos2(r.left() + 8.0, y), 16.0, sign, color);
+    let shade = if off { DIM } else { TEXT };
+    line(p, pos2(r.left() + 26.0, y), Align2::LEFT_CENTER, name, bold(14.0), shade, r.width() - 112.0);
+    let mut v = *vol * 100.0;
+    let end = r.right() - if muted.is_some() { 36.0 } else { 0.0 };
+    let text = if off { "Muted".into() } else { format!("{v:.0}%") };
+    p.text(pos2(end, y), Align2::RIGHT_CENTER, text, num(14.0), MUTED);
+    let mut hit = false;
+    if let Some(m) = muted {
+        let b = Rect::from_center_size(pos2(r.right() - 12.0, y), Vec2::splat(28.0));
+        let (n, l, c) = match *m {
+            true => ("mute", "Unmute", DANGER),
+            false => ("vol", "Mute", MUTED),
+        };
+        if icon_at(ui, b, n, &format!("{l} {name}"), c).clicked() {
+            (*m, hit) = (!*m, true);
+        }
+    }
+    let rail = Rect::from_min_size(pos2(r.left(), r.top() + 30.0), vec2(r.width(), 18.0));
+    let s = ui.interact(rail, ui.id().with(("volume", id)), Sense::click_and_drag());
+    if track(ui, s, rail, &mut v, 0.0..=200.0, home, false, &format!("{name} volume")).changed() {
+        (*vol, hit) = (v.round() / 100.0, true);
+    }
+    hit
 }
 /// A soft, darker copy of the picture that fills the shape, like the saved one.
 fn backdrop(p: &egui::Painter, id: egui::TextureId, size: [u32; 2], canvas: Rect, dim: f32) {

@@ -76,6 +76,17 @@ fn time_of(c: &Clip) -> Option<String> {
     let (h, m, _) = c.modified.and_then(desktop_shell::local_time)?;
     Some(format!("{h}:{m:02}"))
 }
+/// How long ago, for the last day; then the day.
+fn ago(at: Option<std::time::SystemTime>, now: std::time::SystemTime) -> String {
+    let Some(t) = at else { return String::new() };
+    let n = |n: u64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
+    match now.duration_since(t).map_or(0, |d| d.as_secs() / 60) {
+        0 => "Just now".into(),
+        m @ 1..60 => n(m, "minute"),
+        m @ 60..720 => n(m / 60, "hour"),
+        _ => day_label(at, now),
+    }
+}
 pub(crate) fn saved_at(c: &Clip) -> String {
     let day = day_label(c.modified, std::time::SystemTime::now());
     time_of(c).map_or(day.clone(), |t| format!("{day}, {t}"))
@@ -242,7 +253,7 @@ impl App {
             return self.big_card(ui, c, w);
         }
         let ph = (w * 9.0 / 16.0).round();
-        let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 44.0), Sense::click_and_drag());
+        let (rect, r) = ui.allocate_exact_size(vec2(w, ph + 32.0), Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -250,25 +261,25 @@ impl App {
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         let pic = Rect::from_min_size(rect.min, vec2(w, ph));
         let p = ui.painter().clone();
-        p.rect_filled(pic, 6.0, PANEL);
+        p.rect_filled(pic, 8.0, PANEL);
         let ctx = ui.ctx().clone();
         let length = self.clip_length(c);
         let shown = self.poster(c, &ctx);
         match &shown {
-            Some(t) => cover(&p, t, pic, 6.0),
+            Some(t) => cover(&p, t, pic, 8.0),
             None => icon(&p, pic.center(), 26.0, "lib", HOVER),
         }
         let t = warm(ui, &r);
         if t > 0.0 {
             p.rect_stroke(
                 pic,
-                6.0,
+                8.0,
                 pen(2.0, TEXT.gamma_multiply(t)),
                 StrokeKind::Inside,
             );
         }
         if r.has_focus() {
-            p.rect_stroke(pic.expand(2.0), 8.0, pen(2.0, TEXT), StrokeKind::Outside);
+            p.rect_stroke(pic.expand(2.0), 10.0, pen(2.0, TEXT), StrokeKind::Outside);
         }
         if let Some(ms) = length {
             let text = clock(ms);
@@ -281,30 +292,17 @@ impl App {
         if fav {
             icon(&p, pic.min + vec2(17.0, 17.0), 17.0, "star", GOLD);
         }
-        line(
-            &p,
-            pos2(rect.left() + 1.0, pic.bottom() + 14.0),
-            Align2::LEFT_CENTER,
-            &name,
-            bold(14.0),
-            TEXT,
-            w - 4.0,
-        );
-        let when = saved_at(c);
-        let mut sub = format!("{when}, {}", size_text(c.bytes));
-        // A clip with its own name shows the game below it.
+        let y = pic.bottom() + 18.0;
+        let ago = ago(c.modified, std::time::SystemTime::now());
+        let aw = width(&p, &ago, body(13.5));
+        p.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, ago, body(13.5), MUTED);
+        line(&p, pos2(rect.left(), y), Align2::LEFT_CENTER, &name, bold(14.5), TEXT, w - aw - 10.0);
+        let mut more = format!("{}, {}", saved_at(c), size_text(c.bytes));
+        // A clip with its own name tells the game here.
         if let Some(g) = self.clip_game(c).filter(|g| !name.starts_with(*g)) {
-            sub = format!("{sub}, {g}");
+            more = format!("{more}, {g}");
         }
-        line(
-            &p,
-            pos2(rect.left() + 1.0, pic.bottom() + 32.0),
-            Align2::LEFT_CENTER,
-            sub.trim_start_matches(", "),
-            body(12.5),
-            DIM,
-            w - 4.0,
-        );
+        let r = r.on_hover_text(more.trim_start_matches(", "));
         if r.clicked() {
             self.start_editor(c.path.clone(), &ctx);
         }

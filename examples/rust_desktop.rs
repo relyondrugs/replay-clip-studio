@@ -934,11 +934,11 @@ impl App {
             View::Settings => 2,
         };
         let tops = [area.top() + 6.0, area.top() + 64.0, area.bottom() - 64.0];
-        let y = slide(ui, ui.id().with("marker"), tops[on] + 14.0, 0.22);
+        let y = slide(ui, ui.id().with("marker"), tops[on], 0.22);
         p.rect_filled(
-            Rect::from_min_size(pos2(area.left(), y), vec2(3.0, 30.0)),
-            1.5,
-            TEXT,
+            Rect::from_min_size(pos2(area.left(), y), vec2(3.0, 58.0)),
+            0.0,
+            ACCENT,
         );
         for (i, (ico, name, to)) in [
             ("cap", "Capture", View::Capture),

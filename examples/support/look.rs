@@ -567,6 +567,44 @@ fn choice_in<T: PartialEq + Copy>(
     changed
 }
 
+/// Choices as separate boxes, a few in each row. Returns the one that was clicked.
+pub(crate) fn chips<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    now: Option<T>,
+    all: &[(T, &str)],
+    in_row: usize,
+) -> Option<T> {
+    const SPACE: f32 = 6.0;
+    let w = ui.available_width();
+    let rows = all.len().div_ceil(in_row) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, rows * (36.0 + SPACE) - SPACE), Sense::hover());
+    let each = (w + SPACE) / in_row as f32;
+    let id = ui.id().with(id);
+    let mut hit = None;
+    for (i, (v, name)) in all.iter().enumerate() {
+        let at = vec2((i % in_row) as f32 * each, (i / in_row) as f32 * (36.0 + SPACE));
+        let r = Rect::from_min_size(rect.min + at, vec2(each - SPACE, 36.0));
+        let s = ui.interact(r, id.with(i), Sense::click());
+        let on = now == Some(*v);
+        s.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, s.enabled(), on, *name)
+        });
+        let t = warm(ui, &s);
+        let (fill, ink) = match on {
+            true => (mix(TEXT, Color32::WHITE, t), BG),
+            false => (mix(RAISED, HOVER, t), TEXT),
+        };
+        let p = ui.painter();
+        p.rect_filled(r, 6.0, if s.enabled() { fill } else { mix(BG, fill, 0.4) });
+        line(p, r.center(), Align2::CENTER_CENTER, name, bold(14.0), ink, r.width() - 6.0);
+        focus_ring(ui, &s, 6.0);
+        if s.clicked() {
+            hit = Some(*v);
+        }
+    }
+    hit
+}
 pub(crate) fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     switch_in(ui, on, label, TEXT, BG)
 }
@@ -794,8 +832,12 @@ pub(crate) fn over_button(ui: &Ui, rect: Rect, id: egui::Id, name: &str, label: 
 pub(crate) fn row_back(ui: &Ui, r: &Response, on: bool) {
     let t = warm(ui, r);
     let c = if on { HOVER } else { RAISED.gamma_multiply(t) };
-    ui.painter().rect_filled(r.rect, 5.0, c);
-    focus_ring(ui, r, 5.0);
+    ui.painter().rect_filled(r.rect, 6.0, c);
+    if on {
+        let edge = Rect::from_min_size(r.rect.min, vec2(3.0, r.rect.height()));
+        ui.painter().rect_filled(edge, 1.5, ACCENT);
+    }
+    focus_ring(ui, r, 6.0);
 }
 pub(crate) fn field(ui: &mut Ui, v: &mut String, hint: &str, w: f32, max: usize) -> Response {
     let r = ui.add(

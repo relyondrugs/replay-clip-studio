@@ -109,11 +109,36 @@ fn title(a: &Added) -> String {
 }
 
 impl Editor {
+    /// Sign, name, and the thing itself when it was added here.
+    fn picked_thing(&self) -> Option<(&'static str, String, Option<Added>)> {
+        match self.pick.as_ref()? {
+            Pick::Added(key) => {
+                let a = self.item(*key)?;
+                let sign = if matches!(a.what, What::Words(_)) { "txt" } else { "img" };
+                Some((sign, title(a), Some(a.clone())))
+            }
+            Pick::Source(id) => {
+                let l = self.layers_here().iter().find(|l| l.id == *id)?;
+                let all = self.parts.as_ref()?.sources();
+                let name = all.into_iter().find(|s| s.0 == *id).map_or(String::new(), |s| s.1);
+                Some((kind_icon(&l.kind), name, None))
+            }
+            Pick::Music => None,
+        }
+    }
     fn extra(&self) -> Option<&Extra> {
         self.tracks.first().map(|t| &t.extra)
     }
     fn item(&self, key: u64) -> Option<&Added> {
         self.extra()?.added.iter().find(|a| a.key == key)
+    }
+    /// The added music: its name and volume.
+    pub(super) fn song(&self) -> Option<(String, f32)> {
+        let m = self.extra()?.music.as_ref()?;
+        Some((m.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), m.gain))
+    }
+    pub(super) fn song_volume(&mut self, gain: f32) {
+        self.rework(|x| x.music.iter_mut().for_each(|m| m.gain = gain));
     }
     pub(super) fn extra_rows(&self) -> usize {
         self.extra().map_or(0, |x| x.added.len() + usize::from(x.music.is_some()))
@@ -531,86 +556,173 @@ impl Editor {
     }
 }
 
-impl App {
-    pub(super) fn over_menu(&mut self, ui: &mut Ui, e: &mut Editor, look: Look) {
-        let owner = self.hwnd;
-        let b = button(ui, "Add", look);
+fn set_words(e: &mut Editor, key: u64, f: impl FnOnce(&mut Words)) {
+    e.rework_item(key, |a| {
+        if let What::Words(w) = &mut a.what {
+            f(w);
+        }
+    });
+}
+/// Where the words are typed.
+fn words_field(ui: &mut Ui, e: &mut Editor, key: u64, t: &Words, w: f32) {
+    let mut text = t.text.clone();
+    egui::ScrollArea::vertical().id_salt(key).max_height(48.0).max_width(w).show(ui, |ui| {
+        let edit = egui::TextEdit::multiline(&mut text)
+            .id_salt(("words", key))
+            .hint_text("Your text")
+            .char_limit(300)
+            .desired_rows(2)
+            .desired_width(w - 10.0);
+        let mut out = edit.show(ui);
+        ui.painter().rect_stroke(out.response.rect, 6.0, pen(1.0, EDGE), StrokeKind::Inside);
+        if e.things.fresh == Some(key) {
+            use egui::text::{CCursor, CCursorRange};
+            e.things.fresh = None;
+            out.response.request_focus();
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            out.state.cursor.set_char_range(Some(all));
+            out.state.store(ui.ctx(), out.response.id);
+        }
+        if out.response.changed() {
+            set_words(e, key, |w| w.text = text.clone());
+        }
+    });
+}
+/// Font, edge, color and fade of the chosen thing.
+fn thing_buttons(ui: &mut Ui, e: &mut Editor, a: &Added) {
+    let small = Look { height: 32.0, ..Default::default() };
+    let down = Look { after: "down", ..small };
+    if let What::Words(t) = &a.what {
+        let font = Font::ALL.iter().find(|f| f.0 == t.font).unwrap().1;
+        let b = button(ui, font, down);
         drop_menu(&b, |ui| {
-            let of = |icon| Item { icon, ..Default::default() };
-            if item(ui, "Text", of("txt")) {
+            for (f, name) in Font::ALL {
+                if tick(ui, name, t.font == f) {
+                    set_words(e, a.key, |w| w.font = f);
+                }
+            }
+        });
+        let edge = Edge::ALL.iter().find(|f| f.0 == t.edge).unwrap().1;
+        let b = button(ui, edge, down);
+        drop_menu(&b, |ui| {
+            for (f, name) in Edge::ALL {
+                if tick(ui, name, t.edge == f) {
+                    set_words(e, a.key, |w| w.edge = f);
+                }
+            }
+        });
+        let b = button(ui, "", Look { icon: "txt", ..down }).on_hover_text("Color");
+        let [r, g, bl] = t.color;
+        let mark = Rect::from_min_size(b.rect.left_bottom() + vec2(8.0, -7.0), vec2(20.0, 3.0));
+        ui.painter().rect_filled(mark, 1.5, Color32::from_rgb(r, g, bl));
+        drop_menu(&b, |ui| {
+            egui::Grid::new("colors").spacing([6.0, 6.0]).show(ui, |ui| {
+                for (n, (c, name)) in COLORS.iter().enumerate() {
+                    let (r, hit) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                    let [x, y, z] = rgb(*c);
+                    ui.painter().circle(r.center(), 11.0, Color32::from_rgb(x, y, z), pen(1.0, EDGE));
+                    if rgb(*c) == t.color || hit.hovered() {
+                        ui.painter().circle_stroke(r.center(), 14.0, pen(1.5, TEXT));
+                    }
+                    if hit.on_hover_text(*name).clicked() {
+                        set_words(e, a.key, |w| w.color = rgb(*c));
+                        ui.close();
+                    }
+                    if n % 5 == 4 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    }
+    let b = button(ui, "Fade", Look { on: a.fade, ..small });
+    if b.on_hover_text("Comes and goes softly").clicked() {
+        e.rework_item(a.key, |a| a.fade = !a.fade);
+    }
+}
+
+impl App {
+    /// What is put on the picture or under it, and the sources that were recorded.
+    pub(super) fn add_tab(&mut self, ui: &mut Ui, e: &mut Editor) {
+        self.pick_panel(ui, e);
+        let owner = self.hwnd;
+        group(ui, "Put in the clip");
+        let have = e.song().is_some();
+        let music = if have { "Other music…" } else { "Music…" };
+        for (n, (sign, text)) in [("txt", "Text"), ("img", "Picture or GIF…"), ("music", music)].into_iter().enumerate() {
+            let w = ui.available_width();
+            if !button(ui, text, Look { icon: sign, width: w, height: 38.0, ..Default::default() }).clicked() {
+                continue;
+            }
+            if n == 0 {
                 let text = "Your text".into();
                 let words = Words { text, font: Font::Bold, color: [255; 3], edge: Edge::Outline };
                 e.add(What::Words(words), 0.09);
+            } else {
+                e.ask_file(owner, n == 2);
             }
-            if item(ui, "Picture or GIF…", of("img")) {
-                e.ask_file(owner, false);
-            }
-            let have = e.extra().is_some_and(|x| x.music.is_some());
-            if item(ui, if have { "Other music…" } else { "Music…" }, of("music")) {
-                e.ask_file(owner, true);
-            }
-        });
-    }
-    /// The sources of the clip: what is ticked is in the picture.
-    pub(super) fn apart_menu(&mut self, ui: &mut Ui, e: &mut Editor, look: Look) {
-        let b = button(ui, "Sources", look);
-        drop_menu(&b, |ui| {
-            let Some(parts) = e.parts.clone() else {
-                ui.set_max_width(280.0);
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        note(ui, "You can move or take out cameras, text and other sources in clips made with this on.");
-                    });
+        }
+        ui.add_space(8.0);
+        group(ui, "Sources in the picture");
+        let Some(parts) = e.parts.clone() else {
+            note(ui, "You can move or take out cameras, text and other sources in clips made with this on.");
+            let mut on = self.extras.apart;
+            if switch_row(ui, "Keep them movable in new clips", &mut on) {
+                self.extras.apart = on;
+                self.save_all_preferences();
+                self.note = Some(match on {
+                    false => "New clips keep their sources in the picture".into(),
+                    true => "Starts the next time you turn on replay or record".into(),
                 });
-                let on = self.extras.apart;
-                if item(ui, "Keep them movable in new clips", Item { on, ..Default::default() }) {
-                    self.extras.apart = !on;
-                    self.save_all_preferences();
-                    self.note = Some(match on {
-                        true => "New clips keep their sources in the picture".into(),
-                        false => "Starts the next time you turn on replay or record".into(),
-                    });
-                }
-                return;
-            };
-            menu_title(ui, "In the picture");
-            for (id, name) in parts.sources() {
-                let to = e.extra().and_then(|x| x.moved.iter().find(|m| m.id == id)).map(|m| m.to);
-                let shown = to != Some(None);
-                if tick(ui, &name, shown) {
-                    match shown {
-                        true => e.set_source(&id, Some(None)),
-                        false => e.set_source(&id, None),
-                    }
-                    e.pick = (!shown).then_some(Pick::Source(id));
-                    e.pause();
-                }
             }
-            menu_line(ui);
-            let off = e.extra().is_none_or(|x| x.moved.is_empty());
-            if item(ui, "Put everything back", Item { off, ..Default::default() }) {
-                e.rework(|x| x.moved.clear());
+            return;
+        };
+        for (id, name) in parts.sources() {
+            let to = e.extra().and_then(|x| x.moved.iter().find(|m| m.id == id)).map(|m| m.to);
+            let mut shown = to != Some(None);
+            if switch_row(ui, &name, &mut shown) {
+                e.set_source(&id, (!shown).then_some(None));
+                e.pick = shown.then_some(Pick::Source(id));
+                e.pause();
+            }
+        }
+        if e.extra().is_some_and(|x| !x.moved.is_empty())
+            && button(ui, "Put everything back", Look { height: 34.0, ..Default::default() }).clicked()
+        {
+            e.rework(|x| x.moved.clear());
+        }
+    }
+    /// The chosen thing at the top of the Add tab.
+    fn pick_panel(&mut self, ui: &mut Ui, e: &mut Editor) {
+        let Some((sign, name, added)) = e.picked_thing() else { return };
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 34.0, 28.0), Sense::hover());
+            icon(ui.painter(), pos2(r.left() + 8.0, r.center().y), 16.0, sign, MUTED);
+            line(ui.painter(), pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, &name, bold(14.0), TEXT, r.width() - 26.0);
+            if icon_button(ui, "trash", "Remove").clicked() {
+                e.take_out();
             }
         });
+        if let Some(a) = added {
+            if let What::Words(t) = &a.what {
+                words_field(ui, e, a.key, t, ui.available_width());
+            }
+            ui.horizontal_wrapped(|ui| thing_buttons(ui, e, &a));
+        } else if let Some(Pick::Source(id)) = e.pick.clone() {
+            note(ui, "Drag it in the picture to move it. Pull a corner to resize it.");
+            let moved = e.extra().is_some_and(|x| x.moved.iter().any(|m| m.id == id));
+            if moved && button(ui, "Put back", Look { height: 32.0, ..Default::default() }).clicked() {
+                e.set_source(&id, None);
+            }
+        }
+        ui.add_space(8.0);
     }
     /// What can be changed about the chosen thing, at the bottom of the picture.
     pub(super) fn pick_bar(&mut self, ui: &mut Ui, e: &mut Editor, area: Rect) {
         if e.playing || e.grab.as_ref().is_some_and(|g| g.going) {
             return;
         }
-        let (kind, name, added) = match &e.pick {
-            Some(Pick::Added(key)) => match e.item(*key).cloned() {
-                Some(a) => ("", String::new(), Some(a)),
-                None => return,
-            },
-            Some(Pick::Source(id)) => {
-                let Some(l) = e.layers_here().iter().find(|l| l.id == *id) else { return };
-                let all = e.parts.as_ref().map_or(vec![], |p| p.sources());
-                let name = all.into_iter().find(|s| s.0 == *id).map_or(String::new(), |s| s.1);
-                (kind_icon(&l.kind), name, None)
-            }
-            _ => return,
-        };
+        let Some((kind, name, added)) = e.picked_thing() else { return };
         let words = added.as_ref().is_some_and(|a| matches!(a.what, What::Words(_)));
         let want = vec2(if words { 590.0 } else { 300.0 }, if words { 60.0 } else { 44.0 });
         let size = want.min(area.size() - Vec2::splat(16.0));
@@ -631,7 +743,6 @@ impl App {
         let ui = &mut u;
         ui.spacing_mut().item_spacing.x = 6.0;
         let small = Look { height: 32.0, ..Default::default() };
-        let down = Look { after: "down", ..small };
         let Some(a) = added else {
             let (r, _) = ui.allocate_exact_size(vec2(22.0, 32.0), Sense::hover());
             icon(ui.painter(), r.center(), 16.0, kind, TEXT);
@@ -648,85 +759,11 @@ impl App {
             });
             return;
         };
-        let key = a.key;
-        if let What::Words(t) = &a.what {
-            let mut text = t.text.clone();
-            let set = |e: &mut Editor, f: &dyn Fn(&mut Words)| {
-                e.rework_item(key, |a| {
-                    if let What::Words(w) = &mut a.what {
-                        f(w);
-                    }
-                })
-            };
-            egui::ScrollArea::vertical().id_salt(key).max_height(48.0).max_width(190.0).show(ui, |ui| {
-                let edit = egui::TextEdit::multiline(&mut text)
-                    .id_salt(("words", key))
-                    .hint_text("Your text")
-                    .char_limit(300)
-                    .desired_rows(2)
-                    .desired_width(180.0);
-                let mut out = edit.show(ui);
-                ui.painter().rect_stroke(out.response.rect, 6.0, pen(1.0, EDGE), StrokeKind::Inside);
-                if e.things.fresh == Some(key) {
-                    use egui::text::{CCursor, CCursorRange};
-                    e.things.fresh = None;
-                    out.response.request_focus();
-                    let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
-                    out.state.cursor.set_char_range(Some(all));
-                    out.state.store(ui.ctx(), out.response.id);
-                }
-                if out.response.changed() {
-                    set(e, &|w| w.text = text.clone());
-                }
-            });
-            let font = Font::ALL.iter().find(|f| f.0 == t.font).unwrap().1;
-            let b = button(ui, font, down);
-            drop_menu(&b, |ui| {
-                for (f, name) in Font::ALL {
-                    if tick(ui, name, t.font == f) {
-                        set(e, &|w| w.font = f);
-                    }
-                }
-            });
-            let edge = Edge::ALL.iter().find(|f| f.0 == t.edge).unwrap().1;
-            let b = button(ui, edge, down);
-            drop_menu(&b, |ui| {
-                for (f, name) in Edge::ALL {
-                    if tick(ui, name, t.edge == f) {
-                        set(e, &|w| w.edge = f);
-                    }
-                }
-            });
-            let b = button(ui, "", Look { icon: "txt", ..down }).on_hover_text("Color");
-            let [r, g, bl] = t.color;
-            let mark = Rect::from_min_size(b.rect.left_bottom() + vec2(8.0, -7.0), vec2(20.0, 3.0));
-            ui.painter().rect_filled(mark, 1.5, Color32::from_rgb(r, g, bl));
-            drop_menu(&b, |ui| {
-                egui::Grid::new("colors").spacing([6.0, 6.0]).show(ui, |ui| {
-                    for (n, (c, name)) in COLORS.iter().enumerate() {
-                        let (r, hit) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                        let [x, y, z] = rgb(*c);
-                        ui.painter().circle(r.center(), 11.0, Color32::from_rgb(x, y, z), pen(1.0, EDGE));
-                        if rgb(*c) == t.color || hit.hovered() {
-                            ui.painter().circle_stroke(r.center(), 14.0, pen(1.5, TEXT));
-                        }
-                        if hit.on_hover_text(*name).clicked() {
-                            set(e, &|w| w.color = rgb(*c));
-                            ui.close();
-                        }
-                        if n % 5 == 4 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            });
-        } else {
-            label(ui, &title(&a).chars().take(18).collect::<String>(), body(14.0), TEXT);
+        match &a.what {
+            What::Words(t) => words_field(ui, e, a.key, t, 190.0),
+            _ => drop(label(ui, &name.chars().take(18).collect::<String>(), body(14.0), TEXT)),
         }
-        let b = button(ui, "Fade", Look { on: a.fade, ..small });
-        if b.on_hover_text("Comes and goes softly").clicked() {
-            e.rework_item(key, |a| a.fade = !a.fade);
-        }
+        thing_buttons(ui, e, &a);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, "trash", "Remove").clicked() {
                 e.take_out();
@@ -774,23 +811,7 @@ impl App {
             }
             icon(&p, pos2(head.left() + 22.0, head.center().y), 16.0, sign, MUTED);
             let music = x.music.as_ref().filter(|_| what == Pick::Music);
-            let volume = music.filter(|_| head.width() >= 170.0);
-            let room = if volume.is_some() { 146.0 } else { 76.0 };
-            line(&p, pos2(head.left() + 38.0, head.center().y), Align2::LEFT_CENTER, &name, body(14.0), TEXT, head.width() - room);
-            if let Some(m) = volume {
-                let rail = Rect::from_min_size(pos2(head.right() - 108.0, head.center().y - 9.0), vec2(68.0, 18.0));
-                let s = ui.interact(rail, ui.id().with("song volume"), Sense::click_and_drag());
-                let mut v = m.gain * 100.0;
-                let s = track(ui, s, rail, &mut v, 0.0..=200.0, 50.0, false, "Music volume");
-                if s.changed() {
-                    e.rework(|x| {
-                        if let Some(m) = &mut x.music {
-                            m.gain = v.round() / 100.0;
-                        }
-                    });
-                }
-                s.on_hover_text(format!("{v:.0}%"));
-            }
+            line(&p, pos2(head.left() + 38.0, head.center().y), Align2::LEFT_CENTER, &name, body(14.0), TEXT, head.width() - 76.0);
             let b = Rect::from_center_size(pos2(head.right() - 22.0, head.center().y), Vec2::splat(28.0));
             if icon_at(ui, b, "trash", &format!("Remove {name}"), MUTED).clicked() {
                 e.pick = Some(what.clone());
